@@ -773,7 +773,7 @@ def build_sing_box_config() -> tuple[dict, list[str]]:
         "rules",
         [],
     ):
-        if not rule.get("enabled", True):
+        if retired_wireguard_rule(rule) or not rule.get("enabled", True):
             continue
 
         inbound = rule.get(
@@ -1171,6 +1171,15 @@ def is_wireguard_tag(tag):
     return tag == WG_INBOUND or (isinstance(tag,str) and tag.startswith("wireguard-location-"))
 
 
+def retired_wireguard_rule(rule):
+    tag = rule.get("inboundTag", "")
+    if not isinstance(tag, str) or not tag.startswith("wireguard-location-"):
+        return False
+    root = load_json(WG_STATE, {})
+    loc = root.get("locations", {}).get(tag.removeprefix("wireguard-location-"), {})
+    return loc.get("retired", False) is True
+
+
 def wireguard_profile(tag=WG_INBOUND):
     state = load_json(WG_STATE, None)
     if not isinstance(state, dict):
@@ -1181,6 +1190,8 @@ def wireguard_profile(tag=WG_INBOUND):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,10}",ident) or ident not in state.get("locations",{}):
             raise SystemExit("Unknown WireGuard location")
         state = state["locations"][ident]
+        if state.get("retired", False):
+            raise SystemExit("WireGuard location was deleted")
         interface, proxy_port = "swg-" + ident, int(state["tproxy_port"])
         if proxy_port not in range(12601,12609):
             raise SystemExit("Invalid WireGuard location TPROXY port")
@@ -1194,7 +1205,7 @@ def wireguard_profile(tag=WG_INBOUND):
     if proxy_port in (int(tproxy.get("tcp_port", 12345)), int(tproxy.get("udp_port", 12345))):
         raise SystemExit("WireGuard TPROXY port conflicts with primary route")
     for rule in load_json(RULES_FILE, {}).get("rules", []):
-        if rule.get("inboundTag") != tag and rule.get("enabled", True):
+        if rule.get("inboundTag") != tag and rule.get("enabled", True) and not retired_wireguard_rule(rule):
             if int(rule.get("inbound", {}).get("tproxy_port", 12345)) == proxy_port:
                 raise SystemExit("WireGuard TPROXY port conflicts with existing route")
     return dict(type="wireguard", port=port, protocol="udp", location_id=tag,
@@ -1545,7 +1556,7 @@ def dry_run_apply() -> None:
     print()
 
     for rule in rules.get("rules", []):
-        if not rule.get("enabled", True):
+        if retired_wireguard_rule(rule) or not rule.get("enabled", True):
             continue
 
         inbound = rule.get("inbound", {})
@@ -1848,7 +1859,7 @@ def build_nft_plan() -> tuple[list[str], list[str]]:
     )
 
     for rule in route_rules:
-        if not rule.get("enabled", True):
+        if retired_wireguard_rule(rule) or not rule.get("enabled", True):
             continue
 
         inbound = rule.get(
@@ -2297,7 +2308,7 @@ def build_nft_plan():
         "rules",
         [],
     ):
-        if not rule.get("enabled", True):
+        if retired_wireguard_rule(rule) or not rule.get("enabled", True):
             continue
 
         inbound = rule.get(

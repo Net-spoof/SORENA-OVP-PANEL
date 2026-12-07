@@ -201,6 +201,8 @@ def public_locations(root):
     rows = []
     for ident in sorted(root.get("locations", {})):
         with location_context(root, ident) as state:
+            if state.get("retired", False):
+                continue
             row = public_settings(state)
             row.update(id=ident, name=state["name"], interface=IFACE,
                        tproxy_port=state["tproxy_port"], enabled=state.get("enabled", True))
@@ -218,12 +220,13 @@ def add_location(root, request):
     if not iface_identity():
         raise SettingsError("Start Master WireGuard before adding locations")
     locations = root.setdefault("locations", {})
-    if ident in locations or len(locations) >= 8:
+    active = [x for x in locations.values() if not x.get("retired", False)]
+    if ident in locations or len(active) >= 8:
         raise SettingsError("Duplicate location ID or maximum eight additional ports")
     port = request.get("port")
     if type(port) is not int or not 1 <= port <= 65535 or port in (500, 4500):
         raise SettingsError("Invalid UDP port")
-    existing = [root] + list(locations.values())
+    existing = [root] + active
     if any(x["port"] == port for x in existing):
         raise SettingsError("WireGuard port already allocated")
     if run("ss", "-H", "-lun", "sport", "=", ":" + str(port)).stdout.strip():
@@ -233,7 +236,7 @@ def add_location(root, request):
     if any(address.network.overlaps(server_address(x).network) for x in existing):
         raise SettingsError("Location subnet overlaps another WireGuard subnet")
     validate_route_overlap(address)
-    used = {x.get("tproxy_port") for x in locations.values()}
+    used = {x.get("tproxy_port") for x in active}
     tproxy_port = next(n for n in range(12601,12609) if n not in used)
     if port == tproxy_port or port in range(12601,12609) or port in (12345,12346):
         raise SettingsError("UDP port reserved for internal routing")
@@ -253,7 +256,7 @@ def add_location(root, request):
 
 
 def toggle_location(root, ident, enabled):
-    if ident not in root.get("locations", {}) or type(enabled) is not bool:
+    if ident not in root.get("locations", {}) or root["locations"][ident].get("retired", False) or type(enabled) is not bool:
         raise SettingsError("Unknown location or invalid state")
     if not iface_identity():
         raise SettingsError("Start Master WireGuard before changing locations")
@@ -263,6 +266,78 @@ def toggle_location(root, ident, enabled):
         else:
             stop_interface(state, require_capture=True)
         state["enabled"] = enabled
+        save(state)
+    return public_locations(root)
+
+
+def edit_location(root, ident, request):
+    if ident not in root.get("locations", {}) or root["locations"][ident].get("retired", False):
+        raise SettingsError("Unknown WireGuard location")
+    if not isinstance(request, dict):
+        raise SettingsError("Invalid location settings")
+    state = root["locations"][ident]
+    name = request.get("name", state["name"])
+    if not isinstance(name, str) or not name.strip() or len(name) > 80:
+        raise SettingsError("Invalid location name")
+    host = validate_host(request.get("host", state["host"]))
+    port = request.get("port", state["port"])
+    if type(port) is not int or not 1 <= port <= 65535 or port in (500,4500,12345,12346) or port in range(12601,12609):
+        raise SettingsError("Invalid or reserved UDP port")
+    address = validate_address(request.get("address", str(server_address(state))))
+    dns = validate_dns(request.get("dns", state.get("dns", DEFAULT_DNS)))
+    mtu = validate_mtu(request.get("mtu", state.get("mtu", DEFAULT_MTU)))
+    others = [root] + [v for k,v in root["locations"].items() if k != ident and not v.get("retired", False)]
+    if any(v["port"] == port for v in others):
+        raise SettingsError("UDP port already allocated")
+    if any(address.network.overlaps(server_address(v).network) for v in others):
+        raise SettingsError("Subnet overlaps another WireGuard listener")
+    with location_context(root, ident) as state:
+        running = bool(iface_identity())
+        changed = port != state["port"] or address != server_address(state)
+        if changed and state["peers"] and request.get("confirm_readdress") is not True:
+            raise SettingsError("Confirm the port or address change; clients need updated profiles")
+        if port != state["port"] and run("ss", "-H", "-lun", "sport", "=", ":" + str(port)).stdout.strip():
+            raise SettingsError("UDP port already occupied")
+        if changed:
+            validate_route_overlap(address, ignore_own=running)
+        assignments = plan_peer_addresses(state["peers"], address)
+        if not changed:
+            updated = copy.deepcopy(state)
+            updated.update(name=name.strip(), host=host, dns=dns, mtu=mtu)
+            save(updated)
+        else:
+            try:
+                if running:
+                    stop_interface(state, require_capture=True)
+                updated = copy.deepcopy(state)
+                updated.update(name=name.strip(), host=host, port=port, address=str(address), dns=dns, mtu=mtu)
+                for n, peer in updated["peers"].items():
+                    peer.update(ip=assignments[n], raw_rx=0, raw_tx=0, interface=None, last_handshake=0)
+                save(updated)
+                if running:
+                    start(updated)
+            except Exception:
+                try:
+                    if not iface_identity() and running:
+                        if state.get("egress"):
+                            firewall(state, False)
+                        save(state)
+                        start(state)
+                    else:
+                        save(state)
+                except Exception:
+                    raise SettingsError("Location edit failed; recovery needs administrator attention")
+                raise SettingsError("Location edit failed; previous settings restored")
+    return public_locations(root)
+
+
+def retire_location(root, ident):
+    if ident not in root.get("locations", {}) or root["locations"][ident].get("retired", False):
+        raise SettingsError("Unknown WireGuard location")
+    with location_context(root, ident) as state:
+        stop_interface(state, require_capture=True)
+        state["enabled"] = False
+        state["retired"] = True
         save(state)
     return public_locations(root)
 
@@ -568,7 +643,7 @@ def update_settings(state, request):
     assignments = {}
     running = bool(iface_identity())
     if changed:
-        if any(address.network.overlaps(server_address(x).network) for x in state.get("locations", {}).values()):
+        if any(address.network.overlaps(server_address(x).network) for x in state.get("locations", {}).values() if not x.get("retired", False)):
             raise SettingsError("Address overlaps an additional WireGuard location")
         if state["peers"] and request.get("confirm_readdress") is not True:
             raise SettingsError("Confirm address change: existing clients may need new configuration files")
@@ -642,7 +717,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
                                         "host", "settings", "enroll", "delete", "config", "block",
-                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "self-test"))
+                                        "unblock", "kick", "kick-session", "rotate", "locations", ""location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
@@ -686,6 +761,10 @@ def main():
             print(json.dumps(add_location(state, json.loads(values[0]))))
         elif action == "location-toggle":
             print(json.dumps(toggle_location(state, values[0], values[1] == "on")))
+        elif action == "location-edit":
+            print(json.dumps(edit_location(state, values[0], json.loads(values[1]))))
+        elif action == "location-delete":
+            print(json.dumps(retire_location(state, values[0])))
         elif action == "start":
             started = []
             try:

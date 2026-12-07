@@ -1725,20 +1725,25 @@ def validate_wireguard_archive(root: Path) -> None:
         state = json.loads(path.read_text())
         primary = state
         locations = primary.get("locations", {})
-        if not isinstance(locations, dict) or len(locations) > 8 or "primary" in locations:
+        if not isinstance(locations, dict) or "primary" in locations or sum(not x.get("retired", False) for x in locations.values()) > 8:
             raise ValueError("locations")
         ports, networks, tproxies = set(), [], set()
         for loc_id, state in [("primary", primary)] + list(locations.items()):
+            retired = loc_id != "primary" and state.get("retired", False) is True
+            if retired and state.get("enabled") is not False:
+                raise ValueError("retired location enabled")
             if loc_id != "primary":
                 if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,10}", loc_id) or type(state.get("enabled")) is not bool or not isinstance(state.get("name"),str):
                     raise ValueError("location")
                 proxy = state["tproxy_port"]
-                if type(proxy) is not int or proxy not in range(12601,12609) or proxy in tproxies:
+                if type(proxy) is not int or proxy not in range(12601,12609) or (not retired and proxy in tproxies):
                     raise ValueError("TPROXY port")
-                tproxies.add(proxy)
-            if state["port"] in ports:
-                raise ValueError("duplicate port")
-            ports.add(state["port"])
+                if not retired:
+                    tproxies.add(proxy)
+            if not retired:
+                if state["port"] in ports:
+                    raise ValueError("duplicate port")
+                ports.add(state["port"])
             if not (1 <= state["port"] <= 65535 and state["port"] not in (500,4500)):
                 raise ValueError("port")
             if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
@@ -1773,9 +1778,10 @@ def validate_wireguard_archive(root: Path) -> None:
                 if any(type(peer[k]) is not int or peer[k] < 0 for k in ("rx","tx","raw_rx","raw_tx")):
                     raise ValueError("counters")
                 ids.add(peer["id"]); ips.add(ip); keys.add(peer["public"])
-            if any(network.overlaps(existing) for existing in networks):
-                raise ValueError("overlapping WireGuard networks")
-            networks.append(network)
+            if not retired:
+                if any(network.overlaps(existing) for existing in networks):
+                    raise ValueError("overlapping WireGuard networks")
+                networks.append(network)
         for name, client in selected.items():
             ident = client.get("wireguard_credential_id")
             stores = [primary] if client.get("wireguard_primary",True) else []
