@@ -717,7 +717,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
                                         "host", "settings", "enroll", "delete", "config", "block",
-                                        "unblock", "kick", "kick-session", "rotate", "locations", ""location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
+                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
