@@ -20,6 +20,22 @@
     <script src="js/i18n.js?v=surena-20261009-v1"></script>
     <script src="js/sidebar.js?v=surena-20261009-v1"></script>
     <script src="js/theme-loader.js"></script>
+    <style>
+      /* Keep the Nodes page above the animated background, like other pages. */
+      body.page-nodes .main-content > .max-w-6xl { position:relative; z-index:1; }
+      body.page-nodes #particleCanvas { pointer-events:none !important; }
+      body.page-nodes #wgLocationManagement { color:var(--ns-text,#e6f1ff) !important; }
+      body.page-nodes #wgLocationManagement label { display:block; font-size:.875rem; color:var(--ns-text,#e6f1ff) !important; }
+      body.page-nodes #wgLocationManagement label input { display:block; margin-top:.4rem; padding:.65rem .75rem; width:100%; }
+      body.page-nodes #wgLocationManagement input::placeholder { color:var(--ns-muted,#8892b0) !important; opacity:1; }
+      body.page-nodes #wgLocationForm > div:not(:last-child) { padding:.85rem; border:1px solid var(--ns-border,#29456a); border-radius:12px; background:var(--ns-surface-soft,#172d4b); }
+      body.page-nodes #wgLocationCreate { background:#047857 !important; color:#fff !important; border:1px solid #10b981; min-height:44px; }
+      body.page-nodes #wgLocationCreate:disabled { background:#334155 !important; color:#cbd5e1 !important; opacity:1 !important; cursor:not-allowed; border-color:#64748b; }
+      body.page-nodes #wgLocationStatus { color:var(--ns-text,#e6f1ff); }
+      body.page-nodes #wgEditDialog { background:var(--ns-surface,#112240) !important; color:var(--ns-text,#e6f1ff) !important; border-color:var(--ns-border,#29456a); max-height:90vh; overflow:auto; margin:auto; width:min(32rem,calc(100% - 2rem)); }
+      body.page-nodes #wgEditDialog::backdrop { background:rgba(2,6,23,.72); }
+      body.page-nodes #wgEditDialog:not([open]) { display:none; }
+    </style>
 </head>
 <body class="page-nodes">
     <!-- Main Content -->
@@ -120,18 +136,27 @@
             </div>
         </div>
 
-        <section class="mt-8 border-t border-gray-200 pt-8">
-          <h2 class="text-2xl font-bold text-gray-800">Local WireGuard Port Locations</h2>
-          <p class="text-sm text-gray-500 mt-1 mb-4">Independent WireGuard UDP ports on this Master. Each location needs a unique, non-overlapping private subnet.</p>
-          <form id="wgLocationForm" class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-            <label>ID<input id="wgLocationID" required pattern="[a-z0-9][a-z0-9-]{0,10}" maxlength="11" placeholder="turkey" class="w-full border rounded-lg p-2"></label>
-            <label>Name<input id="wgLocationName" required maxlength="80" placeholder="Turkey" class="w-full border rounded-lg p-2"></label>
-            <label>Public IP / Domain<input id="wgLocationHost" placeholder="Use main WireGuard host" class="w-full border rounded-lg p-2"></label>
-            <label>UDP Port<input id="wgLocationPort" required type="number" min="1" max="65535" placeholder="51821" class="w-full border rounded-lg p-2"></label>
-            <label>Server Address / CIDR<input id="wgLocationAddress" required placeholder="10.78.0.1/16" class="w-full border rounded-lg p-2"></label>
-            <button id="wgLocationCreate" type="submit" class="bg-blue-600 text-white rounded-lg p-2">Create WireGuard Port</button>
-          </form>
-          <div id="wgLocationList" class="space-y-2 text-sm"></div>
+        <section id="wgLocationManagement" class="mt-8 border-t border-gray-200 pt-8">
+          <div class="bg-white rounded-xl shadow p-6 mb-6">
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <h2 class="text-xl font-bold text-gray-800">Local WireGuard Port Locations</h2>
+              <button type="button" onclick="loadWGLocations()" class="bg-gray-700 text-white px-4 py-2 rounded-lg">Refresh Locations</button>
+            </div>
+            <p class="text-sm text-gray-500 mb-4">Independent WireGuard UDP ports on this Master. Each location needs a unique, non-overlapping private subnet.</p>
+            <div id="wgLocationStatus" role="status" aria-live="polite" class="mb-4 text-sm border rounded-lg p-3">Checking Master WireGuard status...</div>
+            <h3 class="text-lg font-bold text-gray-800 mb-3">Add Local WireGuard Port</h3>
+            <form id="wgLocationForm" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 mb-4">
+              <div><label>Location ID<input id="wgLocationID" required pattern="[a-z0-9][a-z0-9-]{0,10}" maxlength="11" placeholder="turkey" class="border rounded-lg"></label></div>
+              <div><label>Display Name<input id="wgLocationName" required maxlength="80" placeholder="Turkey" class="border rounded-lg"></label></div>
+              <div><label>Public IP / Domain<input id="wgLocationHost" placeholder="Use main WireGuard host" class="border rounded-lg"></label></div>
+              <div><label>WireGuard UDP Port<input id="wgLocationPort" required type="number" min="1" max="65535" placeholder="51821" class="border rounded-lg"></label></div>
+              <div><label>Server Address / CIDR<input id="wgLocationAddress" required placeholder="10.78.0.1/16" class="border rounded-lg"></label></div>
+              <div class="md:col-span-2 xl:col-span-3 flex justify-end">
+                <button id="wgLocationCreate" type="submit" disabled class="text-white rounded-lg px-5 py-2">Create WireGuard Port</button>
+              </div>
+            </form>
+            <div id="wgLocationList" class="space-y-2 text-sm"></div>
+          </div>
           <dialog id="wgEditDialog" class="rounded-xl p-5 w-full max-w-lg border">
             <form id="wgEditForm" class="space-y-3">
               <h3 class="font-bold text-lg">Edit WireGuard Location</h3>
@@ -1437,12 +1462,18 @@ document.getElementById(
 
 async function loadWGLocations() {
     const box = document.getElementById('wgLocationList');
+    const status = document.getElementById('wgLocationStatus');
+    const create = document.getElementById('wgLocationCreate');
+    create.disabled = true;
+    status.textContent = 'Checking Master WireGuard status...';
     box.replaceChildren();
     try {
         const res = await apiRequest('/wireguard/status');
         const data = res.data || {};
-        document.getElementById('wgLocationCreate').disabled = !data.running;
-        if (!data.running) box.textContent = 'Master WireGuard is not running';
+        const ready = data.enabled === true && data.running === true;
+        create.disabled = !ready;
+        status.textContent = ready ? 'Master WireGuard is running — UDP ' + data.port : 'Master WireGuard is not ready. Check the service, then refresh.';
+        if (ready && !(data.locations || []).length) box.textContent = 'No additional WireGuard locations yet.';
         for (const item of (data.locations || [])) {
             const row = document.createElement('div');
             row.className = 'flex flex-wrap items-center justify-between gap-2 border rounded-lg p-3';
@@ -1474,7 +1505,10 @@ async function loadWGLocations() {
             };
             row.append(label,btn,edit,del); box.append(row);
         }
-    } catch (err) { box.textContent = err.message; }
+    } catch (err) {
+        create.disabled = true;
+        status.textContent = 'Unable to check WireGuard status: ' + err.message;
+    }
 }
 document.getElementById('wgEditForm').addEventListener('submit',async event=>{
     event.preventDefault();
