@@ -3802,6 +3802,21 @@ func subGlobalUsageTotal(clientName string) int64 {
 	return total
 }
 
+// Hide the internal Master role only in the public subscription label.
+func subscriptionMasterDisplayName(name string) string {
+	fields := strings.Fields(name)
+	parts := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if !strings.EqualFold(field, "master") {
+			parts = append(parts, field)
+		}
+	}
+	if len(parts) == 0 {
+		return "OpenVPN"
+	}
+	return strings.Join(parts, " ")
+}
+
 func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 	// The subscription page and all generated download links must never
 	// be reused from browser, proxy or download-manager caches.
@@ -4027,7 +4042,7 @@ func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 		"ProgressPercent":       fmt.Sprintf("%.2f", progressPercent),
 		"ProgressText":          progressText,
 		"DownloadURL":           downloadURL,
-		"MasterName":            masterName,
+		"MasterName":            subscriptionMasterDisplayName(masterName),
 		"MasterFlag":            masterFlag,
 		"MasterAllowed":         masterAllowed,
 		"NodeDownloads":         subNodes,
