@@ -6,6 +6,8 @@ are consumed by the existing PostgreSQL quota tick. Never log private keys.
 """
 import argparse
 import copy
+import hashlib
+from contextlib import contextmanager
 import fcntl
 import ipaddress
 import json
@@ -23,6 +25,10 @@ LOCK = Path("/run/lock/irangate-wireguard.lock")
 STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
 IFACE = "surena-wg"
+PRIMARY_IFACE = IFACE
+LOCATION = None
+ROOT_STATE = None
+LOCATION_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,10}\Z")
 ALIAS = "surena-master-wireguard"
 DEFAULT_ADDRESS = "10.77.0.1/16"
 DEFAULT_DNS = ["1.1.1.1"]
@@ -155,7 +161,102 @@ def atomic(path, payload, mode):
 
 
 def save(state):
-    atomic(STATE, state, 0o600)
+    if LOCATION is not None:
+        ROOT_STATE["locations"][LOCATION] = state
+        atomic(STATE, ROOT_STATE, 0o600)
+    else:
+        atomic(STATE, state, 0o600)
+
+
+@contextmanager
+def location_context(root, ident):
+    global LOCATION, ROOT_STATE, IFACE, ALIAS
+    old = (LOCATION, ROOT_STATE, IFACE, ALIAS)
+    LOCATION, ROOT_STATE = ident, root
+    IFACE, ALIAS = "swg-" + ident, "surena-wireguard-" + ident
+    try:
+        yield root["locations"][ident]
+    finally:
+        LOCATION, ROOT_STATE, IFACE, ALIAS = old
+
+
+def selected_at_location(name):
+    try:
+        data = json.loads((CLIENTS / (validate_name(name) + ".json")).read_text())
+        if LOCATION is None:
+            return data.get("wireguard_primary", True) is not False
+        choices = data.get("wireguard_locations", [])
+        return isinstance(choices, list) and LOCATION in choices
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def credential_epoch(peer):
+    if LOCATION is None:
+        return peer["id"]
+    return hashlib.sha256((peer["id"] + ":" + LOCATION).encode()).hexdigest()[:32]
+
+
+def public_locations(root):
+    rows = []
+    for ident in sorted(root.get("locations", {})):
+        with location_context(root, ident) as state:
+            row = public_settings(state)
+            row.update(id=ident, name=state["name"], interface=IFACE,
+                       enabled=state.get("enabled", True))
+            rows.append(row)
+    return rows
+
+
+def add_location(root, request):
+    ident = request.get("id")
+    name = request.get("name")
+    if not isinstance(ident, str) or not LOCATION_ID.fullmatch(ident) or ident == "primary":
+        raise SettingsError("Location ID: 1–11 lowercase letters, digits or hyphens")
+    if not isinstance(name, str) or not name.strip() or len(name) > 80:
+        raise SettingsError("Location name required (maximum 80 characters)")
+    locations = root.setdefault("locations", {})
+    if ident in locations or len(locations) >= 8:
+        raise SettingsError("Duplicate location ID or maximum eight additional ports")
+    port = request.get("port")
+    if type(port) is not int or not 1 <= port <= 65535 or port in (500, 4500):
+        raise SettingsError("Invalid UDP port")
+    existing = [root] + list(locations.values())
+    if any(x["port"] == port for x in existing):
+        raise SettingsError("WireGuard port already allocated")
+    if run("ss", "-H", "-lun", "sport", "=", ":" + str(port)).stdout.strip():
+        raise SettingsError("UDP port already occupied")
+    host = validate_host(request.get("host") or root["host"])
+    address = validate_address(request.get("address"))
+    if any(address.network.overlaps(server_address(x).network) for x in existing):
+        raise SettingsError("Location subnet overlaps another WireGuard subnet")
+    validate_route_overlap(address)
+    private, public = keypair()
+    locations[ident] = dict(name=name.strip(), host=host, port=port, address=str(address),
+                            dns=root.get("dns", DEFAULT_DNS), mtu=root.get("mtu", DEFAULT_MTU),
+                            private=private, public=public, peers={}, enabled=True)
+    save(root)
+    try:
+        with location_context(root, ident) as state:
+            start(state)
+    except Exception:
+        del locations[ident]
+        save(root)
+        raise SettingsError("Unable to start new WireGuard listener")
+    return public_locations(root)
+
+
+def toggle_location(root, ident, enabled):
+    if ident not in root.get("locations", {}) or type(enabled) is not bool:
+        raise SettingsError("Unknown location or invalid state")
+    with location_context(root, ident) as state:
+        if enabled:
+            start(state)
+        else:
+            stop_interface(state, require_capture=True)
+        state["enabled"] = enabled
+        save(state)
+    return public_locations(root)
 
 
 def keypair():
@@ -283,7 +384,7 @@ def metadata_id(name):
 
 def metadata_selected(name, peer=None):
     ident = metadata_id(name)
-    return bool(ident and (peer is None or peer.get("id") == ident))
+    return bool(ident and selected_at_location(name) and (peer is None or peer.get("id") == ident))
 
 
 def metadata_permits(name):
@@ -338,7 +439,7 @@ def iso(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
 
 
-def snapshot(state):
+def snapshot(state, publish=True):
     transfer, handshakes, endpoints = capture(state)
     try:
         allowed = database_eligibility()
@@ -346,7 +447,7 @@ def snapshot(state):
         # Missing DB must not turn the new VPN into an unmetered tunnel.
         allowed = {}
         print("WireGuard: quota database unavailable; removing active peers", file=sys.stderr)
-    up = bool(iface_identity())
+    up = bool(iface_identity()) and state.get("enabled", True)
     for name, p in state["peers"].items():
         present = p["public"] in transfer
         permitted = up and eligible(name, p, allowed)
@@ -363,8 +464,8 @@ def snapshot(state):
             continue
         hs = int((handshakes.get(p["public"]) or [0])[0])
         online = up and eligible(name, p, allowed) and 0 < hs <= now and now-hs <= FRESH
-        row = dict(client_name=name, source_id="wireguard", node_id="wireguard",
-                   node_name="Master WireGuard", session_id=p["id"],
+        row = dict(client_name=name, source_id="wireguard", node_id="wireguard" if LOCATION is None else "wireguard-" + LOCATION,
+                   node_name="Master WireGuard" if LOCATION is None else state["name"], session_id=credential_epoch(p),
                    current_received=p["rx"], current_sent=p["tx"],
                    current_total=p["rx"] + p["tx"], virtual_ip=p["ip"],
                    connected=online)
@@ -375,14 +476,16 @@ def snapshot(state):
                        real_address=(endpoints.get(p["public"]) or [""])[0])
         rows.append(row)
     save(state)
-    atomic(STATS, rows, 0o644)
+    if publish:
+        atomic(STATS, rows, 0o644)
+    return rows
 
 
 def enroll(state, name):
     validate_name(name)
     ident = metadata_id(name)
-    if not ident:
-        raise ValueError("WireGuard is not selected for this client")
+    if not ident or not selected_at_location(name):
+        raise ValueError("WireGuard is not selected for this client/location")
     if name in state["peers"]:
         old = state["peers"][name]
         if old["id"] == ident:
@@ -404,7 +507,7 @@ def enroll(state, name):
 
 def config(state, name):
     validate_name(name)
-    if name not in state["peers"] or not metadata_selected(name, state["peers"][name]):
+    if not state.get("enabled", True) or name not in state["peers"] or not metadata_selected(name, state["peers"][name]):
         raise ValueError("WireGuard not selected or credentials unavailable")
     p = state["peers"][name]
     permitted, _, _ = database_eligibility().get(name, (False, 1, 0))
@@ -457,6 +560,8 @@ def update_settings(state, request):
     assignments = {}
     running = bool(iface_identity())
     if changed:
+        if any(address.network.overlaps(server_address(x).network) for x in state.get("locations", {}).values()):
+            raise SettingsError("Address overlaps an additional WireGuard location")
         if state["peers"] and request.get("confirm_readdress") is not True:
             raise SettingsError("Confirm address change: existing clients may need new configuration files")
         validate_route_overlap(address, ignore_own=running)
@@ -529,7 +634,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
                                         "host", "settings", "enroll", "delete", "config", "block",
-                                        "unblock", "kick", "rotate", "self-test"))
+                                        "unblock", "kick", "rotate", "locations", "location-add", "location-toggle", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
@@ -564,13 +669,47 @@ def main():
             raise ValueError("Master WireGuard is not configured")
         state = json.loads(STATE.read_text())
         if action == "status":
-            print(json.dumps(public_settings(state)))
+            result = public_settings(state)
+            result["locations"] = public_locations(state)
+            print(json.dumps(result))
+        elif action == "locations":
+            print(json.dumps(public_locations(state)))
+        elif action == "location-add":
+            print(json.dumps(add_location(state, json.loads(values[0]))))
+        elif action == "location-toggle":
+            print(json.dumps(toggle_location(state, values[0], values[1] == "on")))
         elif action == "start":
-            start(state)
+            started = []
+            try:
+                start(state)
+                for ident in sorted(state.get("locations", {})):
+                    with location_context(state, ident) as child:
+                        if child.get("enabled", True):
+                            start(child)
+                            started.append(ident)
+            except Exception:
+                for ident in started:
+                    with location_context(state, ident) as child:
+                        stop_interface(child)
+                stop_interface(state)
+                raise
         elif action == "stop":
+            errors = []
+            for ident in sorted(state.get("locations", {})):
+                with location_context(state, ident) as child:
+                    try:
+                        stop_interface(child)
+                    except Exception:
+                        errors.append(ident)
             stop_interface(state)
+            if errors:
+                raise RuntimeError("Unable to stop all WireGuard interfaces")
         elif action == "snapshot":
-            snapshot(state)
+            rows = snapshot(state, publish=False)
+            for ident in sorted(state.get("locations", {})):
+                with location_context(state, ident) as child:
+                    rows.extend(snapshot(child, publish=False))
+            atomic(STATS, rows, 0o644)
         elif action == "host":
             state["host"] = validate_host(values[0])
             save(state)
@@ -581,40 +720,56 @@ def main():
             except SettingsError as exc:
                 print(json.dumps(dict(ok=False, message=str(exc))))
         elif action == "enroll":
-            enroll(state, values[0])
+            name = values[0]
+            if selected_at_location(name):
+                enroll(state, name)
+            for ident in sorted(state.get("locations", {})):
+                with location_context(state, ident) as child:
+                    if selected_at_location(name):
+                        if not child.get("enabled", True):
+                            raise ValueError("Selected location disabled")
+                        enroll(child, name)
         elif action == "config":
-            sys.stdout.write(config(state, values[0]))
-        elif action == "rotate":
-            name = validate_name(values[0])
-            peer = state["peers"].get(name)
-            if not peer or not metadata_selected(name, peer):
-                raise ValueError("WireGuard credential missing")
-            peer["quarantined"] = True
-            save(state)
-            detach(state, peer)
-            private, public = keypair()
-            peer.update(private=private, public=public, hold_until=0, last_handshake=0, quarantined=False)
-            save(state)
+            if len(values) == 2:
+                with location_context(state, values[1]) as child:
+                    sys.stdout.write(config(child, values[0]))
+            else:
+                sys.stdout.write(config(state, values[0]))
         else:
             name = validate_name(values[0])
-            peer = state["peers"].get(name)
-            if peer is None:
-                return
-            if action in ("block", "kick", "delete"):
-                detach(state, peer)
-                if action == "delete":
-                    del state["peers"][name]
-                else:
-                    peer["hold_until"] = time.time() + (180 if action == "kick" else 30)
-            elif action == "unblock":
-                peer["hold_until"] = 0
-            save(state)
+            apply_peer_action(state, name, action)
+            for ident in sorted(state.get("locations", {})):
+                with location_context(state, ident) as child:
+                    apply_peer_action(child, name, action)
+
+
+def apply_peer_action(state, name, action):
+    peer = state["peers"].get(name)
+    if peer is None:
+        return
+    if action == "rotate":
+        if not metadata_selected(name, peer):
+            return
+        peer["quarantined"] = True
+        save(state)
+        detach(state, peer)
+        private, public = keypair()
+        peer.update(private=private, public=public, hold_until=0, last_handshake=0, quarantined=False)
+    elif action in ("block", "kick", "delete"):
+        detach(state, peer)
+        if action == "delete":
+            del state["peers"][name]
+        else:
+            peer["hold_until"] = time.time() + (180 if action == "kick" else 30)
+    elif action == "unblock":
+        peer["hold_until"] = 0
+    save(state)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, IndexError):
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, IndexError, KeyError, TypeError):
         # Never print subprocess arguments or outputs: key generation and
         # private configuration may be present in their exception objects.
         print("WireGuard operation failed; check root service configuration", file=sys.stderr)

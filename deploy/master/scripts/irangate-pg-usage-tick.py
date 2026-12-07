@@ -846,8 +846,8 @@ with conn.cursor() as cur:
         else:
             cur.execute("""
                 DELETE FROM active_sessions
-                WHERE source_id = %s AND client_name = %s
-            """, (source, name))
+                WHERE source_id = %s AND client_name = %s AND session_fingerprint = %s
+            """, (source, name, session))
 
         if args.verbose:
             print(
