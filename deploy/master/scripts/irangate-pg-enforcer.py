@@ -549,6 +549,7 @@ def guard_enforcer_self_test():
                                   "nodes": [{"node": "finland", "ok": True}]},
                                  catalog) == []
     assert backend_retry_targets({}, catalog) == []
+    assert backend_retry_targets({"wireguard": {"ok": False}}, catalog) == [("wireguard", None)]
     print("guarded_enforcer_self_test = PASS")
 
 

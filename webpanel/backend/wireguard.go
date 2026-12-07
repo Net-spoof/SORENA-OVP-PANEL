@@ -31,7 +31,8 @@ func validWireGuardClientName(name string) bool { return wireGuardClientName.Mat
 
 func wireGuardSelected(data map[string]interface{}) bool {
 	selected, _ := data["wireguard_enabled"].(bool)
-	return selected
+	id, _ := data["wireguard_credential_id"].(string)
+	return selected && len(id) == 32
 }
 
 func runMasterWireGuard(args ...string) ([]byte, error) {
@@ -97,7 +98,7 @@ func prepareWireGuardClientDelete(name string) error {
 	var metadata map[string]interface{}
 	if err := json.Unmarshal(data,&metadata); err != nil { return err }
 	if !wireGuardSelected(metadata) { return nil }
-	if _, err := runMasterWireGuard("block",name); err != nil { return err }
+	if _, err := runMasterWireGuard("kick",name); err != nil { return err }
 	ctx,cancel := context.WithTimeout(context.Background(),90*time.Second)
 	defer cancel()
 	// Bill observable final counters while the client metadata is still present.

@@ -488,6 +488,7 @@ func getClientsHandler(w http.ResponseWriter, r *http.Request) {
 					if diskDataBytes, err := os.ReadFile(clientJSONPath); err == nil {
 						var diskData map[string]interface{}
 						if err := json.Unmarshal(diskDataBytes, &diskData); err == nil {
+							clientMap["wireguard_enabled"] = wireGuardSelected(diskData)
 							if nodes, ok := diskData["nodes"]; ok {
 								clientMap["nodes"] = nodes
 							}
@@ -682,6 +683,11 @@ func persistCreatedClientMetadata(
 
 	clientData["nodes"] = selectedNodes
 	clientData["wireguard_enabled"] = wireGuardEnabled
+	if wireGuardEnabled {
+		id := make([]byte, 16)
+		if _, err := rand.Read(id); err != nil { return fmt.Errorf("generate WireGuard identity: %w", err) }
+		clientData["wireguard_credential_id"] = hex.EncodeToString(id)
+	}
 
 	clientData["openvpn_port_locations"] =
 		append(
@@ -925,6 +931,8 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
+	clientCreateIdentityMu.Lock()
+	defer clientCreateIdentityMu.Unlock()
 	vars := mux.Vars(r)
 	name := vars["name"]
 	if err := prepareWireGuardClientDelete(name); err != nil {

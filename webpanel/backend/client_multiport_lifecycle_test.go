@@ -147,6 +147,7 @@ func TestPersistCreatedClientMetadataAtomic(
 		)
 	}
 
+	if !wireGuardSelected(data) { t.Fatal("WireGuard selection/credential identity not persisted") }
 	nodes :=
 		data["nodes"].([]interface{})
 

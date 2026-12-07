@@ -91,8 +91,8 @@ def iface_identity():
 def firewall(state, enable):
     egress = state["egress"]
     rules = [
-        ("filter", "INPUT", ["-i", IFACE, "-j", "DROP"]),
         ("filter", "INPUT", ["-p", "udp", "--dport", str(state["port"]), "-j", "ACCEPT"]),
+        ("filter", "INPUT", ["-i", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-i", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-o", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-i", IFACE, "-o", egress, "-s", str(NETWORK), "-j", "ACCEPT"]),
@@ -182,18 +182,26 @@ def detach(state, peer):
     save(state)
 
 
-def metadata_selected(name):
+def metadata_id(name):
     try:
         data = json.loads((CLIENTS / (validate_name(name) + ".json")).read_text())
-        return data.get("wireguard_enabled") is True
+        ident = data.get("wireguard_credential_id", "")
+        if data.get("wireguard_enabled") is True and isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{32}", ident):
+            return ident
     except (OSError, ValueError, AttributeError):
-        return False
+        pass
+    return None
+
+
+def metadata_selected(name, peer=None):
+    ident = metadata_id(name)
+    return bool(ident and (peer is None or peer.get("id") == ident))
 
 
 def metadata_permits(name):
     try:
         data = json.loads((CLIENTS / (validate_name(name) + ".json")).read_text())
-        if data.get("wireguard_manual_disabled") is True:
+        if data.get("wireguard_manual_disabled") is True or data.get("admin_suspended") is True:
             return False
         raw = data.get("expires_at")
         if raw and not str(raw).startswith("0001-01-01"):
@@ -232,7 +240,7 @@ def database_eligibility():
 
 def eligible(name, peer, allowed):
     permitted, maximum, active = allowed.get(name, (False, 1, 0))
-    return (metadata_selected(name) and metadata_permits(name) and permitted and active < max(1, maximum)
+    return (metadata_selected(name, peer) and metadata_permits(name) and permitted and active < max(1, maximum)
             and peer.get("hold_until", 0) <= time.time()
             and not (Path("/etc/openvpn/blocked-clients") / name).exists())
 
@@ -262,7 +270,7 @@ def snapshot(state):
     now = time.time()
     rows = []
     for name, p in state["peers"].items():
-        if not metadata_selected(name):
+        if not metadata_selected(name, p):
             continue
         hs = int((handshakes.get(p["public"]) or [0])[0])
         online = up and eligible(name, p, allowed) and 0 < hs <= now and now-hs <= FRESH
@@ -283,10 +291,15 @@ def snapshot(state):
 
 def enroll(state, name):
     validate_name(name)
-    if not metadata_selected(name):
+    ident = metadata_id(name)
+    if not ident:
         raise ValueError("WireGuard is not selected for this client")
     if name in state["peers"]:
-        raise ValueError("WireGuard credential already exists; explicit recovery required")
+        old = state["peers"][name]
+        if old["id"] == ident:
+            raise ValueError("WireGuard credential already exists; explicit recovery required")
+        detach(state, old)
+        del state["peers"][name]
     used = {p["ip"] for p in state["peers"].values()}
     addr = next((str(ip) for ip in NETWORK.hosts()
                  if str(ip) not in used and ip != NETWORK.network_address + 1), None)
@@ -294,18 +307,18 @@ def enroll(state, name):
         raise RuntimeError("WireGuard address pool exhausted")
     private, public = keypair()
     state["peers"][name] = dict(private=private, public=public, ip=addr,
-                               id=uuid.uuid4().hex, rx=0, tx=0,
+                               id=ident, rx=0, tx=0,
                                raw_rx=0, raw_tx=0, interface=None)
     save(state)
 
 
 def config(state, name):
     validate_name(name)
-    if not metadata_selected(name) or name not in state["peers"]:
+    if name not in state["peers"] or not metadata_selected(name, state["peers"][name]):
         raise ValueError("WireGuard not selected or credentials unavailable")
     p = state["peers"][name]
     permitted, _, _ = database_eligibility().get(name, (False, 1, 0))
-    if not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
+    if p.get("hold_until", 0) > 10**12 or not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
         raise ValueError("WireGuard access is currently disabled")
     return ("[Interface]\nPrivateKey = " + p["private"] + "\nAddress = " + p["ip"]
             + "/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + state["public"]
@@ -332,7 +345,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
                                         "host", "enroll", "delete", "config", "block",
-                                        "unblock", "kick", "self-test"))
+                                        "unblock", "kick", "rotate", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
@@ -373,9 +386,11 @@ def main():
             start(state)
         elif action == "stop":
             if iface_identity():
-                capture(state)
-                run("ip", "link", "del", IFACE)
-                firewall(state, False)
+                try:
+                    capture(state)
+                finally:
+                    run("ip", "link", "del", IFACE)
+                    firewall(state, False)
             atomic(STATS, [], 0o644)
         elif action == "snapshot":
             snapshot(state)
@@ -386,6 +401,16 @@ def main():
             enroll(state, values[0])
         elif action == "config":
             sys.stdout.write(config(state, values[0]))
+        elif action == "rotate":
+            name = validate_name(values[0])
+            peer = state["peers"].get(name)
+            if not peer or not metadata_selected(name, peer):
+                raise ValueError("WireGuard credential missing")
+            peer["hold_until"] = 2**53
+            detach(state, peer)
+            private, public = keypair()
+            peer.update(private=private, public=public, hold_until=0, last_handshake=0)
+            save(state)
         else:
             name = validate_name(values[0])
             peer = state["peers"].get(name)

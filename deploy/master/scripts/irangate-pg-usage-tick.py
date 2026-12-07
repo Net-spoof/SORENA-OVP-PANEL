@@ -767,6 +767,8 @@ with conn.cursor() as cur:
             # local and node inputs are cumulative counters. IKEv2 counters are
             # per-SA, but each SA has its own accounting_source epoch key, so the
             # same monotonic/reset math is safe for every persisted stream.
+            if source == "wireguard" and total < old_total:
+                raise RuntimeError("WireGuard durable counter decreased; refusing duplicate billing")
             if total >= old_total:
                 drx = max(0, rx - old_rx)
                 dtx = max(0, tx - old_tx)

@@ -75,9 +75,16 @@ def node_unblock(client):
 env = load_env()
 
 print("===== capture current baselines before reset =====")
+wg_selected = False
+try:
+    wg_selected = json.loads((Path("/opt/irangate/database/clients") / (name + ".json")).read_text()).get("wireguard_enabled") is True
+except (OSError, ValueError, AttributeError):
+    pass
+if wg_selected:
+    subprocess.run(["/usr/local/sbin/irangate-wireguard", "kick", name], check=True)
 subprocess.run(
     ["/usr/local/bin/irangate-pg-usage-tick.py", "--apply"],
-    check=False
+    check=wg_selected
 )
 
 conn = psycopg2.connect(env["IRANGATE_DB_DSN"])
@@ -147,6 +154,8 @@ conn.close()
 
 local_unblock(name)
 node_unblock(name)
+if wg_selected:
+    subprocess.run(["/usr/local/sbin/irangate-wireguard", "unblock", name], check=True)
 
 print("===== refresh mirror after reset =====")
 subprocess.run(
