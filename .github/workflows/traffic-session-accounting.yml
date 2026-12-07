@@ -50,7 +50,7 @@ jobs:
           python3 deploy/master/wireguard/irangate-wireguard self-test
           python3 deploy/master/wireguard/test_wireguard.py
           python3 deploy/master/scripts/irangate-pg-enforcer.py --self-test
-          bash -n install.sh scripts/install-wireguard-master.sh scripts/offline/install-master-from-bundle.sh scripts/offline/build-release-bundle.sh scripts/apply-panel-extras.sh
+          for f in install.sh scripts/install-wireguard-master.sh scripts/offline/install-master-from-bundle.sh scripts/offline/build-release-bundle.sh scripts/apply-panel-extras.sh; do bash -n "$f"; done
           bash scripts/offline/verify-release-content.sh
       - uses: actions/setup-go@v5
         with:

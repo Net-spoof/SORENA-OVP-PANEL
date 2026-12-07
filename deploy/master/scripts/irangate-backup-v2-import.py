@@ -1725,7 +1725,7 @@ def validate_wireguard_archive(root: Path) -> None:
         state = json.loads(path.read_text())
         if not (1 <= state["port"] <= 65535 and state["port"] not in (500,4500)):
             raise ValueError("port")
-        if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
+        if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
             raise ValueError("host")
         def key(value):
             return len(base64.b64decode(value, validate=True)) == 32

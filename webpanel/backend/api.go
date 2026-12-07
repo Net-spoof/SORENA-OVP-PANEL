@@ -921,6 +921,13 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	invalidateClientsCache()
+	if req.WireGuardEnabled {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-sync-clients.service").Run(); err != nil {
+			log.Printf("WireGuard client %s waiting for scheduled metadata sync", req.Name)
+		}
+		cancel()
+	}
 
 	sendSuccess(w, "Client created successfully", map[string]interface{}{
 		"name":                   req.Name,

@@ -96,6 +96,11 @@ tar -xzf "$WORK/source.tar.gz" --strip-components=1 -C "$WORK/source"
 SRC="$WORK/source"
 [[ -s "$SRC/webpanel/backend/go.mod" ]] || die "Incomplete backend"
 python3 -m py_compile "$SRC/deploy/master/scripts/irangate_local_snapshot.py" "$SRC/deploy/master/scripts/irangate-pg-sync-sessions.py"
+if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
+    python3 "$SRC/deploy/master/wireguard/irangate-wireguard" self-test
+    python3 "$SRC/deploy/master/wireguard/test_wireguard.py"
+    bash -n "$SRC/scripts/install-wireguard-master.sh"
+fi
 for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate-node-usage-sync.py; do
     python3 -m py_compile "$SRC/deploy/master/scripts/$tool"
     python3 "$SRC/deploy/master/scripts/$tool" --self-test

@@ -525,6 +525,7 @@ counter_reset = 0
 delta_count = 0
 added_total = 0
 local_added_total = 0
+wireguard_added_total = 0
 active_count = 0
 
 with conn.cursor() as cur:
@@ -648,7 +649,7 @@ with conn.cursor() as cur:
         action = "baseline"
 
         def add_usage_delta(action_name, add_rx, add_tx, add_total):
-            global delta_count, added_total, local_added_total
+            global delta_count, added_total, local_added_total, wireguard_added_total
             if add_total <= 0:
                 return action_name + "_NO_BYTES"
 
@@ -656,6 +657,8 @@ with conn.cursor() as cur:
             added_total += add_total
             if source == "local":
                 local_added_total += add_total
+            if source == "wireguard":
+                wireguard_added_total += add_total
 
             cur.execute("""
                 UPDATE traffic_totals
@@ -884,7 +887,8 @@ if args.apply:
         raise SystemExit(
             "V6_MIGRATION_REFUSED_LOCAL_DELTA bytes=" + str(local_added_total)
         )
-    if local_v5_migration and added_total != 0:
+    # Fresh, uniquely identified WireGuard credentials have no pre-v5 history.
+    if local_v5_migration and added_total - wireguard_added_total != 0:
         conn.rollback()
         conn.close()
         raise SystemExit(
