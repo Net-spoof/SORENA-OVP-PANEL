@@ -233,6 +233,8 @@ def add_location(root, request):
         raise SettingsError("UDP port already occupied")
     host = validate_host(request.get("host") or root["host"])
     address = validate_address(request.get("address"))
+    dns = validate_dns(request.get("dns", root.get("dns", DEFAULT_DNS)))
+    mtu = validate_mtu(request.get("mtu", root.get("mtu", DEFAULT_MTU)))
     if any(address.network.overlaps(server_address(x).network) for x in existing):
         raise SettingsError("Location subnet overlaps another WireGuard subnet")
     validate_route_overlap(address)
@@ -242,7 +244,7 @@ def add_location(root, request):
         raise SettingsError("UDP port reserved for internal routing")
     private, public = keypair()
     locations[ident] = dict(tproxy_port=tproxy_port, name=name.strip(), host=host, port=port, address=str(address),
-                            dns=root.get("dns", DEFAULT_DNS), mtu=root.get("mtu", DEFAULT_MTU),
+                            dns=dns, mtu=mtu,
                             private=private, public=public, peers={}, enabled=True)
     save(root)
     try:

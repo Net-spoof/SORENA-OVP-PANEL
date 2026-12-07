@@ -150,7 +150,9 @@
               <div><label>Display Name<input id="wgLocationName" required maxlength="80" placeholder="Turkey" class="border rounded-lg"></label></div>
               <div><label>Public IP / Domain<input id="wgLocationHost" placeholder="Use main WireGuard host" class="border rounded-lg"></label></div>
               <div><label>WireGuard UDP Port<input id="wgLocationPort" required type="number" min="1" max="65535" placeholder="51821" class="border rounded-lg"></label></div>
-              <div><label>Server Address / CIDR<input id="wgLocationAddress" required placeholder="10.78.0.1/16" class="border rounded-lg"></label></div>
+              <div><label>Server Address / CIDR<input id="wgLocationAddress" required placeholder="10.78.0.1/16" class="border rounded-lg"></label><p class="text-xs text-gray-500 mt-1">Unique private subnet, e.g. 10.78.0.1/16.</p></div>
+              <div><label>DNS Servers<input id="wgLocationDNS" placeholder="1.1.1.1, 8.8.8.8" class="border rounded-lg"></label><p class="text-xs text-gray-500 mt-1">Up to 8 IPv4 DNS servers, separated by commas or spaces. Leave blank to inherit Master.</p></div>
+              <div><label>Client MTU<input id="wgLocationMTU" type="number" min="576" max="1500" step="1" placeholder="1420" class="border rounded-lg"></label><p class="text-xs text-gray-500 mt-1">576–1500. Leave blank to inherit Master.</p></div>
               <div class="md:col-span-2 xl:col-span-3 flex justify-end">
                 <button id="wgLocationCreate" type="submit" disabled class="text-white rounded-lg px-5 py-2">Create WireGuard Port</button>
               </div>
@@ -1470,6 +1472,8 @@ async function loadWGLocations() {
     try {
         const res = await apiRequest('/wireguard/status');
         const data = res.data || {};
+        document.getElementById('wgLocationDNS').placeholder = (data.dns || ['1.1.1.1']).join(', ');
+        document.getElementById('wgLocationMTU').placeholder = String(data.mtu || 1420);
         const ready = data.enabled === true && data.running === true;
         create.disabled = !ready;
         status.textContent = ready ? 'Master WireGuard is running — UDP ' + data.port : 'Master WireGuard is not ready. Check the service, then refresh.';
@@ -1478,7 +1482,7 @@ async function loadWGLocations() {
             const row = document.createElement('div');
             row.className = 'flex flex-wrap items-center justify-between gap-2 border rounded-lg p-3';
             const label = document.createElement('span');
-            label.textContent = item.name + ' · UDP ' + item.port + ' · ' + item.address + ' · ' + (item.running ? 'Running' : 'Stopped');
+            label.textContent = item.name + ' · UDP ' + item.port + ' · ' + item.address + ' · DNS: ' + (item.dns || []).join(', ') + ' · MTU: ' + item.mtu + ' · ' + (item.running ? 'Running' : 'Stopped');
             const btn = document.createElement('button');
             btn.className = 'border rounded-lg px-3 py-1';
             btn.textContent = item.enabled ? 'Disable' : 'Enable';
@@ -1530,7 +1534,10 @@ document.getElementById('wgLocationForm').addEventListener('submit',async event=
     const button=document.getElementById('wgLocationCreate');
     button.disabled=true;
     try {
-        await apiRequest('/wireguard/locations',{method:'POST',body:JSON.stringify({id:get('wgLocationID'),name:get('wgLocationName'),host:get('wgLocationHost'),port:Number(get('wgLocationPort')),address:get('wgLocationAddress')})});
+        const payload = {id:get('wgLocationID'),name:get('wgLocationName'),host:get('wgLocationHost'),port:Number(get('wgLocationPort')),address:get('wgLocationAddress')};
+        if(get('wgLocationDNS')) payload.dns = get('wgLocationDNS').split(/[,\s]+/).filter(Boolean);
+        if(get('wgLocationMTU')) payload.mtu = Number(get('wgLocationMTU'));
+        await apiRequest('/wireguard/locations',{method:'POST',body:JSON.stringify(payload)});
         event.target.reset();
         showMessage('WireGuard port created');
     } catch(err) { showMessage(err.message,'error'); }

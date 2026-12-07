@@ -98,6 +98,8 @@ func createWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
         Host string `json:"host"`
         Address string `json:"address"`
         Port int `json:"port"`
+        DNS *[]string `json:"dns,omitempty"`
+        MTU *int `json:"mtu,omitempty"`
     }
     if err := json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req); err != nil || !wgLocationID.MatchString(req.ID) || req.ID == "primary" || !getMasterWireGuardStatus().Running {
         sendError(w,"Invalid location or Master WireGuard not running",400); return
@@ -106,7 +108,7 @@ func createWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
     if err != nil { sendError(w,"Invalid location",400); return }
     out,err := runMasterWireGuard("location-add",string(payload))
     var result []wireGuardLocation
-    if err != nil || json.Unmarshal(out,&result)!=nil { sendError(w,"Location creation failed; check UDP port, subnet overlap and listener status",400); return }
+    if err != nil || json.Unmarshal(out,&result)!=nil { sendError(w,"Location creation failed; check UDP port, subnet overlap, DNS, MTU and listener status",400); return }
     sendSuccess(w,"WireGuard location created",result)
 }
 

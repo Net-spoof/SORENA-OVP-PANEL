@@ -159,6 +159,22 @@ with tempfile.TemporaryDirectory() as d:
             with patch.object(wg,"database_eligibility",return_value={name:(True,2,0)}):
                 rows = wg.snapshot(child,publish=False)
                 assert rows[0]["current_received"] == saved["rx"] and not rows[0]["connected"]
+    # Create-time DNS and MTU must be validated before starting a listener.
+    with patch.object(wg,"iface_identity",return_value="boot:20"), patch.object(wg,"validate_route_overlap"), patch.object(wg,"run") as command, patch.object(wg,"keypair",return_value=("secret","public")), patch.object(wg,"start") as start:
+        command.return_value.stdout = ""
+        request = dict(id="finland",name="Finland",port=51823,address="10.80.0.1/16",dns=["1.1.1.1","8.8.8.8"],mtu=1280)
+        for invalid in (dict(mtu=1501),dict(dns=["invalid"]),dict(dns=[])):
+            try:
+                wg.add_location(state,dict(request,**invalid))
+                raise AssertionError("invalid create settings accepted")
+            except wg.SettingsError:
+                pass
+        assert not start.called
+        wg.add_location(state,request)
+        child = state["locations"]["finland"]
+        assert child["dns"] == ["1.1.1.1","8.8.8.8"] and child["mtu"] == 1280
+        assert child["address"] == "10.80.0.1/16"
+        assert json.loads(wg.STATE.read_text())["locations"]["finland"]["mtu"] == 1280
     p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id="b"*32)))
     assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
     assert not wg.eligible(name,peer,{name:(True,2,0)})
