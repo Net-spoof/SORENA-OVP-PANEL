@@ -179,6 +179,10 @@ def firewall(state, enable):
     rules = [
         ("filter", "INPUT", ["-p", "udp", "--dport", str(state["port"]), "-j", "ACCEPT"]),
         ("filter", "INPUT", ["-i", IFACE, "-j", "DROP"]),
+        # Accept only server-marked transparent proxy traffic; ordinary
+        # access from WireGuard to host services remains blocked.
+        ("filter", "INPUT", ["-i", IFACE, "-p", "tcp", "-m", "mark", "--mark", "100", "-j", "ACCEPT"]),
+        ("filter", "INPUT", ["-i", IFACE, "-p", "udp", "-m", "mark", "--mark", "100", "-j", "ACCEPT"]),
         ("filter", "FORWARD", ["-i", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-o", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-i", IFACE, "-o", egress, "-s", network, "-j", "ACCEPT"]),

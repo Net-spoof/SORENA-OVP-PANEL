@@ -20,3 +20,7 @@ This adds an opt-in WireGuard listener on the Master only. Do not deploy directl
 5. Confirm DNS, cloud firewall, existing outbounds/port-location routing and IPv4 forwarding work on the actual host.
 
 Unit tests are not a live multi-protocol production test.
+
+## WireGuard Outbounds
+
+Routing → select WireGuard — UDP <configured port> → select outbound(s) → Activate. Independent TCP/UDP TPROXY port 12346, mark 100. Binding follows surena-wg across pool changes. Private-destination bypass and non-TCP/UDP forwarding retain existing behavior. Routing reset/failure can return traffic to direct; this is not a kill switch. Select Direct and Activate for server egress. Restart WireGuard after updating firewall code. Verify public egress, UDP/DNS, existing OpenVPN/IKEv2 and shared accounting on staging.

@@ -890,7 +890,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const p = profiles[select.value] || profiles["443"];
 
-        portInput.value = select.value;
+        portInput.value = String(p.port || select.value);
         portInput.dispatchEvent(new Event("input", { bubbles: true }));
         portInput.dispatchEvent(new Event("change", { bubbles: true }));
 
@@ -1108,7 +1108,8 @@ document.addEventListener('DOMContentLoaded', () => {
     ensureStyle();
 
     const port = getSelectedPort();
-    const inbound = inboundMap[port] || inboundMap["443"];
+    const dynamic = window.irangateRoutingInboundProfiles?.[port];
+    const inbound = dynamic || inboundMap[port] || inboundMap["443"];
     const mode = getMode();
     const strategy = getStrategy();
     const selected = getCheckedOutbounds();
@@ -1133,7 +1134,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
         <div class="ir-route-stat">
           <div class="ir-route-label">Port</div>
-          <div class="ir-route-value">${escapeHtml(port)} UDP</div>
+          <div class="ir-route-value">${escapeHtml(dynamic?.port || port)} UDP</div>
         </div>
       </div>
 
@@ -1197,6 +1198,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.irangateRoutingInboundProfiles || {};
 
     let portLocations = [];
+    let wireguardStatus = null;
 
     function normalizeLocations(value) {
         if (!value) return [];
@@ -1217,6 +1219,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function routeInboundTag(profile) {
+        if (profile?.inboundType === 'wireguard') return 'wireguard-master';
         if (!profile || profile.locationId === 'primary') {
             return 'openvpn-' + String(profile?.port || 443);
         }
@@ -1239,8 +1242,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function populateInboundSelector() {
-        delete profiles['500'];
-        delete profiles['4500'];
+        for (const key of Object.keys(profiles)) delete profiles[key];
 
         profiles['443'] = {
             name: 'OpenVPN اصلی + IKEv2',
@@ -1285,6 +1287,15 @@ document.addEventListener('DOMContentLoaded', () => {
             };
         }
 
+        if (wireguardStatus?.enabled && wireguardStatus?.running && wireguardStatus.port) {
+            const port = Number(wireguardStatus.port);
+            profiles['wg-' + port] = {
+                key: 'wg-' + port, inboundType: 'wireguard', name: 'WireGuard',
+                title: 'WireGuard — UDP ' + port, badge: 'WG', portText: 'UDP ' + port,
+                note: 'Independent WireGuard outbound', port, locationId: 'wireguard-master',
+                interface: 'surena-wg', subnet: wireguardStatus.address, tproxyPort: 12346
+            };
+        }
         const select =
             document.getElementById('inboundPortSelect');
 
@@ -1302,13 +1313,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         select.innerHTML = ordered.map(profile => {
             const selected =
-                String(profile.port) === previous
+                String(profile.key || profile.port) === previous
                     ? ' selected'
                     : '';
 
             return (
                 '<option value="' +
-                esc(profile.port) +
+                esc(profile.key || profile.port) +
                 '" data-location-id="' +
                 esc(profile.locationId) +
                 '"' +
@@ -1528,6 +1539,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify({
                         port: profile.port,
                         location_id: profile.locationId,
+                        inbound_type: profile.inboundType || "openvpn",
                         mode,
                         outbounds: outboundsCsv
                     })
@@ -1573,6 +1585,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify({
                         port: profile.port,
                         location_id: profile.locationId,
+                        inbound_type: profile.inboundType || "openvpn",
                         mode,
                         outbounds: outboundsCsv
                     })
@@ -1638,6 +1651,10 @@ document.addEventListener('DOMContentLoaded', () => {
         silent = false
     ) {
         try {
+            const wgResponse = await apiRequest('/wireguard/status');
+            wireguardStatus = payloadData(wgResponse);
+        } catch (_) { wireguardStatus = null; }
+        try {
             const locationsResponse =
                 await apiRequest(
                     '/openvpn-port-locations'
@@ -1697,7 +1714,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (description) {
                 description.textContent =
-                    'Route the primary VPN and each OpenVPN port location through independent outbound strategies.';
+                    'Route the primary VPN, WireGuard and each OpenVPN port location through independent outbound strategies.';
             }
 
             populateInboundSelector();
