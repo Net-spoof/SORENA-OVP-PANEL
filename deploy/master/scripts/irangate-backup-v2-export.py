@@ -1488,8 +1488,10 @@ def main() -> int:
                     for client_path in (stage / "runtime/database/clients").glob("*.json"):
                         client = json.loads(client_path.read_text())
                         if client.get("wireguard_enabled") is True:
-                            peer = wg["peers"].get(client_path.stem)
-                            if not peer or peer.get("id") != client.get("wireguard_credential_id"):
+                            stores = [wg] if client.get("wireguard_primary", True) else []
+                            for ident in client.get("wireguard_locations") or []:
+                                stores.append(wg.get("locations", {}).get(ident, {}))
+                            if not stores or any(store.get("peers", {}).get(client_path.stem, {}).get("id") != client.get("wireguard_credential_id") for store in stores):
                                 raise RuntimeError("WireGuard credential/metadata mismatch; refusing inconsistent backup")
                 components.append("master-wireguard")
             copy_runtime_extras(stage)

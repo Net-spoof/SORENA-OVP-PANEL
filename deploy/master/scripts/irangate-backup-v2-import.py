@@ -1716,49 +1716,74 @@ def validate_wireguard_archive(root: Path) -> None:
     for client_path in (root / "runtime/database/clients").glob("*.json"):
         client = json.loads(client_path.read_text())
         if client.get("wireguard_enabled") is True:
-            selected[client_path.stem] = client.get("wireguard_credential_id")
+            selected[client_path.stem] = client
     if not path.is_file():
         if selected:
             fail("WireGuard backup lacks credential store")
         return
     try:
         state = json.loads(path.read_text())
-        if not (1 <= state["port"] <= 65535 and state["port"] not in (500,4500)):
-            raise ValueError("port")
-        if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
-            raise ValueError("host")
-        def key(value):
-            return len(base64.b64decode(value, validate=True)) == 32
-        if not key(state["private"]) or not key(state["public"]):
-            raise ValueError("server key")
-        address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
-        network = address.network
-        private_networks = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
-        if not 8 <= network.prefixlen <= 30 or not any(network.subnet_of(x) for x in private_networks) or address.ip in (network.network_address, network.broadcast_address):
-            raise ValueError("address pool")
-        dns = state.get("dns", ["1.1.1.1"])
-        mtu = state.get("mtu", 1420)
-        if not isinstance(dns, list) or not 1 <= len(dns) <= 8 or type(mtu) is not int or not 576 <= mtu <= 1500:
-            raise ValueError("DNS or MTU")
-        for resolver in dns:
-            if not isinstance(resolver, str): raise ValueError("DNS")
-            ip = ipaddress.IPv4Address(resolver)
-            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
-                raise ValueError("DNS")
-        ids, ips, keys = set(), set(), set()
-        for name, peer in state["peers"].items():
-            ip = ipaddress.ip_address(peer["ip"])
-            if not re.fullmatch(r"[A-Za-z0-9_-]{3,50}", name) or not re.fullmatch(r"[0-9a-f]{32}", peer["id"]):
-                raise ValueError("identity")
-            if not key(peer["private"]) or not key(peer["public"]) or peer["public"] in keys or peer["id"] in ids or ip in ips:
-                raise ValueError("duplicate or malformed peer")
-            if ip not in network or ip in (network.network_address, address.ip, network.broadcast_address):
-                raise ValueError("address")
-            if any(type(peer[k]) is not int or peer[k] < 0 for k in ("rx","tx","raw_rx","raw_tx")):
-                raise ValueError("counters")
-            ids.add(peer["id"]); ips.add(ip); keys.add(peer["public"])
-        for name, ident in selected.items():
-            if not ident or state["peers"].get(name, {}).get("id") != ident:
+        primary = state
+        locations = primary.get("locations", {})
+        if not isinstance(locations, dict) or len(locations) > 8 or "primary" in locations:
+            raise ValueError("locations")
+        ports, networks, tproxies = set(), [], set()
+        for loc_id, state in [("primary", primary)] + list(locations.items()):
+            if loc_id != "primary":
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,10}", loc_id) or type(state.get("enabled")) is not bool or not isinstance(state.get("name"),str):
+                    raise ValueError("location")
+                proxy = state["tproxy_port"]
+                if type(proxy) is not int or proxy not in range(12601,12609) or proxy in tproxies:
+                    raise ValueError("TPROXY port")
+                tproxies.add(proxy)
+            if state["port"] in ports:
+                raise ValueError("duplicate port")
+            ports.add(state["port"])
+            if not (1 <= state["port"] <= 65535 and state["port"] not in (500,4500)):
+                raise ValueError("port")
+            if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
+                raise ValueError("host")
+            def key(value):
+                return len(base64.b64decode(value, validate=True)) == 32
+            if not key(state["private"]) or not key(state["public"]):
+                raise ValueError("server key")
+            address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
+            network = address.network
+            private_networks = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+            if not 8 <= network.prefixlen <= 30 or not any(network.subnet_of(x) for x in private_networks) or address.ip in (network.network_address, network.broadcast_address):
+                raise ValueError("address pool")
+            dns = state.get("dns", ["1.1.1.1"])
+            mtu = state.get("mtu", 1420)
+            if not isinstance(dns, list) or not 1 <= len(dns) <= 8 or type(mtu) is not int or not 576 <= mtu <= 1500:
+                raise ValueError("DNS or MTU")
+            for resolver in dns:
+                if not isinstance(resolver, str): raise ValueError("DNS")
+                ip = ipaddress.IPv4Address(resolver)
+                if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+                    raise ValueError("DNS")
+            ids, ips, keys = set(), set(), set()
+            for name, peer in state["peers"].items():
+                ip = ipaddress.ip_address(peer["ip"])
+                if not re.fullmatch(r"[A-Za-z0-9_-]{3,50}", name) or not re.fullmatch(r"[0-9a-f]{32}", peer["id"]):
+                    raise ValueError("identity")
+                if not key(peer["private"]) or not key(peer["public"]) or peer["public"] in keys or peer["id"] in ids or ip in ips:
+                    raise ValueError("duplicate or malformed peer")
+                if ip not in network or ip in (network.network_address, address.ip, network.broadcast_address):
+                    raise ValueError("address")
+                if any(type(peer[k]) is not int or peer[k] < 0 for k in ("rx","tx","raw_rx","raw_tx")):
+                    raise ValueError("counters")
+                ids.add(peer["id"]); ips.add(ip); keys.add(peer["public"])
+            if any(network.overlaps(existing) for existing in networks):
+                raise ValueError("overlapping WireGuard networks")
+            networks.append(network)
+        for name, client in selected.items():
+            ident = client.get("wireguard_credential_id")
+            stores = [primary] if client.get("wireguard_primary",True) else []
+            choices = client.get("wireguard_locations") or []
+            if not isinstance(choices,list) or len(set(choices)) != len(choices):
+                raise ValueError("invalid location selection")
+            stores.extend(locations[x] for x in choices)
+            if not stores or not ident or any(store["peers"].get(name,{}).get("id") != ident for store in stores):
                 raise ValueError("credential mapping")
     except (ValueError, KeyError, TypeError, AttributeError):
         fail("WireGuard backup credential or ledger validation failed")
@@ -2096,8 +2121,9 @@ def restore_filesystem(
             fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)
             if wg_source.is_file():
                 state = json.loads(wg_source.read_text())
-                for peer in state["peers"].values():
-                    peer.update(interface=None, raw_rx=0, raw_tx=0)
+                for listener in [state] + list(state.get("locations", {}).values()):
+                    for peer in listener["peers"].values():
+                        peer.update(interface=None, raw_rx=0, raw_tx=0, last_handshake=0)
                 fd, temporary = tempfile.mkstemp(dir=wg_dest.parent, prefix=".wg-restore-")
                 try:
                     with os.fdopen(fd, "w") as out:

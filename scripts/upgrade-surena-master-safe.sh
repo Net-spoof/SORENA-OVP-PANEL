@@ -138,7 +138,7 @@ for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
          irangate-backup-v2-export.py irangate-backup-v2-import.py \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     [[ ! -f "/usr/local/bin/$f" ]] || cp -a "/usr/local/bin/$f" "$BACK/bin/"
 done
 for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard; do
@@ -182,7 +182,7 @@ install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
 for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"
 done
 if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then

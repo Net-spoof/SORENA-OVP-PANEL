@@ -215,6 +215,8 @@ def add_location(root, request):
         raise SettingsError("Location ID: 1–11 lowercase letters, digits or hyphens")
     if not isinstance(name, str) or not name.strip() or len(name) > 80:
         raise SettingsError("Location name required (maximum 80 characters)")
+    if not iface_identity():
+        raise SettingsError("Start Master WireGuard before adding locations")
     locations = root.setdefault("locations", {})
     if ident in locations or len(locations) >= 8:
         raise SettingsError("Duplicate location ID or maximum eight additional ports")
@@ -253,6 +255,8 @@ def add_location(root, request):
 def toggle_location(root, ident, enabled):
     if ident not in root.get("locations", {}) or type(enabled) is not bool:
         raise SettingsError("Unknown location or invalid state")
+    if not iface_identity():
+        raise SettingsError("Start Master WireGuard before changing locations")
     with location_context(root, ident) as state:
         if enabled:
             start(state)
@@ -668,7 +672,7 @@ def main():
             if action == "snapshot":
                 atomic(STATS, [], 0o644)
                 return
-            if action in ("block", "unblock", "kick", "delete", "stop"):
+            if action in ("block", "unblock", "kick", "kick-session", "delete", "stop"):
                 return
             raise ValueError("Master WireGuard is not configured")
         state = json.loads(STATE.read_text())
