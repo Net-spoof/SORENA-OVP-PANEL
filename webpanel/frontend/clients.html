@@ -253,6 +253,7 @@
                         <input type="checkbox" id="clientWireGuard" disabled>
                         <span id="clientWireGuardLabel">Master WireGuard (unavailable)</span>
                     </label>
+                    <div id="clientWGLocations" class="space-y-2 mt-2"></div>
                 </div>
 
                 <div class="flex gap-4">
@@ -1191,6 +1192,8 @@
             const wg = document.getElementById('clientWireGuard');
             wg.checked = false;
             wg.disabled = true;
+            const wgLocations = document.getElementById('clientWGLocations');
+            wgLocations.replaceChildren();
             const label = document.getElementById('clientWireGuardLabel');
             label.textContent = 'Master WireGuard (unavailable)';
             try {
@@ -1199,6 +1202,12 @@
                 if (res.ok && result.success && result.data.enabled && result.data.running) {
                     wg.disabled = false;
                     label.textContent = 'Master WireGuard — UDP ' + result.data.port;
+                    for (const loc of (result.data.locations || [])) {
+                        if (!loc.enabled || !loc.running) continue;
+                        const row = document.createElement('label'); row.className='flex items-center gap-2';
+                        const check = document.createElement('input'); check.type='checkbox'; check.className='client-wg-location'; check.value=loc.id;
+                        row.append(check, document.createTextNode('WireGuard — '+loc.name+' — UDP '+loc.port)); wgLocations.append(row);
+                    }
                 }
             } catch (_) {}
         }
@@ -1706,7 +1715,8 @@
                         connection_limit: connectionLimit,
                         nodes: (selectedNodes && selectedNodes.length ? selectedNodes : ['local']),
                         openvpn_port_locations: getSelectedClientPortLocations(),
-                        wireguard_enabled: !document.getElementById("clientWireGuard").disabled && document.getElementById("clientWireGuard").checked
+                        wireguard_enabled: !document.getElementById("clientWireGuard").disabled && document.getElementById("clientWireGuard").checked,
+                        wireguard_locations: [...document.querySelectorAll(".client-wg-location:checked")].map(x=>x.value)
                     })
                 });
                 

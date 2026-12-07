@@ -120,6 +120,19 @@
             </div>
         </div>
 
+        <section class="mt-8 border-t border-gray-200 pt-8">
+          <h2 class="text-2xl font-bold text-gray-800">Local WireGuard Port Locations</h2>
+          <p class="text-sm text-gray-500 mt-1 mb-4">Independent WireGuard UDP ports on this Master. Each location needs a unique, non-overlapping private subnet.</p>
+          <form id="wgLocationForm" class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
+            <label>ID<input id="wgLocationID" required pattern="[a-z0-9][a-z0-9-]{0,10}" maxlength="11" placeholder="turkey" class="w-full border rounded-lg p-2"></label>
+            <label>Name<input id="wgLocationName" required maxlength="80" placeholder="Turkey" class="w-full border rounded-lg p-2"></label>
+            <label>Public IP / Domain<input id="wgLocationHost" placeholder="Use main WireGuard host" class="w-full border rounded-lg p-2"></label>
+            <label>UDP Port<input id="wgLocationPort" required type="number" min="1" max="65535" placeholder="51821" class="w-full border rounded-lg p-2"></label>
+            <label>Server Address / CIDR<input id="wgLocationAddress" required placeholder="10.78.0.1/16" class="w-full border rounded-lg p-2"></label>
+            <button id="wgLocationCreate" type="submit" class="bg-blue-600 text-white rounded-lg p-2">Create WireGuard Port</button>
+          </form>
+          <div id="wgLocationList" class="space-y-2 text-sm"></div>
+        </section>
         <!-- IRANGATE_PORT_LOCATION_ADMIN_UI_STAGE8C -->
         <div id="port-location-management" class="mt-8 border-t border-gray-200 pt-8">
             <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 mb-5">
@@ -1408,9 +1421,49 @@ document.getElementById(
     saveEditPortLocation
 );
 
+async function loadWGLocations() {
+    const box = document.getElementById('wgLocationList');
+    box.replaceChildren();
+    try {
+        const res = await apiRequest('/wireguard/status');
+        const data = res.data || {};
+        document.getElementById('wgLocationCreate').disabled = !data.running;
+        if (!data.running) box.textContent = 'Master WireGuard is not running';
+        for (const item of (data.locations || [])) {
+            const row = document.createElement('div');
+            row.className = 'flex flex-wrap items-center justify-between gap-2 border rounded-lg p-3';
+            const label = document.createElement('span');
+            label.textContent = item.name + ' · UDP ' + item.port + ' · ' + item.address + ' · ' + (item.running ? 'Running' : 'Stopped');
+            const btn = document.createElement('button');
+            btn.className = 'border rounded-lg px-3 py-1';
+            btn.textContent = item.enabled ? 'Disable' : 'Enable';
+            btn.onclick = async () => {
+                btn.disabled = true;
+                try {
+                    await apiRequest('/wireguard/locations/' + encodeURIComponent(item.id),{method:'PUT',body:JSON.stringify({enabled:!item.enabled})});
+                    await loadWGLocations();
+                } catch (err) { showMessage(err.message,'error'); btn.disabled=false; }
+            };
+            row.append(label,btn); box.append(row);
+        }
+    } catch (err) { box.textContent = err.message; }
+}
+document.getElementById('wgLocationForm').addEventListener('submit',async event=>{
+    event.preventDefault();
+    const get=id=>document.getElementById(id).value.trim();
+    const button=document.getElementById('wgLocationCreate');
+    button.disabled=true;
+    try {
+        await apiRequest('/wireguard/locations',{method:'POST',body:JSON.stringify({id:get('wgLocationID'),name:get('wgLocationName'),host:get('wgLocationHost'),port:Number(get('wgLocationPort')),address:get('wgLocationAddress')})});
+        event.target.reset();
+        showMessage('WireGuard port created');
+    } catch(err) { showMessage(err.message,'error'); }
+    finally { await loadWGLocations(); }
+});
 Promise.all([
     loadNodes(),
-    loadPortLocations()
+    loadPortLocations(),
+    loadWGLocations()
 ]);
 </script>
     </div>

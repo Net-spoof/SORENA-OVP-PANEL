@@ -50,6 +50,8 @@ type Client struct {
 	TrafficLimitBytes int64           `json:"traffic_limit_bytes,omitempty"`
 	ConnectionLimit   int             `json:"connection_limit,omitempty"`
 	WireGuardEnabled bool `json:"wireguard_enabled,omitempty"`
+	WireGuardPrimary *bool `json:"wireguard_primary,omitempty"`
+	WireGuardLocations []string `json:"wireguard_locations,omitempty"`
 	WireGuardCredentialID string `json:"wireguard_credential_id,omitempty"`
 	WireGuardManualDisabled bool `json:"wireguard_manual_disabled,omitempty"`
 	AdminSuspended bool `json:"admin_suspended,omitempty"`
