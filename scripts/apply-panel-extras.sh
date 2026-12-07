@@ -136,6 +136,8 @@ main() {
 
     build_backend
     install_master_runtimes
+    # Deploy code only here; existing masters must explicitly configure WireGuard.
+    bash "$REPO_DIR/scripts/install-wireguard-master.sh" --install-only --no-packages
 
     bash "$REPO_DIR/scripts/install-backup-v2-extras-wrappers.sh"
 

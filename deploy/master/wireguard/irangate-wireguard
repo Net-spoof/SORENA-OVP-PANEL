@@ -272,9 +272,12 @@ def snapshot(state):
                    current_total=p["rx"] + p["tx"], virtual_ip=p["ip"],
                    connected=online)
         if hs:
-            row.update(last_seen=iso(hs), connected_since=iso(hs),
+            p["last_handshake"] = hs
+        if p.get("last_handshake"):
+            row.update(last_seen=iso(p["last_handshake"]), connected_since=iso(p["last_handshake"]),
                        real_address=(endpoints.get(p["public"]) or [""])[0])
         rows.append(row)
+    save(state)
     atomic(STATS, rows, 0o644)
 
 
@@ -342,9 +345,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if action == "setup":
             host, port = validate_host(values[0]), int(values[1])
-            if not 1 <= port <= 65535:
-                raise ValueError("Invalid UDP port")
+            if not 1 <= port <= 65535 or port in (500, 4500):
+                raise ValueError("Invalid or reserved UDP port")
             if STATE.exists():
+                existing = json.loads(STATE.read_text())
+                if existing["host"] == host and existing["port"] == port:
+                    return
                 raise ValueError("Already configured; use host command for endpoint changes")
             private, public = keypair()
             save(dict(host=host, port=port, private=private, public=public, peers={}))

@@ -216,6 +216,8 @@ PY_IP
     SUBSCRIPTION_PORT="$(select_port 'Subscription' tcp "${IRANGATE_SUBSCRIPTION_PORT:-2098}" \
         '2098 2099 2100 12098 22098' "$PORT" "$WEBPANEL_PORT")"
 
+    WG_HOST="$(prompt_value 'WireGuard IP / Domain' "${IRANGATE_WG_HOST:-$SERVER_IP}")"
+    WG_PORT="$(select_port 'WireGuard' udp "${IRANGATE_WG_PORT:-51820}" '51820 51821 51822 51823' "$PORT")"
     ADMIN_USER="$(prompt_value 'Panel admin username' "${IRANGATE_ADMIN_USER:-admin}")"
     ADMIN_PASS="${IRANGATE_ADMIN_PASS:-}"
     if [[ -z "$ADMIN_PASS" ]]; then ADMIN_PASS="$(openssl rand -hex 18)"; fi
@@ -230,6 +232,7 @@ PY_IP
     WEB_PATH=""
 
     info "Setup preview: IP=$SERVER_IP VPN=$PORT/$PROTOCOL Panel=$WEBPANEL_PORT/tcp Subscription=$SUBSCRIPTION_PORT/tcp"
+    info "WireGuard endpoint: $WG_HOST:$WG_PORT/udp"
     info "IKEv2 will use 500/udp and 4500/udp; legacy strongSwan backend will be replaced by charon-systemd"
     if [[ -t 0 && -r /dev/tty ]]; then
         answer="$(prompt_value 'Proceed with the complete offline installation? (yes/no)' 'yes')"
@@ -241,7 +244,7 @@ PY_IP
     # %q escapes every user-provided value; the saved file is root-readable only.
     {
         for key in SERVER_IP PORT PROTOCOL WEBPANEL_PORT SUBSCRIPTION_PORT \
-                   ADMIN_USER ADMIN_PASS DNS CLIENT_NAME PANEL_DOMAIN \
+                   WG_HOST WG_PORT ADMIN_USER ADMIN_PASS DNS CLIENT_NAME PANEL_DOMAIN \
                    SUBSCRIPTION_PUBLIC_HOST SUBSCRIPTION_SCHEME WEB_PATH; do
             printf '%s=%q\n' "$key" "${!key}"
         done
@@ -431,6 +434,7 @@ install_extras_stage() {
     info "Installing IKEv2, routing, sing-box and unified Backup V2 wrappers"
     bash "$SCRIPT_DIR/scripts/apply-panel-extras.sh" \
         --skip-build --no-packages --no-sing-box-download
+    bash "$SCRIPT_DIR/scripts/install-wireguard-master.sh" --no-packages --host "${WG_HOST:-$SERVER_IP}" --port "${WG_PORT:-51820}"
     # Routing service is intentionally inactive until the operator configures
     # a foreign outbound and explicitly applies nftables/routing.
     if systemctl is-active --quiet irangate-routing.service; then
@@ -440,7 +444,7 @@ install_extras_stage() {
 
 check_final_services() {
     wait_for_panel
-    for service in irangate-webpanel openvpn@server postgresql nginx strongswan; do
+    for service in irangate-webpanel openvpn@server postgresql nginx strongswan irangate-wireguard; do
         systemctl is-active --quiet "$service" ||
             die "Required service not active: $service"
     done

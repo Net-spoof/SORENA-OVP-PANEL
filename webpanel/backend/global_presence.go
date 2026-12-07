@@ -334,6 +334,9 @@ func loadGlobalPresence() map[string]GlobalClientPresence {
 
 			seen := presenceTimeFromMap(row)
 
+			if seen.IsZero() && source.DefaultNodeID == "wireguard" {
+				continue // never manufacture presence from a counter-only snapshot
+			}
 			if seen.IsZero() &&
 				info != nil {
 

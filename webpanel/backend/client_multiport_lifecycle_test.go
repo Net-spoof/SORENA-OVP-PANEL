@@ -117,6 +117,7 @@ func TestPersistCreatedClientMetadataAtomic(
 			"germany",
 			"finland",
 		},
+		true,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +215,7 @@ func TestPersistCreatedClientMetadataRejectsMalformedJSON(
 			"",
 			nil,
 			[]string{"germany"},
+			false,
 		)
 
 	if err == nil {

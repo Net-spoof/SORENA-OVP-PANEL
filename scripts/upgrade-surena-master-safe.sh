@@ -23,6 +23,7 @@ BACK=""
 CHANGED=0
 DONE=0
 TICK_TIMER_WAS_ACTIVE=0
+WG_WAS_ACTIVE=0
 
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
@@ -52,6 +53,16 @@ on_exit() {
     if [[ "$CHANGED" -eq 1 && "$DONE" -ne 1 ]]; then
         log "Restoring prior code from $BACK"
         systemctl stop irangate-webpanel || true
+        systemctl stop irangate-wireguard.service || true
+        for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
+            if [[ -f "$BACK/units/$unit" ]]; then
+                cp -a "$BACK/units/$unit" "/etc/systemd/system/$unit"
+            elif [[ "$unit" == irangate-wireguard.service ]]; then
+                systemctl disable "$unit" || true
+                rm -f "/etc/systemd/system/$unit"
+            fi
+        done
+        systemctl daemon-reload
         if [[ -d "$BACK/frontend" ]]; then
             rm -rf -- "$FRONT"
             cp -a "$BACK/frontend" "$FRONT"
@@ -66,6 +77,7 @@ on_exit() {
         if [[ "$TICK_TIMER_WAS_ACTIVE" -eq 1 ]]; then
             systemctl start irangate-pg-usage-tick.timer || true
         fi
+        if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl start irangate-wireguard.service || true; fi
         health && log "Rollback healthy" || log "MANUAL RECOVERY REQUIRED: $BACK"
     fi
     rm -rf -- "$WORK"
@@ -111,7 +123,11 @@ fi
 [[ -d /opt/irangate/database/clients && -s /opt/irangate/webpanel/nodes.json ]] ||
     die "Clients or nodes store missing"
 BACK="/root/surena-code-rollback.$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BACK/bin" "$BACK/sbin"
+mkdir -p "$BACK/bin" "$BACK/sbin" "$BACK/units"
+for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
+    [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
+done
+if systemctl is-active --quiet irangate-wireguard.service; then WG_WAS_ACTIVE=1; fi
 log "Backup and database export: $BACK"
 for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
@@ -120,7 +136,7 @@ for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py; do
     [[ ! -f "/usr/local/bin/$f" ]] || cp -a "/usr/local/bin/$f" "$BACK/bin/"
 done
-for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot; do
+for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard; do
     [[ ! -f "/usr/local/sbin/$f" ]] || cp -a "/usr/local/sbin/$f" "$BACK/sbin/"
 done
 install -d -m 0700 "$BACK/ikev2-secrets"
@@ -147,6 +163,8 @@ ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -
 ORIG_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 log "Backups verified. Applying code files only; no user/usage writes."
 CHANGED=1
+if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl stop irangate-wireguard.service; fi
+[[ ! -f /etc/irangate/wireguard-master.json ]] || cp -a /etc/irangate/wireguard-master.json "$BACK/"
 # A 20-second accounting timer must not execute during a mixed-version install.
 # Restore only an already-active timer; never silently enable a disabled timer.
 if systemctl is-active --quiet irangate-pg-usage-tick.timer; then
@@ -162,6 +180,9 @@ for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"
 done
+if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then
+    bash "$SRC/scripts/install-wireguard-master.sh" --install-only --no-packages
+fi
 install -m 0755 "$SRC/scripts/ovp-panel" /usr/local/bin/ovp-panel
 [[ ! -f "$SRC/scripts/irangate-routing" ]] ||
     install -m 0755 "$SRC/scripts/irangate-routing" /usr/local/bin/irangate-routing
@@ -210,6 +231,9 @@ cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/webpanel/backend" "/opt/surena-releases
 printf '%s\n' "$REV" > /opt/surena-releases/CURRENT
 if [[ "$TICK_TIMER_WAS_ACTIVE" -eq 1 ]]; then
     systemctl start irangate-pg-usage-tick.timer
+fi
+if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then
+    systemctl start irangate-wireguard.service
 fi
 DONE=1
 log "SUCCESS: SURENA Master code updated to $REV"
