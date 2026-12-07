@@ -203,7 +203,7 @@ def public_locations(root):
         with location_context(root, ident) as state:
             row = public_settings(state)
             row.update(id=ident, name=state["name"], interface=IFACE,
-                       enabled=state.get("enabled", True))
+                       tproxy_port=state["tproxy_port"], enabled=state.get("enabled", True))
             rows.append(row)
     return rows
 
@@ -231,8 +231,12 @@ def add_location(root, request):
     if any(address.network.overlaps(server_address(x).network) for x in existing):
         raise SettingsError("Location subnet overlaps another WireGuard subnet")
     validate_route_overlap(address)
+    used = {x.get("tproxy_port") for x in locations.values()}
+    tproxy_port = next(n for n in range(12601,12609) if n not in used)
+    if port == tproxy_port or port in range(12601,12609) or port in (12345,12346):
+        raise SettingsError("UDP port reserved for internal routing")
     private, public = keypair()
-    locations[ident] = dict(name=name.strip(), host=host, port=port, address=str(address),
+    locations[ident] = dict(tproxy_port=tproxy_port, name=name.strip(), host=host, port=port, address=str(address),
                             dns=root.get("dns", DEFAULT_DNS), mtu=root.get("mtu", DEFAULT_MTU),
                             private=private, public=public, peers={}, enabled=True)
     save(root)
@@ -634,7 +638,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
                                         "host", "settings", "enroll", "delete", "config", "block",
-                                        "unblock", "kick", "rotate", "locations", "location-add", "location-toggle", "self-test"))
+                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
@@ -735,6 +739,16 @@ def main():
                     sys.stdout.write(config(child, values[0]))
             else:
                 sys.stdout.write(config(state, values[0]))
+        elif action == "kick-session":
+            name, fingerprint = validate_name(values[0]), values[1]
+            peer = state["peers"].get(name)
+            if peer and "wireguard@" + credential_epoch(peer) == fingerprint:
+                apply_peer_action(state, name, "kick")
+            for ident in sorted(state.get("locations", {})):
+                with location_context(state, ident) as child:
+                    peer = child["peers"].get(name)
+                    if peer and "wireguard@" + credential_epoch(peer) == fingerprint:
+                        apply_peer_action(child, name, "kick")
         else:
             name = validate_name(values[0])
             apply_peer_action(state, name, action)

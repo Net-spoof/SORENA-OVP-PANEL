@@ -1219,7 +1219,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function routeInboundTag(profile) {
-        if (profile?.inboundType === 'wireguard') return 'wireguard-master';
+        if (profile?.inboundType === 'wireguard') return profile.locationId;
         if (!profile || profile.locationId === 'primary') {
             return 'openvpn-' + String(profile?.port || 443);
         }
@@ -1295,6 +1295,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 note: 'Independent WireGuard outbound', port, locationId: 'wireguard-master',
                 interface: 'surena-wg', subnet: wireguardStatus.address, tproxyPort: 12346
             };
+            for (const loc of (wireguardStatus.locations || [])) {
+                if (!loc.enabled || !loc.running) continue;
+                const key = 'wg-location-' + loc.id;
+                profiles[key] = {key, inboundType:'wireguard', name:'WireGuard '+loc.name, title:'WireGuard '+loc.name+' — UDP '+loc.port, badge:'WG', portText:'UDP '+loc.port, note:'Independent WireGuard outbound', port:loc.port, locationId:'wireguard-location-'+loc.id, interface:loc.interface, subnet:loc.address,tproxyPort:loc.tproxy_port};
+            }
         }
         const select =
             document.getElementById('inboundPortSelect');

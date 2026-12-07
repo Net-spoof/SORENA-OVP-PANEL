@@ -798,8 +798,8 @@ def build_sing_box_config() -> tuple[dict, list[str]]:
             )
         ]
 
-        if rule.get("inboundTag") == WG_INBOUND:
-            wireguard_profile()
+        if is_wireguard_tag(rule.get("inboundTag")):
+            wireguard_profile(rule["inboundTag"])
             if not selector or set(selector) != set(balancer.get("selector", [])):
                 raise SystemExit("WireGuard outbound missing or disabled; select a supported outbound or Direct")
         if not selector:
@@ -829,8 +829,8 @@ def build_sing_box_config() -> tuple[dict, list[str]]:
             or "openvpn-443"
         )
 
-        if inbound_tag == WG_INBOUND:
-            inbound = wireguard_profile()
+        if is_wireguard_tag(inbound_tag):
+            inbound = wireguard_profile(inbound_tag)
         rule_tproxy_port = int(
             inbound.get(
                 "tproxy_port",
@@ -1167,10 +1167,23 @@ def add_outbound(args) -> None:
     print(f"Outbound added ✅ {tag}")
 
 
-def wireguard_profile():
+def is_wireguard_tag(tag):
+    return tag == WG_INBOUND or (isinstance(tag,str) and tag.startswith("wireguard-location-"))
+
+
+def wireguard_profile(tag=WG_INBOUND):
     state = load_json(WG_STATE, None)
     if not isinstance(state, dict):
         raise SystemExit("Master WireGuard is not configured")
+    interface, proxy_port = WG_INTERFACE, WG_TPROXY_PORT
+    if tag != WG_INBOUND:
+        ident = tag.removeprefix("wireguard-location-")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,10}",ident) or ident not in state.get("locations",{}):
+            raise SystemExit("Unknown WireGuard location")
+        state = state["locations"][ident]
+        interface, proxy_port = "swg-" + ident, int(state["tproxy_port"])
+        if proxy_port not in range(12601,12609):
+            raise SystemExit("Invalid WireGuard location TPROXY port")
     address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
     port = int(state["port"])
     if not 1 <= port <= 65535 or port in (500, 4500):
@@ -1178,14 +1191,14 @@ def wireguard_profile():
     tproxy = load_json(ENGINE_FILE, {}).get("tproxy", {})
     if int(tproxy.get("mark", 100)) != 100:
         raise SystemExit("WireGuard requires standard TPROXY mark 100")
-    if WG_TPROXY_PORT in (int(tproxy.get("tcp_port", 12345)), int(tproxy.get("udp_port", 12345))):
+    if proxy_port in (int(tproxy.get("tcp_port", 12345)), int(tproxy.get("udp_port", 12345))):
         raise SystemExit("WireGuard TPROXY port conflicts with primary route")
     for rule in load_json(RULES_FILE, {}).get("rules", []):
-        if rule.get("inboundTag") != WG_INBOUND and rule.get("enabled", True):
-            if int(rule.get("inbound", {}).get("tproxy_port", 12345)) == WG_TPROXY_PORT:
+        if rule.get("inboundTag") != tag and rule.get("enabled", True):
+            if int(rule.get("inbound", {}).get("tproxy_port", 12345)) == proxy_port:
                 raise SystemExit("WireGuard TPROXY port conflicts with existing route")
-    return dict(type="wireguard", port=port, protocol="udp", location_id=WG_INBOUND,
-                interface=WG_INTERFACE, subnet=str(address.network), tproxy_port=WG_TPROXY_PORT)
+    return dict(type="wireguard", port=port, protocol="udp", location_id=tag,
+                interface=interface, subnet=str(address.network), tproxy_port=proxy_port)
 
 
 def bind_rule(args) -> None:
@@ -1206,7 +1219,10 @@ def bind_rule(args) -> None:
     init_if_missing()
 
     is_wg = getattr(args, "inbound_type", "openvpn") == "wireguard"
-    wg_profile = wireguard_profile() if is_wg else None
+    wg_tag = getattr(args,"location_id",WG_INBOUND) if is_wg else None
+    if is_wg and not is_wireguard_tag(wg_tag):
+        raise SystemExit("Invalid WireGuard location")
+    wg_profile = wireguard_profile(wg_tag) if is_wg else None
     port = int(args.port)
     if is_wg and port != wg_profile["port"]:
         raise SystemExit("Port does not match configured Master WireGuard")
@@ -1240,9 +1256,9 @@ def bind_rule(args) -> None:
     ).strip()
 
     if is_wg:
-        location_id = WG_INBOUND
-        interface = WG_INTERFACE
-    elif interface == WG_INTERFACE:
+        location_id = wg_tag
+        interface = wg_profile["interface"]
+    elif interface == WG_INTERFACE or interface.startswith("swg-"):
         raise SystemExit("WireGuard requires --inbound-type wireguard")
     if not re.fullmatch(
         r"[A-Za-z0-9_.:-]+",
@@ -1304,8 +1320,8 @@ def bind_rule(args) -> None:
         )
 
     if is_wg:
-        tproxy_port = WG_TPROXY_PORT
-        inbound_tag = WG_INBOUND
+        tproxy_port = wg_profile["tproxy_port"]
+        inbound_tag = wg_tag
     elif location_id == "primary":
         inbound_tag = f"openvpn-{port}"
     else:
@@ -1840,9 +1856,9 @@ def build_nft_plan() -> tuple[list[str], list[str]]:
             {},
         )
 
-        is_wg = rule.get("inboundTag") == WG_INBOUND
+        is_wg = is_wireguard_tag(rule.get("inboundTag"))
         if is_wg:
-            inbound = wireguard_profile()
+            inbound = wireguard_profile(rule["inboundTag"])
         interface = (
             inbound.get("interface")
             or "tun0"
@@ -2310,7 +2326,7 @@ def build_nft_plan():
             )
         ).strip()
 
-        if rule.get("inboundTag") == WG_INBOUND:
+        if is_wireguard_tag(rule.get("inboundTag")):
             continue
         if (
             location_id == "primary"

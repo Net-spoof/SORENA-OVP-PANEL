@@ -236,20 +236,33 @@ func bindRoutingHandler(
 
 	if req.InboundType == "wireguard" {
 		status := getMasterWireGuardStatus()
-		if !status.Enabled || !status.Running || (port != 0 && port != status.Port) {
+		if !status.Enabled || !status.Running {
 			sendError(w, "Master WireGuard is not running or port does not match", http.StatusBadRequest)
 			return
 		}
-		_, network, err := net.ParseCIDR(status.Address)
+		wgHostAddress, wgPort, wgInterface, wgProxy := status.Address, status.Port, "surena-wg", 12346
+		if strings.HasPrefix(locationID, "wireguard-location-") {
+			id := strings.TrimPrefix(locationID, "wireguard-location-")
+			found := false
+			for _, loc := range status.Locations {
+				if loc.ID == id && loc.Enabled && loc.Running {
+					wgHostAddress, wgPort, wgInterface, wgProxy = loc.Address, loc.Port, loc.Interface, loc.TProxyPort
+					found = true
+					break
+				}
+			}
+			if !found { sendError(w,"WireGuard location not running",400); return }
+		} else if locationID != "wireguard-master" { sendError(w,"Unknown WireGuard location",400); return }
+		if port != 0 && port != wgPort { sendError(w,"WireGuard port mismatch",400);return }
+		_, network, err := net.ParseCIDR(wgHostAddress)
 		if err != nil {
 			sendError(w, "Invalid Master WireGuard network", http.StatusBadRequest)
 			return
 		}
-		locationID = "wireguard-master"
-		port = status.Port
-		interfaceName = "surena-wg"
+		port = wgPort
+		interfaceName = wgInterface
 		subnet = network.String()
-		tproxyPort = 12346
+		tproxyPort = wgProxy
 	} else if req.InboundType != "" && req.InboundType != "openvpn" {
 		sendError(w, "Invalid inbound type", http.StatusBadRequest)
 		return

@@ -194,12 +194,12 @@ def ikev2_terminate(name):
     return ok, msg
 
 
-def wireguard_cmd(action, name):
+def wireguard_cmd(action, name, *extra):
     tool = Path("/usr/local/sbin/irangate-wireguard")
     if not tool.is_file():
         return True, "not installed"
     try:
-        proc = subprocess.run([str(tool), action, name], capture_output=True,
+        proc = subprocess.run([str(tool), action, name, *extra], capture_output=True,
                               text=True, timeout=30)
         return proc.returncode == 0, "ok" if proc.returncode == 0 else "runtime failure"
     except (OSError, subprocess.SubprocessError):
@@ -939,7 +939,7 @@ with conn.cursor() as cur:
                     """, (source_id, client_name, session_fp))
 
                 elif str(source_id) == "wireguard":
-                    ok, msg = wireguard_cmd("kick", client_name)
+                    ok, msg = wireguard_cmd("kick-session", client_name, session_fp)
                     result.update(action="wireguard_kick", ok=bool(ok), message=msg)
                     if ok:
                         cur.execute("DELETE FROM active_sessions WHERE source_id=%s AND client_name=%s AND session_fingerprint=%s", (source_id, client_name, session_fp))

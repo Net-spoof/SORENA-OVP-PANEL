@@ -42,6 +42,7 @@ type wireGuardLocation struct {
     Enabled bool `json:"enabled"`
     Running bool `json:"running"`
     PeerCount int `json:"peer_count"`
+    TProxyPort int `json:"tproxy_port"`
 }
 
 var wgLocationID = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,10}$")
