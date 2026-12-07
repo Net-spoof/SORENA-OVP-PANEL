@@ -4721,6 +4721,8 @@ func main() {
 	api.HandleFunc("/wireguard/status", masterWireGuardStatusHandler).Methods("GET")
 	api.HandleFunc("/wireguard/locations", createWireGuardLocationHandler).Methods("POST")
 	api.HandleFunc("/wireguard/locations/{id}", toggleWireGuardLocationHandler).Methods("PUT")
+	api.HandleFunc("/wireguard/locations/{id}/settings", editWireGuardLocationHandler).Methods("PUT")
+	api.HandleFunc("/wireguard/locations/{id}", deleteWireGuardLocationHandler).Methods("DELETE")
 	api.HandleFunc("/settings/wireguard", masterWireGuardSettingsHandler).Methods("PUT")
 	api.HandleFunc("/settings/server", getServerSettingsHandler).Methods("GET")
 	api.HandleFunc("/settings/server", updateServerSettingsHandler).Methods("PUT")

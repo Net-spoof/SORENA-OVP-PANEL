@@ -132,6 +132,20 @@
             <button id="wgLocationCreate" type="submit" class="bg-blue-600 text-white rounded-lg p-2">Create WireGuard Port</button>
           </form>
           <div id="wgLocationList" class="space-y-2 text-sm"></div>
+          <dialog id="wgEditDialog" class="rounded-xl p-5 w-full max-w-lg border">
+            <form id="wgEditForm" class="space-y-3">
+              <h3 class="font-bold text-lg">Edit WireGuard Location</h3>
+              <input type="hidden" id="wgEditID">
+              <label class="block">Name<input id="wgEditName" required maxlength="80" class="w-full border rounded p-2"></label>
+              <label class="block">Public IP / Domain<input id="wgEditHost" required class="w-full border rounded p-2"></label>
+              <label class="block">UDP Port<input id="wgEditPort" type="number" required min="1" max="65535" class="w-full border rounded p-2"></label>
+              <label class="block">Address / CIDR<input id="wgEditAddress" required class="w-full border rounded p-2"></label>
+              <label class="block">DNS (comma separated)<input id="wgEditDNS" required class="w-full border rounded p-2"></label>
+              <label class="block">MTU<input id="wgEditMTU" type="number" required min="576" max="1500" class="w-full border rounded p-2"></label>
+              <p class="text-sm text-gray-500">Endpoint or address changes require updated client profiles.</p>
+              <div class="flex gap-2"><button type="submit" class="bg-blue-600 text-white rounded p-2">Save</button><button type="button" onclick="document.getElementById('wgEditDialog').close()" class="border rounded p-2">Cancel</button></div>
+            </form>
+          </dialog>
         </section>
         <!-- IRANGATE_PORT_LOCATION_ADMIN_UI_STAGE8C -->
         <div id="port-location-management" class="mt-8 border-t border-gray-200 pt-8">
@@ -1444,10 +1458,38 @@ async function loadWGLocations() {
                     await loadWGLocations();
                 } catch (err) { showMessage(err.message,'error'); btn.disabled=false; }
             };
-            row.append(label,btn); box.append(row);
+            const edit = document.createElement('button');
+            edit.className='border rounded-lg px-3 py-1'; edit.textContent='Edit';
+            edit.onclick=()=>{
+                for(const [key,value] of Object.entries({ID:item.id,Name:item.name,Host:item.host,Port:item.port,Address:item.address,DNS:(item.dns||[]).join(', '),MTU:item.mtu||1420})) document.getElementById('wgEdit'+key).value=value;
+                document.getElementById('wgEditDialog').showModal();
+            };
+            const del=document.createElement('button');
+            del.className='border rounded-lg px-3 py-1 text-red-600'; del.textContent='Delete';
+            del.onclick=async()=>{
+                if(!confirm('Delete this WireGuard location? Its configs stop working. Historical usage is retained and its ID cannot be reused.')) return;
+                del.disabled=true;
+                try { await apiRequest('/wireguard/locations/'+encodeURIComponent(item.id),{method:'DELETE'}); await loadWGLocations(); }
+                catch(err){showMessage(err.message,'error');del.disabled=false;}
+            };
+            row.append(label,btn,edit,del); box.append(row);
         }
     } catch (err) { box.textContent = err.message; }
 }
+document.getElementById('wgEditForm').addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(!confirm('Save these settings? Port or subnet changes can briefly disconnect clients.')) return;
+    const get=k=>document.getElementById('wgEdit'+k).value.trim();
+    const button=event.target.querySelector('button[type=submit]');
+    button.disabled=true;
+    try{
+        await apiRequest('/wireguard/locations/'+encodeURIComponent(get('ID'))+'/settings',{method:'PUT',body:JSON.stringify({name:get('Name'),host:get('Host'),port:Number(get('Port')),address:get('Address'),dns:get('DNS').split(/[,\s]+/).filter(Boolean),mtu:Number(get('MTU')),confirm_readdress:true})});
+        document.getElementById('wgEditDialog').close();
+        showMessage('WireGuard location updated');
+        await loadWGLocations();
+    }catch(err){showMessage(err.message,'error');}
+    finally{button.disabled=false;}
+});
 document.getElementById('wgLocationForm').addEventListener('submit',async event=>{
     event.preventDefault();
     const get=id=>document.getElementById(id).value.trim();

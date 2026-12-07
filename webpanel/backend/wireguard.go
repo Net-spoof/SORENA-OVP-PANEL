@@ -43,6 +43,8 @@ type wireGuardLocation struct {
     Running bool `json:"running"`
     PeerCount int `json:"peer_count"`
     TProxyPort int `json:"tproxy_port"`
+    DNS []string `json:"dns"`
+    MTU int `json:"mtu"`
 }
 
 var wgLocationID = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,10}$")
@@ -121,6 +123,37 @@ func toggleWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
     sendSuccess(w,"WireGuard location updated",result)
 }
 
+func editWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
+    id := mux.Vars(r)["id"]
+    var req struct {
+        Name string `json:"name"`
+        Host string `json:"host"`
+        Address string `json:"address"`
+        Port int `json:"port"`
+        DNS []string `json:"dns"`
+        MTU int `json:"mtu"`
+        Confirm bool `json:"confirm_readdress"`
+    }
+    if !wgLocationID.MatchString(id) || json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req)!=nil { sendError(w,"Invalid location settings",400); return }
+    payload,err:=json.Marshal(req)
+    if err!=nil {sendError(w,"Invalid settings",400);return}
+    out,err:=runMasterWireGuard("location-edit",id,string(payload))
+    var result []wireGuardLocation
+    if err!=nil || json.Unmarshal(out,&result)!=nil {sendError(w,"Edit failed; check port, subnet, DNS, MTU and confirmation",400);return}
+    sendSuccess(w,"WireGuard location updated",result)
+}
+
+func deleteWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
+    id:=mux.Vars(r)["id"]
+    if !wgLocationID.MatchString(id) {sendError(w,"Invalid location",400);return}
+    out,err:=runMasterWireGuard("location-delete",id)
+    var result []wireGuardLocation
+    if err!=nil || json.Unmarshal(out,&result)!=nil {sendError(w,"Location deletion failed",400);return}
+    sendSuccess(w,"Location deleted; historical accounting retained",result)
+}
+
 func validWireGuardClientName(name string) bool { return wireGuardClientName.MatchString(name) }
 
 func wireGuardSelected(data map[string]interface{}) bool {
@@ -131,7 +164,7 @@ func wireGuardSelected(data map[string]interface{}) bool {
 
 func runMasterWireGuard(args ...string) ([]byte, error) {
 	timeout := 45 * time.Second
-	if len(args) > 0 && (args[0] == "settings" || args[0] == "location-add" || args[0] == "location-toggle") {
+	if len(args) > 0 && (args[0] == "settings" || args[0] == "location-add" || args[0] == "location-toggle" || args[0] == "location-edit" || args[0] == "location-delete") {
 		// A network migration includes firewall rollback on failure.
 		timeout = 180 * time.Second
 	}
