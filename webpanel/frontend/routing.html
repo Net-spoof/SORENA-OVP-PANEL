@@ -1399,6 +1399,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 item.tag === 'route-' + inboundTag ||
                 (
                     item.inbound &&
+                    (item.inbound.type === 'wireguard') === (profile.inboundType === 'wireguard') &&
                     String(item.inbound.location_id || '') ===
                     String(profile.locationId || '')
                 )

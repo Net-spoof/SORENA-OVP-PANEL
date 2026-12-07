@@ -6,6 +6,10 @@ on:
       - 'deploy/master/wireguard/**'
       - 'scripts/install-wireguard-master.sh'
       - 'webpanel/backend/wireguard.go'
+      - 'webpanel/backend/routing_api.go'
+      - 'webpanel/frontend/routing.html'
+      - 'scripts/irangate-routing'
+      - 'scripts/test-wireguard-routing.py'
       - 'webpanel/backend/api.go'
       - 'pkg/database/database.go'
       - 'webpanel/frontend/clients.html'
@@ -20,6 +24,10 @@ on:
       - 'deploy/master/wireguard/**'
       - 'scripts/install-wireguard-master.sh'
       - 'webpanel/backend/wireguard.go'
+      - 'webpanel/backend/routing_api.go'
+      - 'webpanel/frontend/routing.html'
+      - 'scripts/irangate-routing'
+      - 'scripts/test-wireguard-routing.py'
       - 'webpanel/backend/api.go'
       - 'pkg/database/database.go'
       - 'webpanel/frontend/clients.html'
@@ -49,6 +57,7 @@ jobs:
           python3 -m py_compile deploy/master/wireguard/irangate-wireguard deploy/master/scripts/irangate-pg-enforcer.py deploy/master/scripts/irangate-pg-reset-client.py deploy/master/scripts/irangate-backup-v2-export.py deploy/master/scripts/irangate-backup-v2-import.py
           python3 deploy/master/wireguard/irangate-wireguard self-test
           python3 deploy/master/wireguard/test_wireguard.py
+          python3 scripts/test-wireguard-routing.py
           python3 deploy/master/scripts/irangate-pg-enforcer.py --self-test
           for f in install.sh scripts/install-wireguard-master.sh scripts/offline/install-master-from-bundle.sh scripts/offline/build-release-bundle.sh scripts/apply-panel-extras.sh; do bash -n "$f"; done
           bash scripts/offline/verify-release-content.sh

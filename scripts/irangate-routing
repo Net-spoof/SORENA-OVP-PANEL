@@ -1281,7 +1281,7 @@ def bind_rule(args) -> None:
         or (not is_wg and network.prefixlen != 24)
     ):
         raise SystemExit(
-            "OpenVPN subnet must be IPv4 /24"
+            "Invalid IPv4 subnet for selected inbound"
         )
 
     subnet = str(network)
