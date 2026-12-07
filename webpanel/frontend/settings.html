@@ -142,6 +142,14 @@
                     Save Server Settings
                 </button>
             </form>
+            <form id="wireguardSettingsForm" class="space-y-4 mt-6 border-t pt-4">
+                <h3 class="font-semibold text-gray-800">Master WireGuard</h3>
+                <p id="wireguardStatusText" class="text-sm text-gray-500">Checking WireGuard...</p>
+                <label for="wireguardServerHost" class="block text-sm font-medium">WireGuard Server IP / Domain</label>
+                <input id="wireguardServerHost" type="text" required disabled class="w-full px-4 py-2 border rounded-lg" placeholder="wg.example.com">
+                <button id="wireguardSave" type="submit" disabled class="bg-blue-600 text-white px-6 py-2 rounded-lg">Save WireGuard Domain</button>
+                <p class="text-xs text-gray-500">Only newly downloaded configurations use the new endpoint. Existing users must download again.</p>
+            </form>
         </div>
         </div>
 
@@ -702,6 +710,37 @@
                 showToast('Failed to change password', 'error');
             }
         });
+
+        async function loadWireGuardSettings() {
+            const input = document.getElementById('wireguardServerHost');
+            const status = document.getElementById('wireguardStatusText');
+            const button = document.getElementById('wireguardSave');
+            input.disabled = button.disabled = true;
+            try {
+                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + localStorage.getItem('token')}});
+                const result = await res.json();
+                if (!res.ok || !result.success) throw new Error('Unavailable');
+                const data = result.data;
+                status.textContent = data.enabled ? ('UDP ' + data.port + ' — ' + (data.running ? 'Running' : 'Stopped')) : 'Not configured';
+                if (data.enabled) {
+                    input.value = data.host;
+                    input.disabled = button.disabled = false;
+                }
+            } catch (_) { status.textContent = 'Unavailable'; }
+        }
+        document.getElementById('wireguardSettingsForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const button = document.getElementById('wireguardSave');
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/settings/wireguard', {method: 'PUT', headers: {'Authorization': 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json'}, body: JSON.stringify({host: document.getElementById('wireguardServerHost').value.trim()})});
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error(result.message || 'Failed to save WireGuard domain');
+                showToast('WireGuard domain saved', 'success');
+            } catch (error) { showToast(error.message, 'error'); }
+            finally { await loadWireGuardSettings(); }
+        });
+        loadWireGuardSettings();
 
         // Save server settings
         document.getElementById('serverForm').addEventListener('submit', async (e) => {

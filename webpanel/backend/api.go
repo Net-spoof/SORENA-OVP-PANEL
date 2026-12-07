@@ -610,6 +610,7 @@ func persistCreatedClientMetadata(
 	email string,
 	nodeIDs []string,
 	portLocationIDs []string,
+	wireGuardEnabled bool,
 ) error {
 	data, err := os.ReadFile(clientPath)
 	if err != nil {
@@ -680,6 +681,7 @@ func persistCreatedClientMetadata(
 	}
 
 	clientData["nodes"] = selectedNodes
+	clientData["wireguard_enabled"] = wireGuardEnabled
 
 	clientData["openvpn_port_locations"] =
 		append(
@@ -753,6 +755,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		ConnectionLimit      int      `json:"connection_limit,omitempty"`
 		Nodes                []string `json:"nodes,omitempty"`
 		OpenVPNPortLocations []string `json:"openvpn_port_locations,omitempty"`
+		WireGuardEnabled bool `json:"wireguard_enabled,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		sendError(w, "Invalid request body", http.StatusBadRequest)
@@ -802,6 +805,13 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.WireGuardEnabled {
+		status := getMasterWireGuardStatus()
+		if !status.Enabled || !status.Running || !validWireGuardClientName(req.Name) {
+			sendError(w, "Master WireGuard is not ready or client name is invalid", http.StatusBadRequest)
+			return
+		}
+	}
 	cmd := exec.Command("irangate", "client", "add", req.Name)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -829,6 +839,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		req.Email,
 		req.Nodes,
 		selectedPortLocationIDs,
+		req.WireGuardEnabled,
 	); err != nil {
 
 		rollbackOutput, rollbackErr :=
@@ -859,6 +870,17 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.WireGuardEnabled {
+		if _, err := runMasterWireGuard("enroll", req.Name); err != nil {
+			// Do not silently create an OpenVPN-only account when WG was requested.
+			if err := exec.Command("irangate", "client", "remove", req.Name).Run(); err != nil {
+				log.Printf("WireGuard provisioning rollback failed for %s", req.Name)
+			}
+			invalidateClientsCache()
+			sendError(w, "WireGuard provisioning failed; verify client state", http.StatusInternalServerError)
+			return
+		}
+	}
 	ikev2Cfg, ikev2Err := ensureIKEv2Account(req.Name, true)
 	ikev2Result := map[string]interface{}{
 		"enabled": false,
@@ -899,11 +921,16 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		"nodes":                  nodeResults,
 		"openvpn_port_locations": selectedPortLocationIDs,
 		"ikev2":                  ikev2Result,
+		"wireguard_enabled": req.WireGuardEnabled,
 	})
 }
 func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	name := vars["name"]
+	if err := prepareWireGuardClientDelete(name); err != nil {
+		sendError(w, "WireGuard cleanup failed; client not deleted", http.StatusInternalServerError)
+		return
+	}
 	cmd := exec.Command("irangate", "client", "remove", name)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -911,6 +938,9 @@ func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := runMasterWireGuardOptional("delete", name); err != nil {
+		log.Printf("WireGuard credential cleanup failed for %s; peer remains detached", name)
+	}
 	if output, err := exec.Command("/usr/local/sbin/irangate-ikev2", "del", name).CombinedOutput(); err != nil {
 		log.Printf("IKEv2 delete failed for %s: %v output=%s", name, err, string(output))
 	}
@@ -1418,6 +1448,7 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Active != nil {
+		clientData["wireguard_manual_disabled"] = !*req.Active
 		clientData["active"] = *req.Active
 		if *req.Active {
 			clientData["status"] = "active"
@@ -3987,6 +4018,8 @@ func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 		"SubscriptionURL":       subURL,
 		"IKEv2":                 ikev2Cfg,
 		"IKEv2DownloadURL":      ikev2DownloadURL,
+		"WireGuardAllowed": wireGuardSelected(clientData),
+		"WireGuardDownloadURL": "/sub/" + template.URLQueryEscaper(token) + "/wireguard.conf?v=" + downloadCacheVersion,
 	}
 
 	tpl := template.Must(template.New("sub").Parse(`<!doctype html>
@@ -4157,6 +4190,14 @@ body{margin:0;font-family:Tahoma,Arial,sans-serif;background:radial-gradient(cir
     </div>
 {{end}}
 
+{{if .WireGuardAllowed}}
+<div class="section-title">WireGuard</div>
+<div class="config">
+  <div><div class="config-name"><span class="badge">WG</span> وایرگارد مستر</div>
+  <div class="meta">حجم و تعداد اتصال مشترک با سایر پروتکل‌ها</div></div>
+  <div class="actions"><a class="btn btn-main fresh-download" href="{{.WireGuardDownloadURL}}">دانلود کانفیگ WireGuard</a></div>
+</div>
+{{end}}
 <div class="section-title">OpenVPN</div>
 
     <div class="config">
@@ -4507,6 +4548,7 @@ func main() {
 	r.HandleFunc("/ws", wsHandler)
 	r.HandleFunc("/sub/{token}", subscriptionPageHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/ikev2.txt", subscriptionIKEv2DownloadHandler).Methods("GET")
+	r.HandleFunc("/sub/{token}/wireguard.conf", subscriptionWireGuardDownloadHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/download", subscriptionDownloadHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/node/{node}/download", subscriptionNodeDownloadHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/port/{location}/download", subscriptionPortLocationDownloadHandler).Methods("GET")
@@ -4630,6 +4672,8 @@ func main() {
 	api.HandleFunc("/settings/telegram-backup", getTelegramBackupSettingsHandler).Methods("GET")
 	api.HandleFunc("/settings/telegram-backup", updateTelegramBackupSettingsHandler).Methods("PUT")
 	api.HandleFunc("/settings/telegram-backup/run", runTelegramBackupNowHandler).Methods("POST")
+	api.HandleFunc("/wireguard/status", masterWireGuardStatusHandler).Methods("GET")
+	api.HandleFunc("/settings/wireguard", masterWireGuardSettingsHandler).Methods("PUT")
 	api.HandleFunc("/settings/server", getServerSettingsHandler).Methods("GET")
 	api.HandleFunc("/settings/server", updateServerSettingsHandler).Methods("PUT")
 	api.HandleFunc("/notifications/telegram/test", telegramTestHandler).Methods("POST")

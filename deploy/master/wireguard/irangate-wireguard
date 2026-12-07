@@ -190,6 +190,21 @@ def metadata_selected(name):
         return False
 
 
+def metadata_permits(name):
+    try:
+        data = json.loads((CLIENTS / (validate_name(name) + ".json")).read_text())
+        if data.get("wireguard_manual_disabled") is True:
+            return False
+        raw = data.get("expires_at")
+        if raw and not str(raw).startswith("0001-01-01"):
+            expires = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if expires.tzinfo is None or expires <= datetime.now(timezone.utc):
+                return False
+        return True
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def database_eligibility():
     import psycopg2
     env = {}
@@ -217,7 +232,7 @@ def database_eligibility():
 
 def eligible(name, peer, allowed):
     permitted, maximum, active = allowed.get(name, (False, 1, 0))
-    return (metadata_selected(name) and permitted and active < max(1, maximum)
+    return (metadata_selected(name) and metadata_permits(name) and permitted and active < max(1, maximum)
             and peer.get("hold_until", 0) <= time.time()
             and not (Path("/etc/openvpn/blocked-clients") / name).exists())
 
@@ -287,7 +302,7 @@ def config(state, name):
         raise ValueError("WireGuard not selected or credentials unavailable")
     p = state["peers"][name]
     permitted, _, _ = database_eligibility().get(name, (False, 1, 0))
-    if not permitted or (Path("/etc/openvpn/blocked-clients") / name).exists():
+    if not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
         raise ValueError("WireGuard access is currently disabled")
     return ("[Interface]\nPrivateKey = " + p["private"] + "\nAddress = " + p["ip"]
             + "/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + state["public"]
@@ -338,7 +353,10 @@ def main():
             if action == "status":
                 print(json.dumps({"enabled": False}))
                 return
-            if action in ("snapshot", "block", "unblock", "kick", "delete", "stop"):
+            if action == "snapshot":
+                atomic(STATS, [], 0o644)
+                return
+            if action in ("block", "unblock", "kick", "delete", "stop"):
                 return
             raise ValueError("Master WireGuard is not configured")
         state = json.loads(STATE.read_text())

@@ -123,6 +123,7 @@ func DeactivateClient(clientName string) error {
 		return fmt.Errorf("failed to parse client data: %v", err)
 	}
 
+	clientData["wireguard_manual_disabled"] = true
 	clientData["active"] = false
 	clientData["status"] = "Inactive"
 
@@ -156,6 +157,7 @@ func ActivateClient(clientName string) error {
 		return fmt.Errorf("failed to parse client data: %v", err)
 	}
 
+	clientData["wireguard_manual_disabled"] = false
 	clientData["active"] = true
 	clientData["status"] = "Active"
 
@@ -308,6 +310,9 @@ func fastEnforceStopClient(
 
 	// جلوگیری از اتصال مجدد روی مستر
 	blockLocalClient(clientName)
+	if _, err := runMasterWireGuardOptional("block", clientName); err != nil {
+		log.Printf("WireGuard block failed for %s", clientName)
+	}
 
 	// قطع فوری تمام sessionهای فعال روی مستر
 	killLocalOpenVPNClient(clientName)

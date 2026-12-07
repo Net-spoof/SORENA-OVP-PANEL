@@ -249,6 +249,10 @@
                         </div>
                     </div>
                     <p class="text-xs text-gray-500 mt-1">Selected nodes will also generate .ovpn configs and appear in subscription downloads.</p>
+                    <label class="flex items-center gap-2 mt-3">
+                        <input type="checkbox" id="clientWireGuard" disabled>
+                        <span id="clientWireGuardLabel">Master WireGuard (unavailable)</span>
+                    </label>
                 </div>
 
                 <div class="flex gap-4">
@@ -1184,6 +1188,19 @@
             document.getElementById('addModal').classList.remove('hidden');
             await loadInboundConfigurations();
             await loadClientNodeOptions();
+            const wg = document.getElementById('clientWireGuard');
+            wg.checked = false;
+            wg.disabled = true;
+            const label = document.getElementById('clientWireGuardLabel');
+            label.textContent = 'Master WireGuard (unavailable)';
+            try {
+                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + localStorage.getItem('token')}});
+                const result = await res.json();
+                if (res.ok && result.success && result.data.enabled && result.data.running) {
+                    wg.disabled = false;
+                    label.textContent = 'Master WireGuard — UDP ' + result.data.port;
+                }
+            } catch (_) {}
         }
 
         function hideAddModal() {
@@ -1688,7 +1705,8 @@
                         traffic_limit_bytes: trafficLimitBytes,
                         connection_limit: connectionLimit,
                         nodes: (selectedNodes && selectedNodes.length ? selectedNodes : ['local']),
-                        openvpn_port_locations: getSelectedClientPortLocations()
+                        openvpn_port_locations: getSelectedClientPortLocations(),
+                        wireguard_enabled: !document.getElementById("clientWireGuard").disabled && document.getElementById("clientWireGuard").checked
                     })
                 });
                 
