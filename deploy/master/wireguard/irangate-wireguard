@@ -241,6 +241,7 @@ def database_eligibility():
 def eligible(name, peer, allowed):
     permitted, maximum, active = allowed.get(name, (False, 1, 0))
     return (metadata_selected(name, peer) and metadata_permits(name) and permitted and active < max(1, maximum)
+            and not peer.get("quarantined", False)
             and peer.get("hold_until", 0) <= time.time()
             and not (Path("/etc/openvpn/blocked-clients") / name).exists())
 
@@ -318,7 +319,7 @@ def config(state, name):
         raise ValueError("WireGuard not selected or credentials unavailable")
     p = state["peers"][name]
     permitted, _, _ = database_eligibility().get(name, (False, 1, 0))
-    if p.get("hold_until", 0) > 10**12 or not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
+    if p.get("quarantined", False) or not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
         raise ValueError("WireGuard access is currently disabled")
     return ("[Interface]\nPrivateKey = " + p["private"] + "\nAddress = " + p["ip"]
             + "/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + state["public"]
@@ -406,10 +407,11 @@ def main():
             peer = state["peers"].get(name)
             if not peer or not metadata_selected(name, peer):
                 raise ValueError("WireGuard credential missing")
-            peer["hold_until"] = 2**53
+            peer["quarantined"] = True
+            save(state)
             detach(state, peer)
             private, public = keypair()
-            peer.update(private=private, public=public, hold_until=0, last_handshake=0)
+            peer.update(private=private, public=public, hold_until=0, last_handshake=0, quarantined=False)
             save(state)
         else:
             name = validate_name(values[0])

@@ -127,8 +127,12 @@ def paused_sync_pipeline():
     ]
 
     log("pausing sync/enforcement timers")
+    wg_unit = "irangate-wireguard.service"
+    wg_active = systemctl_is_active(wg_unit)
 
     try:
+        if wg_active:
+            subprocess.run(["systemctl", "stop", wg_unit], check=True)
         for unit in active_timers:
             subprocess.run(
                 [
@@ -151,6 +155,8 @@ def paused_sync_pipeline():
                 check=False,
             )
 
+        if wg_active:
+            subprocess.run(["/usr/local/bin/irangate-pg-usage-tick.py", "--apply"], check=True)
         yield
 
     finally:
@@ -167,6 +173,9 @@ def paused_sync_pipeline():
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
+
+        if wg_active:
+            subprocess.run(["systemctl", "start", wg_unit], check=True)
 
 
 def copy_optional(
@@ -1467,6 +1476,22 @@ def main() -> int:
                 "node-snapshots"
             )
 
+            # WG keys and cumulative ledger belong to the same backup as PostgreSQL.
+            wg_state = Path("/etc/irangate/wireguard-master.json")
+            if wg_state.is_file():
+                with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
+                    fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)
+                    dst = stage / "config" / "wireguard-master.json"
+                    copy_optional(wg_state, dst)
+                    dst.chmod(0o600)
+                    wg = json.loads(dst.read_text())
+                    for client_path in (stage / "runtime/database/clients").glob("*.json"):
+                        client = json.loads(client_path.read_text())
+                        if client.get("wireguard_enabled") is True:
+                            peer = wg["peers"].get(client_path.stem)
+                            if not peer or peer.get("id") != client.get("wireguard_credential_id"):
+                                raise RuntimeError("WireGuard credential/metadata mismatch; refusing inconsistent backup")
+                components.append("master-wireguard")
             copy_runtime_extras(stage)
             components.append(
                 "runtime-extras"

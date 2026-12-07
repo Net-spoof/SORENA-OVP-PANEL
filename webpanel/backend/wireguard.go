@@ -47,6 +47,7 @@ func runMasterWireGuard(args ...string) ([]byte, error) {
 }
 
 func runMasterWireGuardOptional(args ...string) ([]byte, error) {
+	if len(args) == 2 && !validWireGuardClientName(args[1]) { return nil, nil }
 	if _, err := os.Stat(masterWireGuardTool); os.IsNotExist(err) {
 		return nil, nil
 	} else if err != nil {
