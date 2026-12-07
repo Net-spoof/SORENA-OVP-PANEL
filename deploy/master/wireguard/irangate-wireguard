@@ -422,13 +422,20 @@ def public_settings(state):
                 running=bool(iface_identity()))
 
 
-def stop_interface(state):
+def stop_interface(state, require_capture=False):
     if iface_identity():
-        try:
+        if require_capture:
+            # An interactive migration must not delete the live interface if
+            # its final counters could not be captured and persisted.
             capture(state)
-        finally:
             run("ip", "link", "del", IFACE)
             firewall(state, False)
+        else:
+            try:
+                capture(state)
+            finally:
+                run("ip", "link", "del", IFACE)
+                firewall(state, False)
     atomic(STATS, [], 0o644)
 
 
@@ -465,7 +472,7 @@ def update_settings(state, request):
     previous = copy.deepcopy(state)
     try:
         if running:
-            stop_interface(state)
+            stop_interface(state, require_capture=True)
             # stop_interface captures any bytes since the first snapshot.
             previous = copy.deepcopy(state)
         updated = copy.deepcopy(state)
@@ -483,7 +490,7 @@ def update_settings(state, request):
             if iface_identity():
                 # start() cleans up its own failed partial interface. If the
                 # old interface survived, do not tear it down unnecessarily.
-                save(previous)
+                save(state)
             else:
                 # stop_interface may have captured bytes then failed deleting
                 # firewall rules. Preserve that final capture when available.

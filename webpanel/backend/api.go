@@ -685,7 +685,9 @@ func persistCreatedClientMetadata(
 	clientData["wireguard_enabled"] = wireGuardEnabled
 	if wireGuardEnabled {
 		id := make([]byte, 16)
-		if _, err := rand.Read(id); err != nil { return fmt.Errorf("generate WireGuard identity: %w", err) }
+		if _, err := rand.Read(id); err != nil {
+			return fmt.Errorf("generate WireGuard identity: %w", err)
+		}
 		clientData["wireguard_credential_id"] = hex.EncodeToString(id)
 	}
 
@@ -761,7 +763,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		ConnectionLimit      int      `json:"connection_limit,omitempty"`
 		Nodes                []string `json:"nodes,omitempty"`
 		OpenVPNPortLocations []string `json:"openvpn_port_locations,omitempty"`
-		WireGuardEnabled bool `json:"wireguard_enabled,omitempty"`
+		WireGuardEnabled     bool     `json:"wireguard_enabled,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		sendError(w, "Invalid request body", http.StatusBadRequest)
@@ -934,7 +936,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		"nodes":                  nodeResults,
 		"openvpn_port_locations": selectedPortLocationIDs,
 		"ikev2":                  ikev2Result,
-		"wireguard_enabled": req.WireGuardEnabled,
+		"wireguard_enabled":      req.WireGuardEnabled,
 	})
 }
 func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
@@ -4033,8 +4035,8 @@ func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 		"SubscriptionURL":       subURL,
 		"IKEv2":                 ikev2Cfg,
 		"IKEv2DownloadURL":      ikev2DownloadURL,
-		"WireGuardAllowed": wireGuardSelected(clientData),
-		"WireGuardDownloadURL": "/sub/" + template.URLQueryEscaper(token) + "/wireguard.conf?v=" + downloadCacheVersion,
+		"WireGuardAllowed":       wireGuardSelected(clientData),
+		"WireGuardDownloadURL":   "/sub/" + template.URLQueryEscaper(token) + "/wireguard.conf?v=" + downloadCacheVersion,
 	}
 
 	tpl := template.Must(template.New("sub").Parse(`<!doctype html>

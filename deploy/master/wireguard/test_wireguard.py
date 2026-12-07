@@ -88,6 +88,28 @@ with tempfile.TemporaryDirectory() as d:
             raise AssertionError("oversized peer pool accepted")
         except wg.SettingsError:
             pass
+    # Simulated live migration failure: ensure the old pool and ledger are
+    # restored rather than accepting a half-configured replacement interface.
+    kernel = {"up": True}
+    original = json.loads(json.dumps(state))
+    def fake_stop(s, require_capture=False):
+        assert require_capture
+        s["peers"][name]["rx"] += 7
+        kernel["up"] = False
+    def fake_start(s):
+        if s["address"] == "10.1.0.1/16":
+            raise RuntimeError("simulated bind failure")
+        kernel["up"] = True
+    with patch.object(wg,"iface_identity",side_effect=lambda: "boot:12" if kernel["up"] else None), patch.object(wg,"validate_route_overlap"), patch.object(wg,"capture"), patch.object(wg,"stop_interface",side_effect=fake_stop), patch.object(wg,"start",side_effect=fake_start), patch.object(wg,"firewall"):
+        try:
+            wg.update_settings(state, dict(address="10.1.0.1/16",confirm_readdress=True))
+            raise AssertionError("failed migration unexpectedly succeeded")
+        except wg.SettingsError as e:
+            assert "restored" in str(e)
+        restored = json.loads(wg.STATE.read_text())
+        assert kernel["up"] and restored["address"] == original["address"]
+        assert restored["peers"][name]["id"] == original["peers"][name]["id"]
+        assert restored["peers"][name]["rx"] == original["peers"][name]["rx"] + 7
     p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id="b"*32)))
     assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
     assert not wg.eligible(name,peer,{name:(True,2,0)})

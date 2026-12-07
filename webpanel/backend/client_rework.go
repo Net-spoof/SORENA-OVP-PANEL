@@ -45,8 +45,8 @@ type clientReworkResponse struct {
 	IKEv2Revoked           bool                     `json:"ikev2_revoked"`
 	IKEv2                  IKEv2SubscriptionInfo    `json:"ikev2,omitempty"`
 	IKEv2Error             string                   `json:"ikev2_error,omitempty"`
-	WireGuardRotated bool `json:"wireguard_rotated"`
-	WireGuardError string `json:"wireguard_error,omitempty"`
+	WireGuardRotated       bool                     `json:"wireguard_rotated"`
+	WireGuardError         string                   `json:"wireguard_error,omitempty"`
 	SafetyDirectory        string                   `json:"safety_directory,omitempty"`
 	ReworkedAt             string                   `json:"reworked_at"`
 	Partial                bool                     `json:"partial"`
@@ -744,7 +744,9 @@ func reworkClientHandler(w http.ResponseWriter, r *http.Request) {
 	if wireGuardSelected(clientData) {
 		if _, err := runMasterWireGuard("rotate", name); err != nil {
 			result.WireGuardError = "WireGuard rotation failed; old peer quarantined where possible"
-		} else { result.WireGuardRotated = true }
+		} else {
+			result.WireGuardRotated = true
+		}
 	}
 	result.SubscriptionToken = newToken
 	result.SubscriptionURL = buildSubscriptionURL(r, newToken)

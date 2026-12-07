@@ -40,7 +40,12 @@ func wireGuardSelected(data map[string]interface{}) bool {
 }
 
 func runMasterWireGuard(args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	timeout := 45 * time.Second
+	if len(args) > 0 && args[0] == "settings" {
+		// A network migration includes firewall rollback on failure.
+		timeout = 180 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	// Never expose stderr or process errors containing private config data.
 	out, err := exec.CommandContext(ctx, masterWireGuardTool, args...).Output()
