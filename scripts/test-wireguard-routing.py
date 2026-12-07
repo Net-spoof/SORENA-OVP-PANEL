@@ -34,6 +34,16 @@ with tempfile.TemporaryDirectory() as tmp:
     bal = r.load_json(r.BALANCERS_FILE,{})
     assert any(x["tag"]=="bal-openvpn-443" for x in bal["balancers"])
     assert any(x["tag"]=="bal-wireguard-master" for x in bal["balancers"])
+    state = json.loads(r.WG_STATE.read_text())
+    state["locations"] = {"turkey":{"port":51821,"address":"10.78.0.1/16","tproxy_port":12601}}
+    r.WG_STATE.write_text(json.dumps(state))
+    args.port=51821
+    args.location_id="wireguard-location-turkey"
+    r.bind_rule(args)
+    cfg,_ = r.build_sing_box_config()
+    assert any(x["tag"]=="irangate-tproxy-wireguard-location-turkey-tcp" and x["listen_port"]==12601 for x in cfg["inbounds"])
+    lines,_ = r.build_nft_plan()
+    assert any('iifname "swg-turkey"' in x and ":12601" in x for x in lines)
     args.port=1234
     try:
         r.bind_rule(args)

@@ -110,6 +110,21 @@ with tempfile.TemporaryDirectory() as d:
         assert kernel["up"] and restored["address"] == original["address"]
         assert restored["peers"][name]["id"] == original["peers"][name]["id"]
         assert restored["peers"][name]["rx"] == original["peers"][name]["rx"] + 7
+    # Each additional listener has its own key and accounting epoch.
+    p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id=ident, wireguard_primary=True, wireguard_locations=["turkey"])))
+    state["locations"] = {"turkey": dict(name="Turkey",host="tr.example.com",port=51821,address="10.78.0.1/16",private="tr-server-secret",public="tr-server-public",peers={},enabled=True,tproxy_port=12601)}
+    with wg.location_context(state,"turkey") as child:
+        assert wg.IFACE == "swg-turkey"
+        with patch.object(wg,"keypair",return_value=("tr-secret","tr-public")):
+            wg.enroll(child,name)
+        assert child["peers"][name]["id"] == ident
+        assert wg.credential_epoch(child["peers"][name]) != ident
+        with patch.object(wg,"database_eligibility",return_value={name:(True,2,0)}):
+            assert "Endpoint = tr.example.com:51821" in wg.config(child,name)
+        child["peers"][name]["rx"] = 123
+        wg.save(child)
+    assert wg.IFACE == "surena-wg"
+    assert json.loads(wg.STATE.read_text())["locations"]["turkey"]["peers"][name]["rx"] == 123
     p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id="b"*32)))
     assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
     assert not wg.eligible(name,peer,{name:(True,2,0)})
