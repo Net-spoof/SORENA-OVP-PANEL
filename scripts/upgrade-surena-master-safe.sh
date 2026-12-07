@@ -99,6 +99,7 @@ python3 -m py_compile "$SRC/deploy/master/scripts/irangate_local_snapshot.py" "$
 if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 "$SRC/deploy/master/wireguard/irangate-wireguard" self-test
     python3 "$SRC/deploy/master/wireguard/test_wireguard.py"
+    python3 "$SRC/scripts/test-wireguard-routing.py"
     bash -n "$SRC/scripts/install-wireguard-master.sh"
 fi
 for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate-node-usage-sync.py; do

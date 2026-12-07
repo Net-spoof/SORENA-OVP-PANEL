@@ -50,4 +50,12 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("wrong WireGuard port accepted")
     except SystemExit:
         pass
-print("WireGuard independent routing, port validation and pool-change regression PASS")
+    state["locations"]["turkey"]["retired"] = True
+    state["locations"]["turkey"]["enabled"] = False
+    r.WG_STATE.write_text(json.dumps(state))
+    cfg,_ = r.build_sing_box_config()
+    assert all("wireguard-location-turkey" not in x["tag"] for x in cfg["inbounds"])
+    lines,_ = r.build_nft_plan()
+    assert not any("swg-turkey" in x for x in lines)
+    assert any("surena-wg" in x for x in lines)
+print("WireGuard independent routing, port validation, pool-change and retirement regression PASS")

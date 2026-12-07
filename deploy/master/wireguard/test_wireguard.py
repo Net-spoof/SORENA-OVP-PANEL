@@ -125,6 +125,40 @@ with tempfile.TemporaryDirectory() as d:
         wg.save(child)
     assert wg.IFACE == "surena-wg"
     assert json.loads(wg.STATE.read_text())["locations"]["turkey"]["peers"][name]["rx"] == 123
+    with patch.object(wg,"iface_identity",return_value=None), patch.object(wg,"validate_route_overlap"), patch.object(wg,"run") as command:
+        command.return_value.stdout = ""
+        saved = json.loads(json.dumps(state["locations"]["turkey"]["peers"][name]))
+        try:
+            wg.edit_location(state,"turkey",dict(port=51822))
+            raise AssertionError("confirmation required")
+        except wg.SettingsError:
+            pass
+        wg.edit_location(state,"turkey",dict(name="Finland",host="fi.example.com",port=51822,address="10.79.0.1/16",dns=["9.9.9.9"],mtu=1380,confirm_readdress=True))
+        child = state["locations"]["turkey"]
+        assert child["port"] == 51822 and child["peers"][name]["ip"] == "10.79.0.2"
+        for field in ("id","private","public","rx","tx"):
+            assert child["peers"][name][field] == saved[field]
+        with wg.location_context(state,"turkey"), patch.object(wg,"database_eligibility",return_value={name:(True,2,0)}):
+            profile = wg.config(child,name)
+            assert "Endpoint = fi.example.com:51822" in profile
+            assert "DNS = 9.9.9.9" in profile and "MTU = 1380" in profile
+        try:
+            wg.edit_location(state,"turkey",dict(port=state["port"],confirm_readdress=True))
+            raise AssertionError("duplicate port accepted")
+        except wg.SettingsError:
+            pass
+        assert wg.retire_location(state,"turkey") == []
+        child = state["locations"]["turkey"]
+        assert child["retired"] and not child["enabled"] and child["peers"][name]["rx"] == saved["rx"]
+        with wg.location_context(state,"turkey"):
+            try:
+                wg.config(child,name)
+                raise AssertionError("retired config downloadable")
+            except ValueError:
+                pass
+            with patch.object(wg,"database_eligibility",return_value={name:(True,2,0)}):
+                rows = wg.snapshot(child,publish=False)
+                assert rows[0]["current_received"] == saved["rx"] and not rows[0]["connected"]
     p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id="b"*32)))
     assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
     assert not wg.eligible(name,peer,{name:(True,2,0)})
