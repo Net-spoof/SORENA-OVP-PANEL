@@ -289,6 +289,11 @@ func loadGlobalPresence() map[string]GlobalClientPresence {
 			Path: "/opt/irangate/traffic/ikev2_current_stats.json",
 		},
 		{
+			Path: "/opt/irangate/traffic/wireguard_current_stats.json",
+			DefaultNodeID: "wireguard", DefaultNodeName: "Master WireGuard",
+			Freshness: 3 * time.Minute,
+		},
+		{
 			Path:      "/opt/irangate/traffic/node_current_stats.json",
 			Freshness: 45 * time.Second,
 		},

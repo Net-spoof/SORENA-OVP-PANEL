@@ -111,6 +111,8 @@ def firewall(state, enable):
 def start(state):
     if iface_identity():
         return
+    if run("ss", "-H", "-lun", "sport", "=", ":" + str(state["port"])).stdout.strip():
+        raise RuntimeError("WireGuard UDP port already in use")
     routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "main").stdout)
     for route in routes:
         dst = route.get("dst", "default")
@@ -284,7 +286,8 @@ def config(state, name):
     if not metadata_selected(name) or name not in state["peers"]:
         raise ValueError("WireGuard not selected or credentials unavailable")
     p = state["peers"][name]
-    if not eligible(name, p, database_eligibility()):
+    permitted, _, _ = database_eligibility().get(name, (False, 1, 0))
+    if not permitted or (Path("/etc/openvpn/blocked-clients") / name).exists():
         raise ValueError("WireGuard access is currently disabled")
     return ("[Interface]\nPrivateKey = " + p["private"] + "\nAddress = " + p["ip"]
             + "/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + state["public"]

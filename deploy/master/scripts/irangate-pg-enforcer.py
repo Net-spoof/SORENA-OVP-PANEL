@@ -194,6 +194,18 @@ def ikev2_terminate(name):
     return ok, msg
 
 
+def wireguard_cmd(action, name):
+    tool = Path("/usr/local/sbin/irangate-wireguard")
+    if not tool.is_file():
+        return True, "not installed"
+    try:
+        proc = subprocess.run([str(tool), action, name], capture_output=True,
+                              text=True, timeout=30)
+        return proc.returncode == 0, "ok" if proc.returncode == 0 else "runtime failure"
+    except (OSError, subprocess.SubprocessError):
+        return False, "runtime unavailable"
+
+
 def local_unblock(name):
     try:
         (BLOCK_DIR / name).unlink()
@@ -204,7 +216,7 @@ def local_unblock(name):
     return True
 
 def unblock_everywhere(name):
-    results = {"local": None, "ikev2": None, "nodes": []}
+    results = {"local": None, "ikev2": None, "wireguard": None, "nodes": []}
 
     try:
         results["local"] = local_unblock(name)
@@ -218,6 +230,9 @@ def unblock_everywhere(name):
     except Exception as e:
         print(f"IKEV2 UNBLOCK FAIL {name}: {e}")
         results["ikev2"] = {"ok": False, "message": str(e)}
+
+    ok, msg = wireguard_cmd("unblock", name)
+    results["wireguard"] = {"ok": ok, "message": msg}
 
     for node in get_nodes():
         if node.get("is_local"):
@@ -233,7 +248,7 @@ def unblock_everywhere(name):
     return results
 
 def block_everywhere(name):
-    results = {"local": None, "ikev2": None, "nodes": []}
+    results = {"local": None, "ikev2": None, "wireguard": None, "nodes": []}
 
     try:
         results["local"] = local_block(name)
@@ -247,6 +262,9 @@ def block_everywhere(name):
     except Exception as e:
         print(f"IKEV2 BLOCK FAIL {name}: {e}")
         results["ikev2"] = {"ok": False, "message": str(e)}
+
+    ok, msg = wireguard_cmd("block", name)
+    results["wireguard"] = {"ok": ok, "message": msg}
 
     for node in get_nodes():
         if node.get("is_local"):
@@ -271,6 +289,9 @@ def backend_retry_targets(prior_results, nodes):
     ike = prior_results.get("ikev2")
     if isinstance(ike, dict) and ike.get("ok") is False:
         targets.append(("ikev2", None))
+    wg = prior_results.get("wireguard")
+    if isinstance(wg, dict) and wg.get("ok") is False:
+        targets.append(("wireguard", None))
     old_nodes = {
         str(item.get("node") or ""): item
         for item in (prior_results.get("nodes") or [])
@@ -301,6 +322,9 @@ def redo_failed_backends(name, action, prior, nodes):
             except Exception as exc:
                 print("RETRY_LOCAL_FAIL", name, type(exc).__name__, str(exc))
                 updated["local"] = False
+        elif kind == "wireguard":
+            ok, msg = wireguard_cmd(action, name)
+            updated["wireguard"] = {"ok": ok, "message": msg}
         elif kind == "ikev2":
             try:
                 ok, msg = (
@@ -912,6 +936,12 @@ with conn.cursor() as cur:
                           AND client_name = %s
                           AND session_fingerprint = %s
                     """, (source_id, client_name, session_fp))
+
+                elif str(source_id) == "wireguard":
+                    ok, msg = wireguard_cmd("kick", client_name)
+                    result.update(action="wireguard_kick", ok=bool(ok), message=msg)
+                    if ok:
+                        cur.execute("DELETE FROM active_sessions WHERE source_id=%s AND client_name=%s AND session_fingerprint=%s", (source_id, client_name, session_fp))
 
                 elif str(source_id) == "ikev2":
                     ok, msg = ikev2_terminate(client_name)
