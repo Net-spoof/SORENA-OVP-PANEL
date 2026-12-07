@@ -56,6 +56,38 @@ with tempfile.TemporaryDirectory() as d:
             assert not wg.eligible(name,peer,{name:(True,1,1)})
             wg.snapshot(state)
             assert not json.loads(wg.STATS.read_text())[0]["connected"]
+    # Offline settings migration must retain keys, IDs and counters.
+    with patch.object(wg,"iface_identity",return_value=None), patch.object(wg,"validate_route_overlap"):
+        previous = json.loads(json.dumps(state))
+        try:
+            wg.update_settings(state, dict(address="10.0.0.1/16"))
+            raise AssertionError("missing migration confirmation")
+        except wg.SettingsError:
+            pass
+        state = wg.update_settings(state, dict(host="wg2.example.com", dns=["8.8.8.8","1.1.1.1"], mtu=1380, address="10.0.0.1/16", confirm_readdress=True))
+        peer = state["peers"][name]
+        assert peer["ip"] == "10.0.0.2"
+        for key in ("private", "public", "id", "rx", "tx"):
+            assert peer[key] == previous["peers"][name][key]
+        with patch.object(wg, "database_eligibility", return_value={name:(True,2,0)}):
+            profile = wg.config(state,name)
+            assert "Address = 10.0.0.2/32" in profile
+            assert "DNS = 8.8.8.8, 1.1.1.1" in profile
+            assert "MTU = 1380" in profile
+            assert "Endpoint = wg2.example.com:51820" in profile
+        assert wg.plan_peer_addresses(state["peers"], wg.validate_address("10.0.0.1/24"))[name] == "10.0.0.2"
+        for bad in (dict(address="10.0.0.0/16"),dict(address="8.8.8.1/24"),dict(dns=["8.8.8.8\nMTU = 1"]),dict(mtu=1501)):
+            before = wg.STATE.read_bytes()
+            try:
+                wg.update_settings(state,bad)
+                raise AssertionError("invalid settings accepted")
+            except wg.SettingsError:
+                assert wg.STATE.read_bytes() == before
+        try:
+            wg.plan_peer_addresses({"alice":{"ip":"10.0.0.2"},"bob":{"ip":"10.0.0.3"}},wg.validate_address("10.0.0.1/30"))
+            raise AssertionError("oversized peer pool accepted")
+        except wg.SettingsError:
+            pass
     p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id="b"*32)))
     assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
     assert not wg.eligible(name,peer,{name:(True,2,0)})

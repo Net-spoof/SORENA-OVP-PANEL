@@ -25,6 +25,10 @@ type masterWireGuardStatus struct {
 	Running bool   `json:"running"`
 	Host    string `json:"host,omitempty"`
 	Port    int    `json:"port,omitempty"`
+	DNS []string `json:"dns,omitempty"`
+	MTU int `json:"mtu,omitempty"`
+	Address string `json:"address,omitempty"`
+	PeerCount int `json:"peer_count"`
 }
 
 func validWireGuardClientName(name string) bool { return wireGuardClientName.MatchString(name) }
@@ -75,16 +79,41 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Root administrator required", http.StatusForbidden)
 		return
 	}
-	var req struct { Host string `json:"host"` }
+	var req struct {
+		Host string `json:"host"`
+		DNS *[]string `json:"dns,omitempty"`
+		MTU *int `json:"mtu,omitempty"`
+		Address *string `json:"address,omitempty"`
+		ConfirmReaddress bool `json:"confirm_readdress,omitempty"`
+	}
 	if err := json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req); err != nil || strings.TrimSpace(req.Host) == "" {
-		sendError(w,"Invalid WireGuard hostname",http.StatusBadRequest)
+		sendError(w,"Invalid WireGuard settings",http.StatusBadRequest)
 		return
 	}
-	if _, err := runMasterWireGuard("host", strings.TrimSpace(req.Host)); err != nil {
-		sendError(w,"Invalid hostname or WireGuard not configured",http.StatusBadRequest)
+	payload, err := json.Marshal(req)
+	if err != nil {
+		sendError(w,"Invalid WireGuard settings",http.StatusBadRequest)
 		return
 	}
-	sendSuccess(w, "WireGuard endpoint saved", getMasterWireGuardStatus())
+	out, err := runMasterWireGuard("settings",string(payload))
+	if err != nil {
+		sendError(w,"WireGuard settings operation failed; check service status",http.StatusInternalServerError)
+		return
+	}
+	var result struct {
+		OK bool `json:"ok"`
+		Message string `json:"message"`
+		Data masterWireGuardStatus `json:"data"`
+	}
+	if err := json.Unmarshal(out,&result); err != nil {
+		sendError(w,"Invalid WireGuard runtime response",http.StatusInternalServerError)
+		return
+	}
+	if !result.OK {
+		sendError(w,result.Message,http.StatusBadRequest)
+		return
+	}
+	sendSuccess(w, "WireGuard settings saved", result.Data)
 }
 
 func prepareWireGuardClientDelete(name string) error {

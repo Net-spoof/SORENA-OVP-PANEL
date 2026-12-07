@@ -5,6 +5,7 @@ One key/peer per selected client. Counters are cumulative per credential and
 are consumed by the existing PostgreSQL quota tick. Never log private keys.
 """
 import argparse
+import copy
 import fcntl
 import ipaddress
 import json
@@ -23,8 +24,10 @@ STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
 IFACE = "surena-wg"
 ALIAS = "surena-master-wireguard"
-NETWORK = ipaddress.ip_network("10.77.0.0/16")
-ADDRESS = str(NETWORK.network_address + 1) + "/16"
+DEFAULT_ADDRESS = "10.77.0.1/16"
+DEFAULT_DNS = ["1.1.1.1"]
+DEFAULT_MTU = 1420
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 NAME = re.compile(r"[A-Za-z0-9_-]{3,50}\Z")
 HOST = re.compile(r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z")
 FRESH = 180
@@ -40,6 +43,89 @@ def validate_host(value):
     if not HOST.fullmatch(value):
         raise ValueError("Enter an IPv4 address or DNS hostname, without scheme or port")
     return value
+
+
+class SettingsError(ValueError):
+    """Static, user-facing validation messages only."""
+
+
+def validate_address(value):
+    try:
+        address = ipaddress.IPv4Interface(value)
+    except (ValueError, TypeError):
+        raise SettingsError("Enter an IPv4 server address with CIDR, e.g. 10.0.0.1/16")
+    net = address.network
+    if not 8 <= net.prefixlen <= 30 or not any(net.subnet_of(p) for p in PRIVATE_NETWORKS):
+        raise SettingsError("Address pool must be a private IPv4 subnet with prefix /8 through /30")
+    if address.ip in (net.network_address, net.broadcast_address):
+        raise SettingsError("Server address cannot be the network or broadcast address")
+    return address
+
+
+def validate_dns(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= 8:
+        raise SettingsError("Enter 1 to 8 IPv4 DNS addresses")
+    result = []
+    for value in values:
+        try:
+            if not isinstance(value, str):
+                raise ValueError("not string")
+            ip = ipaddress.IPv4Address(value.strip())
+            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+                raise ValueError("invalid resolver address")
+        except ValueError:
+            raise SettingsError("Every DNS entry must be a usable IPv4 address")
+        if str(ip) not in result:
+            result.append(str(ip))
+    return result
+
+
+def validate_mtu(value):
+    if type(value) is not int or not 576 <= value <= 1500:
+        raise SettingsError("Client MTU must be an integer from 576 to 1500")
+    return value
+
+
+def server_address(state):
+    return validate_address(state.get("address", DEFAULT_ADDRESS))
+
+
+def peer_address_valid(ip, address):
+    return ip in address.network and ip not in (address.ip, address.network.network_address, address.network.broadcast_address)
+
+
+def plan_peer_addresses(peers, address):
+    # Preserve valid existing assignments and only renumber addresses that
+    # cannot be used in the new subnet. Include inactive peers in capacity.
+    assigned, used = {}, set()
+    for name, peer in sorted(peers.items()):
+        ip = ipaddress.IPv4Address(peer["ip"])
+        if peer_address_valid(ip, address) and ip not in used:
+            assigned[name] = str(ip)
+            used.add(ip)
+    free = (ip for ip in address.network.hosts() if ip != address.ip and ip not in used)
+    for name in sorted(peers):
+        if name not in assigned:
+            ip = next(free, None)
+            if ip is None:
+                raise SettingsError("Address pool is too small for existing WireGuard peers")
+            assigned[name] = str(ip)
+            used.add(ip)
+    return assigned
+
+
+def validate_route_overlap(address, ignore_own=False):
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout)
+    for route in routes:
+        dst = route.get("dst", "default")
+        if dst in ("default", "0.0.0.0/0") or (ignore_own and route.get("dev") == IFACE):
+            continue
+        try:
+            existing = ipaddress.IPv4Network(dst, strict=False)
+        except ValueError:
+            continue
+        if existing.overlaps(address.network):
+            raise SettingsError("WireGuard address pool overlaps an existing server route")
 
 
 def validate_name(value):
@@ -89,14 +175,15 @@ def iface_identity():
 
 def firewall(state, enable):
     egress = state["egress"]
+    network = str(server_address(state).network)
     rules = [
         ("filter", "INPUT", ["-p", "udp", "--dport", str(state["port"]), "-j", "ACCEPT"]),
         ("filter", "INPUT", ["-i", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-i", IFACE, "-j", "DROP"]),
         ("filter", "FORWARD", ["-o", IFACE, "-j", "DROP"]),
-        ("filter", "FORWARD", ["-i", IFACE, "-o", egress, "-s", str(NETWORK), "-j", "ACCEPT"]),
-        ("filter", "FORWARD", ["-i", egress, "-o", IFACE, "-d", str(NETWORK), "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"]),
-        ("nat", "POSTROUTING", ["-s", str(NETWORK), "-o", egress, "-j", "MASQUERADE"]),
+        ("filter", "FORWARD", ["-i", IFACE, "-o", egress, "-s", network, "-j", "ACCEPT"]),
+        ("filter", "FORWARD", ["-i", egress, "-o", IFACE, "-d", network, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"]),
+        ("nat", "POSTROUTING", ["-s", network, "-o", egress, "-j", "MASQUERADE"]),
     ]
     for table, chain, rule in rules:
         base = ("iptables", "-w", "5", "-t", table)
@@ -112,11 +199,9 @@ def start(state):
         return
     if run("ss", "-H", "-lun", "sport", "=", ":" + str(state["port"])).stdout.strip():
         raise RuntimeError("WireGuard UDP port already in use")
+    address = server_address(state)
+    validate_route_overlap(address)
     routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "main").stdout)
-    for route in routes:
-        dst = route.get("dst", "default")
-        if dst != "default" and ipaddress.ip_network(dst, strict=False).overlaps(NETWORK):
-            raise RuntimeError("WireGuard subnet overlaps an existing route")
     defaults = [x for x in routes if x.get("dst") == "default" and x.get("dev")]
     if not defaults:
         raise RuntimeError("No IPv4 default route")
@@ -129,7 +214,7 @@ def start(state):
             key.write(state["private"] + "\n")
             key.flush()
             run("wg", "set", IFACE, "listen-port", str(state["port"]), "private-key", key.name)
-        run("ip", "address", "add", ADDRESS, "dev", IFACE)
+        run("ip", "address", "add", str(address), "dev", IFACE)
         run("sysctl", "-w", "net.ipv4.ip_forward=1")
         firewall(state, True)
         run("ip", "link", "set", "dev", IFACE, "up")
@@ -300,9 +385,10 @@ def enroll(state, name):
             raise ValueError("WireGuard credential already exists; explicit recovery required")
         detach(state, old)
         del state["peers"][name]
+    address = server_address(state)
     used = {p["ip"] for p in state["peers"].values()}
-    addr = next((str(ip) for ip in NETWORK.hosts()
-                 if str(ip) not in used and ip != NETWORK.network_address + 1), None)
+    addr = next((str(ip) for ip in address.network.hosts()
+                 if str(ip) not in used and ip != address.ip), None)
     if not addr:
         raise RuntimeError("WireGuard address pool exhausted")
     private, public = keypair()
@@ -321,9 +407,96 @@ def config(state, name):
     if p.get("quarantined", False) or not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
         raise ValueError("WireGuard access is currently disabled")
     return ("[Interface]\nPrivateKey = " + p["private"] + "\nAddress = " + p["ip"]
-            + "/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + state["public"]
+            + "/32\nDNS = " + ", ".join(validate_dns(state.get("dns", DEFAULT_DNS)))
+            + "\nMTU = " + str(validate_mtu(state.get("mtu", DEFAULT_MTU)))
+            + "\n\n[Peer]\nPublicKey = " + state["public"]
             + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = " + state["host"] + ":"
             + str(state["port"]) + "\nPersistentKeepalive = 25\n")
+
+
+def public_settings(state):
+    return dict(enabled=True, host=state["host"], port=state["port"],
+                dns=validate_dns(state.get("dns", DEFAULT_DNS)),
+                mtu=validate_mtu(state.get("mtu", DEFAULT_MTU)),
+                address=str(server_address(state)), peer_count=len(state["peers"]),
+                running=bool(iface_identity()))
+
+
+def stop_interface(state):
+    if iface_identity():
+        try:
+            capture(state)
+        finally:
+            run("ip", "link", "del", IFACE)
+            firewall(state, False)
+    atomic(STATS, [], 0o644)
+
+
+def update_settings(state, request):
+    if not isinstance(request, dict):
+        raise SettingsError("Invalid settings request")
+    try:
+        host = validate_host(request.get("host", state["host"]))
+    except (ValueError, TypeError, AttributeError):
+        raise SettingsError("Enter a valid WireGuard hostname or IPv4 address")
+    dns = validate_dns(request.get("dns", state.get("dns", DEFAULT_DNS)))
+    mtu = validate_mtu(request.get("mtu", state.get("mtu", DEFAULT_MTU)))
+    address = validate_address(request.get("address", str(server_address(state))))
+    changed = address != server_address(state)
+    assignments = {}
+    running = bool(iface_identity())
+    if changed:
+        if state["peers"] and request.get("confirm_readdress") is not True:
+            raise SettingsError("Confirm address change: existing clients may need new configuration files")
+        validate_route_overlap(address, ignore_own=running)
+        assignments = plan_peer_addresses(state["peers"], address)
+
+    # DNS/MTU/host changes only modify downloadable configurations.
+    if not changed:
+        updated = copy.deepcopy(state)
+        updated.update(host=host, dns=dns, mtu=mtu, address=str(address))
+        save(updated)
+        return updated
+
+    # Keep the shared lock for the entire migration. Capture counters before
+    # removing kernel peers; never change the credential ID or cumulative RX/TX.
+    if running:
+        capture(state)
+    previous = copy.deepcopy(state)
+    try:
+        if running:
+            stop_interface(state)
+            # stop_interface captures any bytes since the first snapshot.
+            previous = copy.deepcopy(state)
+        updated = copy.deepcopy(state)
+        updated.update(host=host, dns=dns, mtu=mtu, address=str(address))
+        for name, peer in updated["peers"].items():
+            peer.update(ip=assignments[name], raw_rx=0, raw_tx=0, interface=None)
+        save(updated)
+        if running:
+            start(updated)
+        return updated
+    except Exception:
+        # Rollback includes the last captured counters, rather than an old
+        # pre-capture file that could lose or charge the same bytes twice.
+        try:
+            if iface_identity():
+                # start() cleans up its own failed partial interface. If the
+                # old interface survived, do not tear it down unnecessarily.
+                save(previous)
+            else:
+                # stop_interface may have captured bytes then failed deleting
+                # firewall rules. Preserve that final capture when available.
+                if state.get("address", DEFAULT_ADDRESS) == previous.get("address", DEFAULT_ADDRESS):
+                    previous = copy.deepcopy(state)
+                if previous.get("egress"):
+                    firewall(previous, False)
+                save(previous)
+                if running:
+                    start(previous)
+        except Exception:
+            raise SettingsError("Address change failed and recovery needs administrator attention; check the WireGuard service")
+        raise SettingsError("Address change failed; previous WireGuard settings restored")
 
 
 def self_test():
@@ -344,7 +517,7 @@ def self_test():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
-                                        "host", "enroll", "delete", "config", "block",
+                                        "host", "settings", "enroll", "delete", "config", "block",
                                         "unblock", "kick", "rotate", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
@@ -366,7 +539,7 @@ def main():
                     return
                 raise ValueError("Already configured; use host command for endpoint changes")
             private, public = keypair()
-            save(dict(host=host, port=port, private=private, public=public, peers={}))
+            save(dict(host=host, port=port, private=private, public=public, peers={}, address=DEFAULT_ADDRESS, dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
             return
         if not STATE.exists():
             if action == "status":
@@ -380,23 +553,22 @@ def main():
             raise ValueError("Master WireGuard is not configured")
         state = json.loads(STATE.read_text())
         if action == "status":
-            print(json.dumps(dict(enabled=True, host=state["host"], port=state["port"],
-                                  running=bool(iface_identity()))))
+            print(json.dumps(public_settings(state)))
         elif action == "start":
             start(state)
         elif action == "stop":
-            if iface_identity():
-                try:
-                    capture(state)
-                finally:
-                    run("ip", "link", "del", IFACE)
-                    firewall(state, False)
-            atomic(STATS, [], 0o644)
+            stop_interface(state)
         elif action == "snapshot":
             snapshot(state)
         elif action == "host":
             state["host"] = validate_host(values[0])
             save(state)
+        elif action == "settings":
+            try:
+                updated = update_settings(state, json.loads(values[0]))
+                print(json.dumps(dict(ok=True, data=public_settings(updated))))
+            except SettingsError as exc:
+                print(json.dumps(dict(ok=False, message=str(exc))))
         elif action == "enroll":
             enroll(state, values[0])
         elif action == "config":

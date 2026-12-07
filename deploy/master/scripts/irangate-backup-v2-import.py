@@ -1731,6 +1731,20 @@ def validate_wireguard_archive(root: Path) -> None:
             return len(base64.b64decode(value, validate=True)) == 32
         if not key(state["private"]) or not key(state["public"]):
             raise ValueError("server key")
+        address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
+        network = address.network
+        private_networks = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+        if not 8 <= network.prefixlen <= 30 or not any(network.subnet_of(x) for x in private_networks) or address.ip in (network.network_address, network.broadcast_address):
+            raise ValueError("address pool")
+        dns = state.get("dns", ["1.1.1.1"])
+        mtu = state.get("mtu", 1420)
+        if not isinstance(dns, list) or not 1 <= len(dns) <= 8 or type(mtu) is not int or not 576 <= mtu <= 1500:
+            raise ValueError("DNS or MTU")
+        for resolver in dns:
+            if not isinstance(resolver, str): raise ValueError("DNS")
+            ip = ipaddress.IPv4Address(resolver)
+            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+                raise ValueError("DNS")
         ids, ips, keys = set(), set(), set()
         for name, peer in state["peers"].items():
             ip = ipaddress.ip_address(peer["ip"])
@@ -1738,7 +1752,7 @@ def validate_wireguard_archive(root: Path) -> None:
                 raise ValueError("identity")
             if not key(peer["private"]) or not key(peer["public"]) or peer["public"] in keys or peer["id"] in ids or ip in ips:
                 raise ValueError("duplicate or malformed peer")
-            if ip not in ipaddress.ip_network("10.77.0.0/16") or ip in (ipaddress.ip_address("10.77.0.0"), ipaddress.ip_address("10.77.0.1"), ipaddress.ip_address("10.77.255.255")):
+            if ip not in network or ip in (network.network_address, address.ip, network.broadcast_address):
                 raise ValueError("address")
             if any(type(peer[k]) is not int or peer[k] < 0 for k in ("rx","tx","raw_rx","raw_tx")):
                 raise ValueError("counters")
