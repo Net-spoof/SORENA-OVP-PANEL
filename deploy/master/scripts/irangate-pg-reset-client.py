@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import sys
+import re
 import json
 import subprocess
 import urllib.request
@@ -16,6 +17,10 @@ if len(sys.argv) < 2:
     sys.exit(1)
 
 name = sys.argv[1].strip()
+if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name) or name in (".",".."):
+    raise SystemExit("Invalid client name")
+if not (Path("/opt/irangate/database/clients")/(name+".json")).is_file():
+    raise SystemExit("Client does not exist; reset refused")
 
 def load_env():
     d = {}
@@ -91,6 +96,7 @@ conn = psycopg2.connect(env["IRANGATE_DB_DSN"])
 conn.autocommit = False
 
 with conn.cursor() as cur:
+    cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
     cur.execute("""
         SELECT c.client_name, c.traffic_limit_bytes, COALESCE(t.total_bytes,0), c.is_blocked, c.block_reason
         FROM clients c
@@ -99,6 +105,8 @@ with conn.cursor() as cur:
     """, (name,))
     before = cur.fetchone()
     print("BEFORE =", before)
+    if not before or before[4] == "deleted" or not (Path("/opt/irangate/database/clients")/(name+".json")).is_file():
+        raise SystemExit("Deleted or unknown client; reset refused")
 
     cur.execute("""
         INSERT INTO clients (client_name, display_name, updated_at)

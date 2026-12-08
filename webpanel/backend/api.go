@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -950,6 +951,961 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		"wireguard_locations": req.WireGuardLocations,
 	})
 }
+var clientRetirementNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.@+-]{1,128}package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/amiridev-org/irangate-ov/pkg/utils"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/gorilla/handlers"
+	"github.com/gorilla/mux"
+	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	DataBaseDir     = readEnvOrDefault("IRANGATE_DATA_DIR", "/opt/irangate")
+	AdminDBPath     = filepath.Join(DataBaseDir, "webpanel", "admin.json")
+	TelegramDBPath  = filepath.Join(DataBaseDir, "webpanel", "telegram.json")
+	ServerDBPath    = filepath.Join(DataBaseDir, "webpanel", "server.json")
+	NodesDBPath     = filepath.Join(DataBaseDir, "webpanel", "nodes.json")
+	TemplatesPath   = filepath.Join(DataBaseDir, "webpanel", "templates")
+	JWTSecret       = readEnvOrDefault("JWT_SECRET", "your-secret-key-change-this-in-production")
+	TokenExpiration = 24 * time.Hour
+)
+
+func readEnvOrDefault(key, def string) string {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+type Admin struct {
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"password_hash"`
+	Email        string    `json:"email"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastLogin    time.Time `json:"last_login"`
+}
+type LoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+type LoginResponse struct {
+	Token     string    `json:"token"`
+	Username  string    `json:"username"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+type ServerConfig struct {
+	ServerIP        string `json:"server_ip"`
+	IKEv2ServerHost string `json:"ikev2_server_host,omitempty"`
+	ServerDomain    string `json:"server_domain"`
+	ServerPort      int    `json:"server_port"`
+	Protocol        string `json:"protocol"`
+}
+
+type NodeConfig struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Flag      string `json:"flag,omitempty"`
+	Location  string `json:"location"`
+	PublicIP  string `json:"public_ip"`
+	AgentURL  string `json:"agent_url"`
+	Token     string `json:"token,omitempty"`
+	Enabled   bool   `json:"enabled"`
+	IsLocal   bool   `json:"is_local"`
+	CreatedAt string `json:"created_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+type NodesFile struct {
+	Nodes []NodeConfig `json:"nodes"`
+}
+type Template struct {
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	Content     string    `json:"content"`
+	Description string    `json:"description"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+type APIResponse struct {
+	Success bool        `json:"success"`
+	Message string      `json:"message"`
+	Data    interface{} `json:"data,omitempty"`
+}
+type Claims struct {
+	Username string `json:"username"`
+	jwt.RegisteredClaims
+}
+
+func syncAdminCredentialsFromEnv() error {
+	username := readEnvOrDefault(
+		"WEBPANEL_ADMIN_USER",
+		"admin",
+	)
+
+	password := readEnvOrDefault(
+		"WEBPANEL_ADMIN_PASS",
+		"adminadmin",
+	)
+
+	emailFromEnv := strings.TrimSpace(
+		os.Getenv("WEBPANEL_ADMIN_EMAIL"),
+	)
+
+	if err := os.MkdirAll(
+		filepath.Dir(AdminDBPath),
+		0755,
+	); err != nil {
+		return fmt.Errorf(
+			"create admin database directory: %w",
+			err,
+		)
+	}
+
+	now := time.Now()
+
+	admin := Admin{
+		CreatedAt: now,
+		Email:     "admin@irangate.local",
+	}
+
+	existingData, err := os.ReadFile(
+		AdminDBPath,
+	)
+
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(
+			existingData,
+			&admin,
+		); err != nil {
+			return fmt.Errorf(
+				"parse existing admin database: %w",
+				err,
+			)
+		}
+
+		if admin.CreatedAt.IsZero() {
+			admin.CreatedAt = now
+		}
+
+	case os.IsNotExist(err):
+		// Fresh installation.
+
+	default:
+		return fmt.Errorf(
+			"read admin database: %w",
+			err,
+		)
+	}
+
+	admin.Username = username
+	admin.PasswordHash = hashPassword(password)
+
+	if emailFromEnv != "" {
+		admin.Email = emailFromEnv
+	} else if strings.TrimSpace(admin.Email) == "" {
+		admin.Email = "admin@irangate.local"
+	}
+
+	data, err := json.MarshalIndent(
+		admin,
+		"",
+		"  ",
+	)
+
+	if err != nil {
+		return fmt.Errorf(
+			"encode admin database: %w",
+			err,
+		)
+	}
+
+	tempPath := AdminDBPath + ".tmp"
+
+	if err := os.WriteFile(
+		tempPath,
+		data,
+		0600,
+	); err != nil {
+		return fmt.Errorf(
+			"write temporary admin database: %w",
+			err,
+		)
+	}
+
+	if err := os.Rename(
+		tempPath,
+		AdminDBPath,
+	); err != nil {
+		_ = os.Remove(tempPath)
+
+		return fmt.Errorf(
+			"replace admin database: %w",
+			err,
+		)
+	}
+
+	if err := os.Chmod(
+		AdminDBPath,
+		0600,
+	); err != nil {
+		return fmt.Errorf(
+			"secure admin database permissions: %w",
+			err,
+		)
+	}
+
+	return nil
+}
+
+func initDatabases() error {
+	os.MkdirAll(filepath.Dir(AdminDBPath), 0755)
+	os.MkdirAll(TemplatesPath, 0755)
+	if _, err := os.Stat(AdminDBPath); os.IsNotExist(err) {
+		initialUser := readEnvOrDefault("WEBPANEL_ADMIN_USER", "admin")
+		initialPass := readEnvOrDefault("WEBPANEL_ADMIN_PASS", "adminadmin")
+		initialEmail := readEnvOrDefault("WEBPANEL_ADMIN_EMAIL", "admin@irangate.local")
+		passwordHash := hashPassword(initialPass)
+		admin := Admin{
+			Username:     initialUser,
+			PasswordHash: passwordHash,
+			Email:        initialEmail,
+			CreatedAt:    time.Now(),
+		}
+		data, err := json.MarshalIndent(admin, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(AdminDBPath, data, 0600); err != nil {
+			return err
+		}
+		log.Printf("⚠️  Initial admin created - Username: %s\n", initialUser)
+		if initialPass == "adminadmin" {
+			log.Println("⚠️  Default admin password is in use; change it for production.")
+		}
+	}
+	if _, err := os.Stat(TelegramDBPath); os.IsNotExist(err) {
+		telegram := TelegramConfig{
+			Enabled: false,
+		}
+		data, err := json.MarshalIndent(telegram, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(TelegramDBPath, data, 0600); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Stat(ServerDBPath); os.IsNotExist(err) {
+		server := ServerConfig{
+			ServerPort: 1194,
+			Protocol:   "udp",
+		}
+		data, err := json.MarshalIndent(server, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(ServerDBPath, data, 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func hashPassword(password string) string {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		log.Printf("Warning: Failed to hash password with bcrypt, falling back to SHA-256: %v", err)
+		shaHash := sha256.Sum256([]byte(password))
+		return fmt.Sprintf("%x", shaHash)
+	}
+	return string(hash)
+}
+func verifyPassword(password, hash string) bool {
+	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+	if err == nil {
+		return true
+	}
+	shaHash := sha256.Sum256([]byte(password))
+	shaHashStr := fmt.Sprintf("%x", shaHash)
+	return shaHashStr == hash
+}
+func generateToken(username string) (string, time.Time, error) {
+	expirationTime := time.Now().Add(TokenExpiration)
+	claims := &Claims{
+		Username: username,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString([]byte(JWTSecret))
+	return tokenString, expirationTime, err
+}
+func authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader := r.Header.Get("Authorization")
+		if authHeader == "" {
+			sendError(w, "Authorization header required", http.StatusUnauthorized)
+			return
+		}
+		tokenString := strings.Replace(authHeader, "Bearer ", "", 1)
+		claims := &Claims{}
+		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
+			return []byte(JWTSecret), nil
+		})
+		if err != nil || !token.Valid {
+			sendError(w, "Invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+func sendJSON(w http.ResponseWriter, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(data)
+}
+func sendError(w http.ResponseWriter, message string, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(APIResponse{
+		Success: false,
+		Message: message,
+	})
+}
+func sendSuccess(w http.ResponseWriter, message string, data interface{}) {
+	sendJSON(w, APIResponse{
+		Success: true,
+		Message: message,
+		Data:    data,
+	})
+}
+func loginHandler(w http.ResponseWriter, r *http.Request) {
+	var req LoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		sendError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	data, err := os.ReadFile(AdminDBPath)
+	if err != nil {
+		sendError(w, "Authentication failed", http.StatusInternalServerError)
+		return
+	}
+	var admin Admin
+	if err := json.Unmarshal(data, &admin); err != nil {
+		sendError(w, "Authentication failed", http.StatusInternalServerError)
+		return
+	}
+	if admin.Username != req.Username || !verifyPassword(req.Password, admin.PasswordHash) {
+		sendError(w, "Invalid username or password", http.StatusUnauthorized)
+		return
+	}
+	token, expiresAt, err := generateToken(req.Username)
+	if err != nil {
+		sendError(w, "Failed to generate token", http.StatusInternalServerError)
+		return
+	}
+	admin.LastLogin = time.Now()
+	data, err = json.MarshalIndent(admin, "", "  ")
+	if err != nil {
+		log.Printf("Warning: Failed to marshal admin data: %v", err)
+	}
+	if err := os.WriteFile(AdminDBPath, data, 0600); err != nil {
+		log.Printf("Warning: Failed to write admin data: %v", err)
+	}
+	sendSuccess(w, "Login successful", LoginResponse{
+		Token:     token,
+		Username:  req.Username,
+		ExpiresAt: expiresAt,
+	})
+}
+
+var clientsCache struct {
+	data       []interface{}
+	timestamp  time.Time
+	generation uint64
+	mutex      sync.RWMutex
+}
+
+// Invalidate after a mutation reaches its final persistent state. The generation
+// prevents older, still-running GET requests from repopulating a stale cache.
+func invalidateClientsCache() {
+	clientsCache.mutex.Lock()
+	clientsCache.data = nil
+	clientsCache.timestamp = time.Time{}
+	clientsCache.generation++
+	clientsCache.mutex.Unlock()
+}
+
+func cacheClientsIfCurrent(generation uint64, clients []interface{}) bool {
+	clientsCache.mutex.Lock()
+	defer clientsCache.mutex.Unlock()
+
+	if clientsCache.generation != generation {
+		return false
+	}
+
+	clientsCache.data = clients
+	clientsCache.timestamp = time.Now()
+	return true
+}
+
+func getClientsHandler(w http.ResponseWriter, r *http.Request) {
+	clientsCache.mutex.RLock()
+	cacheValid := time.Since(clientsCache.timestamp) < 20*time.Second && clientsCache.data != nil
+	cachedClients := clientsCache.data
+	cacheGeneration := clientsCache.generation
+	clientsCache.mutex.RUnlock()
+	if cacheValid {
+		sendSuccess(w, "Clients retrieved successfully (cached)", cachedClients)
+		return
+	}
+	cmd := exec.Command("irangate", "client", "list", "--json")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		sendError(w, "Failed to get clients: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var clients []interface{}
+	if err := json.Unmarshal(output, &clients); err != nil {
+		sendError(w, "Failed to parse clients", http.StatusInternalServerError)
+		return
+	}
+	trafficDB := NewTrafficDatabase()
+	trafficStats, err := trafficDB.GetCurrentClientStats()
+	cumulativeTotals := trafficDB.loadCumulativeTotalsMap()
+	globalUsageTotals := delegatedGlobalUsageMap()
+	parser := NewOpenVPNStatusParser()
+	currentlyConnected := make(map[string]bool)
+	connectedSince := make(map[string]time.Time)
+	foundAnyClients := false
+	for _, statusFile := range parser.StatusFiles {
+		if clients, err := parser.ParseStatusLog(statusFile); err == nil && len(clients) > 0 {
+			foundAnyClients = true
+			for _, client := range clients {
+				currentlyConnected[client.CommonName] = true
+				if !client.ConnectedSince.IsZero() {
+					connectedSince[client.CommonName] = client.ConnectedSince
+				}
+			}
+			log.Printf("Found %d connected clients from %s", len(clients), statusFile)
+		} else if err != nil {
+			log.Printf("Error parsing status file %s: %v", statusFile, err)
+		}
+	}
+	if !foundAnyClients {
+		log.Printf("Warning: No connected clients found in any status file. Checked: %v", parser.StatusFiles)
+	}
+	if err == nil {
+		trafficMap := make(map[string]ClientTrafficStats)
+		for _, stat := range trafficStats {
+			trafficMap[stat.ClientName] = stat
+		}
+		for i, client := range clients {
+			if clientMap, ok := client.(map[string]interface{}); ok {
+				if name, ok := clientMap["name"].(string); ok {
+					if authoritativeUsed, exists := globalUsageTotals[strings.TrimSpace(name)]; exists {
+						// Explicitly distinguish a valid PostgreSQL zero from absent
+						// usage data. Live OpenVPN session counters are not a fallback
+						// for a manually reset authoritative total of zero.
+						clientMap["traffic_used_bytes"] = authoritativeUsed
+						clientMap["traffic_used_bytes_authoritative"] = true
+					}
+					if token, err := ensureClientSubscriptionToken(name); err == nil {
+						clientMap["subscription_token"] = token
+						clientMap["subscription_url"] = buildSubscriptionURL(r, token)
+					}
+
+					clientJSONPath := filepath.Join(DataBaseDir, "database", "clients", name+".json")
+					if diskDataBytes, err := os.ReadFile(clientJSONPath); err == nil {
+						var diskData map[string]interface{}
+						if err := json.Unmarshal(diskDataBytes, &diskData); err == nil {
+							clientMap["wireguard_enabled"] = wireGuardSelected(diskData)
+							if nodes, ok := diskData["nodes"]; ok {
+								clientMap["nodes"] = nodes
+							}
+							if email, ok := diskData["email"]; ok {
+								clientMap["email"] = email
+							}
+							if expiresAt, ok := diskData["expires_at"]; ok {
+								clientMap["expires_at"] = expiresAt
+							}
+							if limit, ok := diskData["traffic_limit_bytes"]; ok {
+								clientMap["traffic_limit_bytes"] = limit
+							}
+							if connLimit, ok := diskData["connection_limit"]; ok {
+								clientMap["connection_limit"] = connLimit
+							}
+							if ownerAdmin, ok := diskData["owner_admin"]; ok {
+								clientMap["owner_admin"] = ownerAdmin
+							}
+							if adminSuspended, ok := diskData["admin_suspended"]; ok {
+								clientMap["admin_suspended"] = adminSuspended
+							}
+							if suspendReason, ok := diskData["admin_suspend_reason"]; ok {
+								clientMap["admin_suspend_reason"] = suspendReason
+							}
+							if persistedStatus, ok := diskData["status"]; ok {
+								clientMap["persisted_status"] = persistedStatus
+							}
+						}
+					}
+
+					if _, ok := clientMap["nodes"]; !ok {
+						clientMap["nodes"] = []string{"local"}
+					}
+
+					isCurrentlyConnected := currentlyConnected[name]
+					if stat, exists := trafficMap[name]; exists {
+						stat.Connected = isCurrentlyConnected
+						if isCurrentlyConnected {
+							if connTime, ok := connectedSince[name]; ok && !connTime.IsZero() {
+								if connTime.After(stat.LastSeen) {
+									stat.LastSeen = connTime
+								}
+								clientMap["connected_since"] = connTime.Format(time.RFC3339)
+							} else {
+								clientMap["connected_since"] = time.Now().Format(time.RFC3339)
+							}
+						}
+						clientMap["bytes_received"] = stat.CurrentReceived
+						clientMap["bytes_sent"] = stat.CurrentSent
+						clientMap["total_bytes"] = stat.CurrentTotal
+						clientMap["last_seen"] = stat.LastSeen.Format(time.RFC3339)
+						clientMap["last_connection"] = stat.LastSeen.Format(time.RFC3339)
+						clientMap["connected"] = isCurrentlyConnected
+						clientMap["active"] = isCurrentlyConnected
+						clientMap["daily_usage"] = stat.DailyUsage
+						clientMap["monthly_usage"] = stat.MonthlyUsage
+					} else {
+						clientMap["connected"] = isCurrentlyConnected
+						clientMap["active"] = isCurrentlyConnected
+						if isCurrentlyConnected {
+							if connTime, ok := connectedSince[name]; ok && !connTime.IsZero() {
+								clientMap["last_seen"] = connTime.Format(time.RFC3339)
+								clientMap["last_connection"] = connTime.Format(time.RFC3339)
+								clientMap["connected_since"] = connTime.Format(time.RFC3339)
+							} else {
+								clientMap["last_seen"] = time.Now().Format(time.RFC3339)
+								clientMap["last_connection"] = time.Now().Format(time.RFC3339)
+								clientMap["connected_since"] = time.Now().Format(time.RFC3339)
+							}
+						} else {
+							if total, exists := cumulativeTotals[name]; exists {
+								lastSeen := total.LastUpdate
+
+								if !lastSeen.IsZero() {
+									clientMap["last_seen"] = lastSeen.Format(time.RFC3339)
+									clientMap["last_connection"] = lastSeen.Format(time.RFC3339)
+								} else {
+									clientMap["last_seen"] = ""
+									clientMap["last_connection"] = ""
+								}
+
+								received := total.TotalReceived + total.LastSessionReceived
+								sent := total.TotalSent + total.LastSessionSent
+
+								clientMap["bytes_received"] = received
+								clientMap["bytes_sent"] = sent
+								clientMap["total_bytes"] = received + sent
+							} else {
+								clientMap["last_seen"] = ""
+								clientMap["last_connection"] = ""
+							}
+						}
+						if _, exists := clientMap["bytes_received"]; !exists {
+							clientMap["bytes_received"] = 0
+						}
+						if _, exists := clientMap["bytes_sent"]; !exists {
+							clientMap["bytes_sent"] = 0
+						}
+						if _, exists := clientMap["total_bytes"]; !exists {
+							clientMap["total_bytes"] = 0
+						}
+						clientMap["daily_usage"] = int64(0)
+						clientMap["monthly_usage"] = int64(0)
+					}
+					clients[i] = clientMap
+				}
+			}
+		}
+	}
+	cacheClientsIfCurrent(cacheGeneration, clients)
+	sendSuccess(w, "Clients retrieved successfully", clients)
+}
+
+// IRANGATE_CLIENT_METADATA_ATOMIC_STAGE7C
+func persistCreatedClientMetadata(
+	clientPath string,
+	expirationDays int,
+	trafficLimitBytes int64,
+	connectionLimit int,
+	email string,
+	nodeIDs []string,
+	portLocationIDs []string,
+	wireGuardEnabled bool,
+	wireGuardLocations ...string,
+) error {
+	data, err := os.ReadFile(clientPath)
+	if err != nil {
+		return fmt.Errorf(
+			"read created client metadata: %w",
+			err,
+		)
+	}
+
+	var clientData map[string]interface{}
+
+	if err := json.Unmarshal(
+		data,
+		&clientData,
+	); err != nil {
+		return fmt.Errorf(
+			"parse created client metadata: %w",
+			err,
+		)
+	}
+
+	if clientData == nil {
+		clientData = make(map[string]interface{})
+	}
+
+	if expirationDays > 0 {
+		clientData["expires_at"] =
+			time.Now().
+				UTC().
+				AddDate(0, 0, expirationDays).
+				Format(time.RFC3339)
+	}
+
+	if trafficLimitBytes > 0 {
+		clientData["traffic_limit_bytes"] =
+			trafficLimitBytes
+	}
+
+	clientData["connection_limit"] =
+		connectionLimit
+
+	if strings.TrimSpace(email) != "" {
+		clientData["email"] =
+			strings.TrimSpace(email)
+	}
+
+	selectedNodes := []string{
+		"local",
+	}
+
+	seenNodes := map[string]bool{
+		"local": true,
+	}
+
+	for _, rawNodeID := range nodeIDs {
+		nodeID := normalizeNodeID(rawNodeID)
+
+		if nodeID == "" || seenNodes[nodeID] {
+			continue
+		}
+
+		seenNodes[nodeID] = true
+
+		selectedNodes = append(
+			selectedNodes,
+			nodeID,
+		)
+	}
+
+	clientData["nodes"] = selectedNodes
+	clientData["wireguard_enabled"] = wireGuardEnabled || len(wireGuardLocations) > 0
+	clientData["wireguard_primary"] = wireGuardEnabled
+	clientData["wireguard_locations"] = wireGuardLocations
+	if wireGuardEnabled || len(wireGuardLocations) > 0 {
+		id := make([]byte, 16)
+		if _, err := rand.Read(id); err != nil {
+			return fmt.Errorf("generate WireGuard identity: %w", err)
+		}
+		clientData["wireguard_credential_id"] = hex.EncodeToString(id)
+	}
+
+	clientData["openvpn_port_locations"] =
+		append(
+			[]string(nil),
+			portLocationIDs...,
+		)
+
+	payload, err := json.MarshalIndent(
+		clientData,
+		"",
+		"  ",
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"encode created client metadata: %w",
+			err,
+		)
+	}
+
+	tempPath :=
+		clientPath +
+			fmt.Sprintf(
+				".tmp-%d",
+				time.Now().UnixNano(),
+			)
+
+	if err := os.WriteFile(
+		tempPath,
+		payload,
+		0644,
+	); err != nil {
+		return fmt.Errorf(
+			"write temporary client metadata: %w",
+			err,
+		)
+	}
+
+	if err := os.Chmod(
+		tempPath,
+		0644,
+	); err != nil {
+		_ = os.Remove(tempPath)
+
+		return fmt.Errorf(
+			"chmod temporary client metadata: %w",
+			err,
+		)
+	}
+
+	if err := os.Rename(
+		tempPath,
+		clientPath,
+	); err != nil {
+		_ = os.Remove(tempPath)
+
+		return fmt.Errorf(
+			"commit created client metadata: %w",
+			err,
+		)
+	}
+
+	return nil
+}
+
+func createClientHandler(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name                 string   `json:"name"`
+		Email                string   `json:"email,omitempty"`
+		ExpirationDays       int      `json:"expiration_days,omitempty"`
+		TrafficLimitBytes    int64    `json:"traffic_limit_bytes,omitempty"`
+		ConnectionLimit      int      `json:"connection_limit,omitempty"`
+		Nodes                []string `json:"nodes,omitempty"`
+		OpenVPNPortLocations []string `json:"openvpn_port_locations,omitempty"`
+		WireGuardEnabled     bool     `json:"wireguard_enabled,omitempty"`
+		WireGuardLocations []string `json:"wireguard_locations,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		sendError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	// Keep all human-facing traffic quotas on the NET SPOOF decimal-SI
+	// contract, while accepting legacy callers that still send MiB/GiB/TiB.
+	req.TrafficLimitBytes = canonicalTrafficQuotaBytes(req.TrafficLimitBytes)
+
+	// IRANGATE_CASE_SAFE_CREATE_V1
+	req.Name = canonicalClientNameForCreate(req.Name)
+	clientCreateIdentityMu.Lock()
+	defer clientCreateIdentityMu.Unlock()
+
+	if existing, collision, err := findCaseInsensitiveClientCollision(req.Name); err != nil {
+		sendError(w, "Failed to validate client-name uniqueness", http.StatusInternalServerError)
+		return
+	} else if collision {
+		sendError(
+			w,
+			fmt.Sprintf("Client name conflicts with existing client %q", existing),
+			http.StatusConflict,
+		)
+		return
+	}
+
+	if _, err := runClientRetirementCommand("--check-name", req.Name); err != nil {
+		sendError(w, "Client name unavailable or PostgreSQL identity check failed", http.StatusConflict)
+		return
+	}
+
+	selectedPortLocationIDs, err :=
+		validateOpenVPNPortLocationSelection(
+			req.OpenVPNPortLocations,
+		)
+
+	if err != nil {
+		sendError(
+			w,
+			err.Error(),
+			http.StatusBadRequest,
+		)
+		return
+	}
+
+	if req.ConnectionLimit <= 0 {
+		req.ConnectionLimit = 1
+	}
+	if req.ConnectionLimit > 100 {
+		sendError(w, "Connection limit must be between 1 and 100", http.StatusBadRequest)
+		return
+	}
+
+	if req.WireGuardEnabled || len(req.WireGuardLocations) > 0 {
+		status := getMasterWireGuardStatus()
+		if !status.Enabled || !status.Running || !validWireGuardClientName(req.Name) || !validateWireGuardLocations(status, req.WireGuardLocations) {
+			sendError(w, "Master WireGuard is not ready or client name is invalid", http.StatusBadRequest)
+			return
+		}
+	}
+	cmd := exec.Command("irangate", "client", "add", req.Name)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		sendError(w, "Failed to create client: "+string(output), http.StatusInternalServerError)
+		return
+	}
+
+	dataDir := os.Getenv("IRANGATE_DATA_DIR")
+	if dataDir == "" {
+		dataDir = "/opt/irangate"
+	}
+
+	clientPath := filepath.Join(
+		dataDir,
+		"database",
+		"clients",
+		req.Name+".json",
+	)
+
+	if err := persistCreatedClientMetadata(
+		clientPath,
+		req.ExpirationDays,
+		req.TrafficLimitBytes,
+		req.ConnectionLimit,
+		req.Email,
+		req.Nodes,
+		selectedPortLocationIDs,
+		req.WireGuardEnabled,
+		req.WireGuardLocations...,
+	); err != nil {
+
+		rollbackOutput, rollbackErr :=
+			exec.Command(
+				"irangate",
+				"client",
+				"remove",
+				req.Name,
+			).CombinedOutput()
+
+		log.Printf(
+			"created client metadata failed for %s: %v; rollback=%v output=%s",
+			req.Name,
+			err,
+			rollbackErr,
+			strings.TrimSpace(
+				string(rollbackOutput),
+			),
+		)
+
+		sendError(
+			w,
+			"Failed to save client metadata: "+
+				err.Error(),
+			http.StatusInternalServerError,
+		)
+
+		return
+	}
+
+	if req.WireGuardEnabled || len(req.WireGuardLocations) > 0 {
+		if _, err := runMasterWireGuard("enroll", req.Name); err != nil {
+			// Do not silently create an OpenVPN-only account when WG was requested.
+			if err := exec.Command("irangate", "client", "remove", req.Name).Run(); err != nil {
+				log.Printf("WireGuard provisioning rollback failed for %s", req.Name)
+			}
+			invalidateClientsCache()
+			sendError(w, "WireGuard provisioning failed; verify client state", http.StatusInternalServerError)
+			return
+		}
+	}
+	ikev2Cfg, ikev2Err := ensureIKEv2Account(req.Name, true)
+	ikev2Result := map[string]interface{}{
+		"enabled": false,
+	}
+	if ikev2Err != nil {
+		log.Printf("IKEv2 create failed for %s: %v", req.Name, ikev2Err)
+		ikev2Result["error"] = ikev2Err.Error()
+	} else {
+		ikev2Result = map[string]interface{}{
+			"enabled":    true,
+			"type":       "IKEv2/IPSec MSCHAPv2",
+			"server":     ikev2Cfg.Server,
+			"identifier": ikev2Cfg.Identifier,
+			"username":   ikev2Cfg.Username,
+			"password":   ikev2Cfg.Password,
+		}
+	}
+
+	nodeResults := []map[string]interface{}{}
+	for _, node := range activeRemoteNodesByIDs(req.Nodes) {
+		err := createClientOnNode(node, req.Name)
+		res := map[string]interface{}{
+			"id":       node.ID,
+			"name":     node.Name,
+			"location": node.Location,
+			"success":  err == nil,
+		}
+		if err != nil {
+			res["error"] = err.Error()
+		}
+		nodeResults = append(nodeResults, res)
+	}
+
+	invalidateClientsCache()
+	if req.WireGuardEnabled || len(req.WireGuardLocations) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-sync-clients.service").Run(); err != nil {
+			log.Printf("WireGuard client %s waiting for scheduled metadata sync", req.Name)
+		}
+		cancel()
+	}
+
+	sendSuccess(w, "Client created successfully", map[string]interface{}{
+		"name":                   req.Name,
+		"nodes":                  nodeResults,
+		"openvpn_port_locations": selectedPortLocationIDs,
+		"ikev2":                  ikev2Result,
+		"wireguard_enabled":      req.WireGuardEnabled || len(req.WireGuardLocations) > 0,
+		"wireguard_locations": req.WireGuardLocations,
+	})
+}
+)
+
 func runClientRetirementCommand(action, name string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -961,8 +1917,12 @@ func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 	defer clientCreateIdentityMu.Unlock()
 	vars := mux.Vars(r)
 	name := vars["name"]
-	if !validNodeACLClientName(name) {
+	if !validNodeACLClientName(name) || !clientRetirementNamePattern.MatchString(name) || name == "." || name == ".." {
 		sendError(w, "Invalid client name", http.StatusBadRequest)
+		return
+	}
+	if _, err := os.Stat(filepath.Join(DataBaseDir, "database", "clients")); err != nil {
+		sendError(w, "Canonical client inventory unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if err := syncClientNodeACL(name, nil); err != nil {

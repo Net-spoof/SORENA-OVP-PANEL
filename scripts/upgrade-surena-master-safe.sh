@@ -102,6 +102,8 @@ if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 "$SRC/scripts/test-wireguard-routing.py"
     python3 -m py_compile "$SRC/scripts/irangate-openvpn-port-locations" "$SRC/deploy/master/scripts/irangate-pg-enforcer.py"
     python3 "$SRC/deploy/master/scripts/irangate-pg-enforcer.py" --self-test
+    python3 "$SRC/deploy/master/scripts/irangate-pg-sync-clients.py" --self-test
+    python3 -m py_compile "$SRC/deploy/master/scripts/irangate-pg-reset-client.py"
     bash -n "$SRC/scripts/install-wireguard-master.sh"
 fi
 for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate-node-usage-sync.py; do

@@ -449,9 +449,9 @@ def retirement_command(name, check_only=False):
             cur.execute("SET LOCAL lock_timeout='15s'")
             cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
             if check_only:
-                cur.execute("SELECT 1 FROM clients WHERE lower(client_name)=lower(%s) AND block_reason='deleted' LIMIT 1",(name,))
+                cur.execute("SELECT 1 FROM clients WHERE lower(client_name)=lower(%s) LIMIT 1",(name,))
                 if cur.fetchone():
-                    raise RuntimeError("Client name reserved by a deleted account; use a new name")
+                    raise RuntimeError("Client name already exists in PostgreSQL; reconcile old account or use a new name")
                 return
             directory=IRANGATE_DATA_DIR/"database"/"clients"
             if not directory.is_dir():
@@ -471,6 +471,21 @@ def retirement_command(name, check_only=False):
             cur.execute("UPDATE traffic_sources SET connected=false WHERE client_name=%s AND connected",(name,))
             cur.execute("INSERT INTO enforcement_events(client_name,event_type,reason,details) VALUES(%s,'client_deleted','deleted','{}'::jsonb)",(name,))
     print("Retired client: "+name+"; historical usage preserved")
+
+
+def list_orphan_candidates():
+    import psycopg2
+    directory=IRANGATE_DATA_DIR/"database"/"clients"
+    if not directory.is_dir():
+        raise RuntimeError("Canonical client directory missing")
+    names={p.stem for p in directory.glob("*.json") if p.is_file()}
+    with psycopg2.connect(DB_ENV_DATA["IRANGATE_DB_DSN"],connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT c.client_name,c.is_enabled,COALESCE(t.total_bytes,0)
+                FROM clients c LEFT JOIN traffic_totals t USING(client_name)
+                WHERE c.block_reason IS DISTINCT FROM 'deleted' ORDER BY c.client_name""")
+            rows=[{"name":name,"enabled":enabled,"historical_bytes":total} for name,enabled,total in cur if name not in names]
+    print(json.dumps({"review_required":rows,"database_modified":False},ensure_ascii=False,indent=2))
 
 
 def main(apply=False):
@@ -652,6 +667,7 @@ if __name__ == "__main__":
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--retire-client", metavar="NAME")
     mode.add_argument("--check-name", metavar="NAME")
+    mode.add_argument("--list-orphans", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         self_test()
@@ -659,5 +675,7 @@ if __name__ == "__main__":
         retirement_command(args.retire_client)
     elif args.check_name is not None:
         retirement_command(args.check_name,check_only=True)
+    elif args.list_orphans:
+        list_orphan_candidates()
     else:
         main(apply=args.apply)

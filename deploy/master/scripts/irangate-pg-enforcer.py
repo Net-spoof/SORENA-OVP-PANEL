@@ -12,6 +12,8 @@ import hmac
 import re
 import csv
 import ipaddress
+import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 ENV = Path("/etc/irangate-db.env")
@@ -292,6 +294,36 @@ def local_unblock(name):
     print(f"LOCAL UNBLOCK {name}")
     return True
 
+def remote_actions(name, action):
+    nodes = [n for n in get_nodes() if not n.get("is_local")]
+    def invoke(node):
+        ok,msg = call_node(node, action, name)
+        return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg}
+    if not nodes:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8,len(nodes))) as pool:
+        return list(pool.map(invoke,nodes))
+
+
+def guarded_budget(value, default=12):
+    try:
+        return min(64,max(3,int(value)))
+    except (TypeError,ValueError):
+        return default
+
+
+def lock_current_account(cur,name,limit=None,expiry=None,max_conn=None):
+    # Recheck a candidate immediately before changing runtime state. Deletion
+    # and renewal cannot overwrite an account concurrently during this action.
+    cur.execute("""SELECT is_enabled,block_reason,traffic_limit_bytes,expire_at,max_connections
+                   FROM clients WHERE client_name=%s FOR UPDATE SKIP LOCKED""",(name,))
+    row=cur.fetchone()
+    return bool(row and row[0] and row[1]!="deleted"
+                and (limit is None or int(row[2])==int(limit))
+                and (expiry is None or safe_date(row[3])==safe_date(expiry))
+                and (max_conn is None or int(row[4])==int(max_conn)))
+
+
 def unblock_everywhere(name):
     results = {"local": None, "ikev2": None, "wireguard": None, "nodes": []}
 
@@ -311,16 +343,7 @@ def unblock_everywhere(name):
     ok, msg = wireguard_cmd("unblock", name)
     results["wireguard"] = {"ok": ok, "message": msg}
 
-    for node in get_nodes():
-        if node.get("is_local"):
-            continue
-
-        ok, msg = call_node(node, "/unblock-client", name)
-        results["nodes"].append({
-            "node": node.get("id") or node.get("name"),
-            "ok": ok,
-            "message": msg,
-        })
+    results["nodes"] = remote_actions(name, "/unblock-client")
 
     return results
 
@@ -343,16 +366,7 @@ def block_everywhere(name):
     ok, msg = wireguard_cmd("block", name)
     results["wireguard"] = {"ok": ok, "message": msg}
 
-    for node in get_nodes():
-        if node.get("is_local"):
-            continue
-
-        ok, msg = call_node(node, "/block-client", name)
-        results["nodes"].append({
-            "node": node.get("id") or node.get("name"),
-            "ok": ok,
-            "message": msg,
-        })
+    results["nodes"] = remote_actions(name, "/block-client")
 
     return results
 
@@ -614,6 +628,7 @@ def guard_enforcer_self_test():
     assert min_api_client_count(0) == 0
     assert min_api_client_count(1) == 1
     assert min_api_client_count(475) == 356
+    assert guarded_budget('1000') == 64 and guarded_budget('0') == 3 and guarded_budget('bad') == 12
     previous = {"local": True, "ikev2": {"ok": False},
                 "nodes": [{"node": "finland", "ok": True},
                           {"node": "azerbaijan", "ok": False}]}
@@ -655,7 +670,7 @@ mode = ("GUARDED-APPLY" if args.guarded_apply else
         "APPLY" if args.apply else "DRY-RUN")
 print("mode =", mode)
 panel_clients = load_live_panel_clients() if guarded else {}
-max_guarded_actions = 3
+max_guarded_actions = guarded_budget(os.environ.get('SURENA_ENFORCER_ACTION_BUDGET','12'))
 applied_guarded_actions = 0
 guarded_eligible_blocks = 0
 guarded_eligible_unblocks = 0
@@ -717,6 +732,9 @@ with conn.cursor() as cur:
             print("GUARDED_ELIGIBLE_BLOCK", name, reason)
 
         if apply_changes and not is_blocked:
+            if not lock_current_account(cur,name,limitb,expire_at):
+                conn.rollback()
+                continue
             details = {
                 "used_bytes": int(used or 0),
                 "traffic_limit_bytes": int(limitb or 0),
@@ -753,6 +771,7 @@ with conn.cursor() as cur:
             events_now += 1
             if args.guarded_apply:
                 applied_guarded_actions += 1
+            conn.commit()
 
     print()
     print("===== unblock candidates =====")
@@ -800,6 +819,9 @@ with conn.cursor() as cur:
             print("GUARDED_ELIGIBLE_UNBLOCK", name)
 
         if apply_changes:
+            if not lock_current_account(cur,name,limitb,expire_at):
+                conn.rollback()
+                continue
             details = {
                 "used_bytes": int(used or 0),
                 "traffic_limit_bytes": int(limitb or 0),
@@ -838,6 +860,7 @@ with conn.cursor() as cur:
             events_now += 1
             if args.guarded_apply:
                 applied_guarded_actions += 1
+            conn.commit()
 
     print()
     print("===== retry failed quota backends =====")
@@ -849,7 +872,7 @@ with conn.cursor() as cur:
         FROM clients c
         JOIN quota_blocks qb ON qb.client_name = c.client_name
         LEFT JOIN enforcement_candidates e ON e.client_name = c.client_name
-        WHERE c.is_blocked = true AND qb.blocked = true
+        WHERE c.is_enabled = true AND c.is_blocked = true AND qb.blocked = true
           AND qb.details ? 'block_results'
         ORDER BY qb.updated_at ASC
         LIMIT 1000
@@ -878,6 +901,9 @@ with conn.cursor() as cur:
             continue
         print("RETRY_BLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
+            if not lock_current_account(cur,name,limitb,expiry):
+                conn.rollback()
+                continue
             new_results, attempts = redo_failed_backends(name, "block", prior, configured_nodes)
             details["block_results"] = new_results
             cur.execute("""
@@ -895,6 +921,7 @@ with conn.cursor() as cur:
             retry_attempts += 1
             retry_backends += attempts
             retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes)))
+            conn.commit()
 
     print()
     print("===== retry failed quota unblocks =====")
@@ -933,6 +960,9 @@ with conn.cursor() as cur:
             continue
         print("RETRY_UNBLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
+            if not lock_current_account(cur,name,limitb,expiry):
+                conn.rollback()
+                continue
             new_results, attempts = redo_failed_backends(name, "unblock", prior, configured_nodes)
             details["unblock_results"] = new_results
             cur.execute("""
@@ -950,6 +980,7 @@ with conn.cursor() as cur:
             retry_attempts += 1
             retry_backends += attempts
             retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes)))
+            conn.commit()
 
     print()
     print("===== connection limit violations =====")
@@ -975,6 +1006,8 @@ with conn.cursor() as cur:
 
     conn_rows = cur.fetchall()
     print("count =", len(conn_rows))
+    # Do not starve connection enforcement behind a mass-expiry backlog.
+    applied_connection_actions = 0
 
     for name, max_conn, active_conn, sessions in conn_rows:
         extra = int(active_conn) - int(max_conn)
@@ -985,11 +1018,14 @@ with conn.cursor() as cur:
             limits = cur.fetchone()
             verified = limits and guard_metadata(name,limits[0],limits[1],panel_clients)[0]
             api_limit = safe_int(panel_clients.get(name,{}).get("connection_limit"))
-            if not verified or api_limit != int(max_conn) or applied_guarded_actions >= max_guarded_actions:
+            if not verified or api_limit != int(max_conn) or applied_connection_actions >= max_guarded_actions:
                 print("GUARDED_SKIP_CONNECTION_KILL", name, "METADATA_MISMATCH_OR_ACTION_LIMIT")
                 continue
 
         if apply_changes:
+            if not lock_current_account(cur,name,max_conn=max_conn):
+                conn.rollback()
+                continue
             cur.execute("""
                 SELECT source_id, client_name, session_fingerprint,
                        real_address, virtual_ip, connected_since, last_seen
@@ -1064,7 +1100,7 @@ with conn.cursor() as cur:
 
                 killed.append(result)
             if guarded:
-                applied_guarded_actions += 1
+                applied_connection_actions += 1
 
             details = {
                 "active_connections": int(active_conn),
@@ -1080,6 +1116,7 @@ with conn.cursor() as cur:
             """, (name, json.dumps(details)))
 
             events_now += 1
+            conn.commit()
 
 if apply_changes:
     conn.commit()
