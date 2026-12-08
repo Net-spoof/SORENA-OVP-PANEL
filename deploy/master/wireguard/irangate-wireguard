@@ -554,10 +554,15 @@ def database_eligibility():
                    AND (c.traffic_limit_bytes = 0 OR
                         COALESCE(t.total_bytes,0) < c.traffic_limit_bytes)),
                   c.max_connections,
-                  (SELECT count(*) FROM active_sessions s
-                   WHERE s.client_name=c.client_name AND s.source_id <> 'wireguard'
-                     AND s.last_seen > now()-interval '90 seconds')
+                  COALESCE(s.active,0)
                 FROM clients c LEFT JOIN traffic_totals t USING (client_name)
+                LEFT JOIN (
+                    SELECT client_name,count(*) AS active FROM active_sessions
+                    WHERE source_id <> 'wireguard'
+                      AND last_seen > now()-interval '45 seconds'
+                    GROUP BY client_name
+                ) s USING (client_name)
+                WHERE c.block_reason IS DISTINCT FROM 'deleted'
             """)
             return {name: (allowed, maximum, active) for name, allowed, maximum, active in cur}
 
@@ -639,22 +644,38 @@ def snapshot(state, publish=True, sample=None, allowed=None, admitted=None):
     if allowed is None:
         allowed = read_eligibility()
     up = bool(iface_identity()) and state.get("enabled", True)
-    for name, p in state["peers"].items():
+    remove, add, permitted_names = [], [], set()
+    for name,p in state["peers"].items():
         present = p["public"] in transfer
-        permitted = up and eligible(name, p, allowed) and (admitted is None or (name, LOCATION) in admitted)
+        permitted = up and eligible(name,p,allowed) and (admitted is None or (name,LOCATION) in admitted)
+        if permitted:
+            permitted_names.add(name)
         if present and not permitted:
-            detach(state, p)
-            handshakes.pop(p["public"], None)
-            endpoints.pop(p["public"], None)
+            remove.append(p)
         elif permitted and not present:
-            run("wg", "set", IFACE, "peer", p["public"], "allowed-ips", p["ip"] + "/32")
+            add.append(p)
+    # A mass expiry must not capture and fsync the entire peer ledger once
+    # per peer. Capture final bytes once immediately before each bounded
+    # kernel operation, then persist the changed raw epochs.
+    for offset in range(0,len(remove),128):
+        batch=remove[offset:offset+128]
+        capture(state)
+        run("wg","set",IFACE,*[arg for peer in batch for arg in ("peer",peer["public"],"remove")])
+        for peer in batch:
+            peer.update(raw_rx=0,raw_tx=0,interface=None)
+            handshakes.pop(peer["public"],None)
+            endpoints.pop(peer["public"],None)
+        save(state)
+    for offset in range(0,len(add),128):
+        batch=add[offset:offset+128]
+        run("wg","set",IFACE,*[arg for peer in batch for arg in ("peer",peer["public"],"allowed-ips",peer["ip"]+"/32")])
     now = time.time()
     rows = []
     for name, p in state["peers"].items():
         if not metadata_selected(name, p):
             continue
         hs = int((handshakes.get(p["public"]) or [0])[0])
-        online = up and eligible(name, p, allowed) and (admitted is None or (name, LOCATION) in admitted) and 0 < hs <= now and now-hs <= FRESH
+        online = name in permitted_names and 0 < hs <= now and now-hs <= FRESH
         row = dict(client_name=name, source_id="wireguard", node_id="wireguard" if LOCATION is None else "wireguard-" + LOCATION,
                    node_name="Master WireGuard" if LOCATION is None else state["name"], session_id=credential_epoch(p),
                    current_received=p["rx"], current_sent=p["tx"],

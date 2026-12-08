@@ -15,6 +15,8 @@ on:
       - 'webpanel/frontend/clients.html'
       - 'webpanel/frontend/settings.html'
       - 'webpanel/backend/traffic_database.go'
+      - 'webpanel/backend/client_lifecycle.go'
+      - 'scripts/test-pg-accounting-scale.py'
       - 'scripts/upgrade-surena-master-safe.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -33,6 +35,8 @@ on:
       - 'webpanel/frontend/clients.html'
       - 'webpanel/frontend/settings.html'
       - 'webpanel/backend/traffic_database.go'
+      - 'webpanel/backend/client_lifecycle.go'
+      - 'scripts/test-pg-accounting-scale.py'
       - 'scripts/upgrade-surena-master-safe.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -52,6 +56,7 @@ jobs:
         run: |
           python3 deploy/master/scripts/irangate-local-status-snapshot.py --self-test
           python3 deploy/master/scripts/irangate-pg-usage-tick.py --self-test
+          python3 deploy/master/scripts/irangate-pg-sync-clients.py --self-test
           python3 deploy/master/scripts/irangate-node-usage-sync.py --self-test
           python3 -m py_compile scripts/irangate-openvpn-port-locations
           bash -n node/install-node.sh scripts/upgrade-surena-node-control-safe.sh
@@ -75,3 +80,30 @@ jobs:
       - name: Go panel unit tests
         working-directory: webpanel/backend
         run: go test -count=1 ./...
+
+  postgres-accounting-scale:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: testuser
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: surena_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install psycopg2-binary
+      - name: PostgreSQL mixed counters, retirement, 3000 accounts and replay
+        env:
+          SURENA_TEST_DSN: postgresql://testuser:testpass@127.0.0.1:5432/surena_test
+        run: python3 scripts/test-pg-accounting-scale.py
