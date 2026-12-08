@@ -105,7 +105,8 @@ def main():
         directory=SPOOL/name
         directory.mkdir(exist_ok=True)
         os.chown(directory,0,gid);os.chmod(directory,0o770)
-    (SPOOL/"done").mkdir(mode=0o700,exist_ok=True)
+    (SPOOL/"done").mkdir(mode=0o711,exist_ok=True)
+    (SPOOL/"done").chmod(0o711)
     old_map=(SPOOL/"listener-map.json").read_text() if (SPOOL/"listener-map.json").exists() else None
     prior_enabled=(SPOOL/"enabled").exists()
     changed=[]

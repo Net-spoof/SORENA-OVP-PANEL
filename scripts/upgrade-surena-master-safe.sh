@@ -190,6 +190,11 @@ install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
 install -m 0755 "$SRC/deploy/master/scripts/irangate-openvpn-accounting-hook.py" /usr/local/bin/irangate-openvpn-accounting-hook.py
+# Allow the unprivileged daemon to stat its own known acknowledgement token;
+# filenames cannot be listed and marker contents remain root-only.
+if [[ -d /var/lib/surena-openvpn-accounting/done ]]; then
+    chmod 0711 /var/lib/surena-openvpn-accounting/done
+fi
 for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"

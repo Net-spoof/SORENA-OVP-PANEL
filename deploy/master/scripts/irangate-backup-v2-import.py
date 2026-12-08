@@ -2762,7 +2762,7 @@ def restore_final_accounting_spool(root):
     for name in ("enabled","listener-map.json"):
         path=target/name
         os.chown(path,0,0);path.chmod(0o600)
-    (target/"done").mkdir(mode=0o700,exist_ok=True)
+    (target/"done").mkdir(mode=0o711,exist_ok=True)
 
 
 def restore_wireguard_routing_data(root):

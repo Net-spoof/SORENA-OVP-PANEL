@@ -131,8 +131,7 @@ def live_accounting_checkpoint(stage):
     db=read_env_file(DB_ENV_FILE)
     # No systemctl stop/restart: the WG unit BindsTo the accounting timer.
     if systemctl_is_active("irangate-wireguard.service") or Path("/var/lib/surena-openvpn-accounting/enabled").is_file():
-        subprocess.run(["/usr/local/bin/irangate-local-status-snapshot.py"],check=True,timeout=25)
-        subprocess.run(["/usr/local/bin/irangate-pg-usage-tick.py","--apply"],check=True,timeout=60)
+        subprocess.run(["systemctl","start","irangate-pg-usage-tick.service"],check=True,timeout=60)
     with psycopg2.connect(db["IRANGATE_DB_DSN"],connect_timeout=5) as conn:
         conn.set_session(isolation_level="REPEATABLE READ",readonly=True)
         with Path("/run/lock/irangate-pg-usage-tick.lock").open("a") as lock:

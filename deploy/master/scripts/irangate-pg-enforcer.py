@@ -342,6 +342,27 @@ def lock_current_account(cur,name,limit=None,expiry=None,max_conn=None):
                 and (max_conn is None or int(row[4])==int(max_conn)))
 
 
+def current_quota_reason(cur,name):
+    cur.execute("""
+        SELECT CASE
+            WHEN c.expire_at IS NOT NULL AND c.expire_at<=now() THEN 'expired'
+            WHEN c.traffic_limit_bytes>0 AND COALESCE(t.total_bytes,0)>=c.traffic_limit_bytes THEN 'traffic_limit'
+            ELSE NULL END
+        FROM clients c LEFT JOIN traffic_totals t USING(client_name)
+        WHERE c.client_name=%s
+    """,(name,))
+    row=cur.fetchone()
+    return row[0] if row else "missing"
+
+
+def canonical_unblock_allowed(name):
+    try:
+        data=json.loads((Path("/opt/irangate/database/clients")/(name+".json")).read_text())
+        return not (data.get("admin_suspended") is True or data.get("wireguard_manual_disabled") is True)
+    except (OSError,ValueError,TypeError,AttributeError):
+        return False
+
+
 def unblock_everywhere(name):
     results = {"local": None, "ikev2": None, "wireguard": None, "nodes": []}
 
@@ -750,7 +771,7 @@ with conn.cursor() as cur:
             print("GUARDED_ELIGIBLE_BLOCK", name, reason)
 
         if apply_changes and not is_blocked:
-            if not lock_current_account(cur,name,limitb,expire_at):
+            if not lock_current_account(cur,name,limitb,expire_at) or current_quota_reason(cur,name)!=reason:
                 conn.rollback()
                 continue
             details = {
@@ -837,7 +858,9 @@ with conn.cursor() as cur:
             print("GUARDED_ELIGIBLE_UNBLOCK", name)
 
         if apply_changes:
-            if not lock_current_account(cur,name,limitb,expire_at):
+            if (not lock_current_account(cur,name,limitb,expire_at)
+                    or current_quota_reason(cur,name) is not None
+                    or not canonical_unblock_allowed(name)):
                 conn.rollback()
                 continue
             details = {
@@ -919,7 +942,7 @@ with conn.cursor() as cur:
             continue
         print("RETRY_BLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
-            if not lock_current_account(cur,name,limitb,expiry):
+            if not lock_current_account(cur,name,limitb,expiry) or current_quota_reason(cur,name) is None:
                 conn.rollback()
                 continue
             new_results, attempts = redo_failed_backends(name, "block", prior, configured_nodes)
@@ -978,7 +1001,9 @@ with conn.cursor() as cur:
             continue
         print("RETRY_UNBLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
-            if not lock_current_account(cur,name,limitb,expiry):
+            if (not lock_current_account(cur,name,limitb,expiry)
+                    or current_quota_reason(cur,name) is not None
+                    or not canonical_unblock_allowed(name)):
                 conn.rollback()
                 continue
             new_results, attempts = redo_failed_backends(name, "unblock", prior, configured_nodes)

@@ -1219,7 +1219,7 @@ func resetClientTrafficDisplay(
 
 func enforceClientAfterEdit(name string, resetTraffic bool) {
 	if resetTraffic {
-		_ = exec.Command("/usr/local/bin/irangate-connection-guard", "--kick", name).Run()
+		// PostgreSQL reset checkpoints all protocols without killing sessions.
 		return
 	}
 
@@ -1488,8 +1488,10 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request) {
 		clientData["upload"] = 0
 		clientData["download"] = 0
 		clientData["data_used_mb"] = 0
-		clientData["active"] = false
-		clientData["status"] = "inactive"
+		if !delegatedBool(clientData["admin_suspended"]) && !delegatedBool(clientData["wireguard_manual_disabled"]) {
+			clientData["active"] = false
+			clientData["status"] = "inactive"
+		}
 		delete(clientData, "traffic_exceeded_at")
 		if err := resetClientTrafficDisplay(
 			name,
