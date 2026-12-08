@@ -64,10 +64,11 @@ with tempfile.TemporaryDirectory() as tmp:
     ike=[dict(client_name="alive",session_id="ike:101",ike_id="101",current_received=50,current_sent=0,current_total=50,connected=True,connected_since=stamp)]
     write_snapshots([node_row("alive",100),node_row("victim",7)],[local_row("alive",20)],mixed,ike)
     apply()
-    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(240,)]
+    # Local OpenVPN first sighting establishes a baseline; only subsequent deltas are billed.
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
     assert query("SELECT count(*) FROM active_sessions WHERE client_name='alive'")==[(6,)]
     apply()
-    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(240,)]
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
     # Load the actual retirement helper with isolated config.
     import importlib.util
     old_argv=sys.argv[:];sys.argv.append("--self-test")
@@ -83,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sync.retirement_command("victim")
     assert query("SELECT count(*) FROM clients WHERE block_reason IS DISTINCT FROM 'deleted'")==[(1,)]
     assert sync.min_api_client_count(1)==1
-    write_snapshots([node_row("alive",110),node_row("victim",999),node_row("never-created",99)],[local_row("alive",20)],mixed,ike)
+    write_snapshots([node_row("alive",110),node_row("victim",999),node_row("never-created",99)],[local_row("alive",40)],mixed,ike)
     apply()
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(250,)]
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='victim'")==[(7,)]
@@ -94,7 +95,7 @@ with tempfile.TemporaryDirectory() as tmp:
     rows=[]
     for i in range(3000):
         name=f"load-{i:04d}";account(name);rows.append(node_row(name,100))
-    write_snapshots(rows+[node_row("alive",110)],[local_row("alive",20)],mixed,ike)
+    write_snapshots(rows+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
     elapsed=apply()
     assert query("SELECT count(*),sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(3000,300000)]
     assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(6000,)]
