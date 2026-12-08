@@ -12,7 +12,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND
+from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND, tracked_session_id
 
 OUT = SESSION_FILE
 STATUS_PATHS = [
@@ -323,6 +323,10 @@ END
 
 def main():
     payload, quarantined, origin = choose_snapshot(read_status_files())
+    for row in payload["sessions"]:
+        token=tracked_session_id(row)
+        if token:
+            row["final_accounting_id"]=token
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2))

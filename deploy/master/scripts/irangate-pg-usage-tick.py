@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from irangate_local_snapshot import read_snapshot, session_key, valid_session, SCHEMA_VERSION, COUNTER_KIND
+from irangate_local_snapshot import read_snapshot, session_key, valid_session, SCHEMA_VERSION, COUNTER_KIND, final_events
 
 ENV = Path("/etc/irangate-db.env")
 LOCAL = Path("/opt/irangate/traffic/openvpn_session_stats.json")
@@ -101,6 +101,13 @@ def local_delta(old, rx, tx, migration=False):
         return 0, 0, 0, "LOCAL_COUNTER_RESET_BASELINE_ONLY"
     drx, dtx = rx - old_rx, tx - old_tx
     return drx, dtx, drx + dtx, "LOCAL_ADD_DELTA" if drx + dtx else "LOCAL_NO_DELTA"
+
+
+def tracked_local_delta(old,rx,tx):
+    before_rx,before_tx=(int(old[1]),int(old[2])) if old else (0,0)
+    rx,tx=max(rx,before_rx),max(tx,before_tx)
+    drx,dtx=rx-before_rx,tx-before_tx
+    return rx,tx,drx,dtx,drx+dtx
 
 
 def to_int(v):
@@ -474,6 +481,9 @@ def self_test_accounting_identity():
         assert load_fresh_node_json(p) == []
         os.utime(p, (then, then))
         assert len(load_fresh_node_json(p)) == 1
+    assert tracked_local_delta(None,100,20)==(100,20,100,20,120)
+    assert tracked_local_delta(("s",100,20,120),130,25)==(130,25,30,5,35)
+    assert tracked_local_delta(("s",130,25,155),100,20)==(130,25,0,0,0)
     print("accounting_identity_self_test = PASS")
 
 ap = argparse.ArgumentParser()
@@ -509,6 +519,8 @@ if local_quarantined:
 for x in local_rows:
     x["_source_id"] = "local"
     items.append(x)
+final_batch = final_events()
+items.extend(row for _,row in final_batch)
 
 for x in load_fresh_node_json(NODE):
     x["_source_id"] = str(
@@ -598,6 +610,7 @@ with conn.cursor() as cur:
     cur.execute("""
         DELETE FROM traffic_sources
         WHERE (source_id LIKE 'ikev2@%' OR source_id LIKE 'local@%')
+          AND source_id NOT LIKE 'local@v7-%'
           AND updated_at < now() - interval '30 days'
     """)
 
@@ -688,7 +701,13 @@ with conn.cursor() as cur:
 
             return action_name
 
-        if source == "local":
+        if source == "local" and accounting_source.startswith("local@v7-"):
+            if local_v6_migration or local_v5_migration:
+                raise RuntimeError("Complete legacy accounting migrations before enabling final counters")
+            rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
+            total=rx+tx
+            action=add_usage_delta("LOCAL_TRACKED_DELTA",drx,dtx,dtotal)
+        elif source == "local":
             if old is None:
                 first_seen += 1
             drx, dtx, dtotal, action = local_delta(
@@ -885,6 +904,12 @@ if args.apply:
             "V5_MIGRATION_REFUSED_NONZERO_DELTA bytes=" + str(added_total)
         )
     conn.commit()
+    # Acknowledge only after PostgreSQL commits. An interrupted ack is safe to replay.
+    for path,row in final_batch:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print("OPENVPN_FINAL_ACK_PENDING",path.name,exc)
 
     if migration_mode:
         write_accounting_v2_marker()

@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+import importlib.util
+import sys
+import tempfile
+import time
+from pathlib import Path
+root=Path(__file__).resolve().parents[1]/"deploy/master/scripts"
+sys.path.insert(0,str(root))
+import irangate_local_snapshot as snapshots
+spec=importlib.util.spec_from_file_location("hook",root/"irangate-openvpn-accounting-hook.py")
+hook=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+with tempfile.TemporaryDirectory() as tmp:
+    hook.SPOOL=snapshots.FINAL_SPOOL=Path(tmp)
+    for name in ("starts","finals"):
+        (hook.SPOOL/name).mkdir()
+    listener="/test/openvpn-status.log"
+    env=dict(common_name="test-user",time_unix=str(int(time.time())),ifconfig_pool_remote_ip="10.8.0.2",trusted_ip="192.0.2.1",trusted_port="1234",bytes_received="1200000",bytes_sent="100")
+    start=hook.record_connect(listener,env)
+    try:
+        hook.record_connect(listener,env)
+        raise AssertionError("duplicate alias accepted")
+    except FileExistsError:
+        pass
+    row=hook.record_disconnect(listener,env)
+    assert snapshots.tracked_session_id(row)==start["token"]
+    assert snapshots.session_key(dict(row,connected=True))=="local@v7-"+start["token"]
+    env["trusted_ip"]="192.0.2.2"
+    assert hook.record_disconnect(listener,env)["final_accounting_id"]==start["token"]
+    batch=snapshots.final_events()
+    assert len(batch)==1 and batch[0][1]["current_total"]==1200100
+    assert not batch[0][1]["connected"]
+print("OpenVPN durable connect/final counter regression PASS")

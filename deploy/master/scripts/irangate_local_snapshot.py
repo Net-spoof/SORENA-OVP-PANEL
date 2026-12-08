@@ -7,12 +7,16 @@ import hashlib
 import ipaddress
 import json
 import time
-from datetime import datetime
+import re
+import os
+import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 6
 COUNTER_KIND = "openvpn_session"
 SESSION_FILE = Path("/opt/irangate/traffic/openvpn_session_stats.json")
+FINAL_SPOOL = Path("/var/lib/surena-openvpn-accounting")
 
 
 def peer_ip(value):
@@ -74,9 +78,63 @@ def valid_session(row):
     return row["current_total"] == row["current_received"] + row["current_sent"]
 
 
+def read_spool_json(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"r") as handle:
+        info=os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size>16384:
+            raise ValueError("Invalid accounting event file")
+        data=json.load(handle)
+        if not isinstance(data,dict):
+            raise ValueError("Invalid accounting event")
+        return data
+
+
+def tracked_session_id(row):
+    try:
+        date=datetime.fromisoformat(str(row["connected_since"]).replace("Z","+00:00"))
+        if date.tzinfo is None:
+            return None
+        epoch=int(date.timestamp())
+        ip=str(ipaddress.IPv4Address(row["virtual_ip"]))
+        listener=str(Path(row["status_file"]).resolve())
+        name=row["client_name"]
+        value=[listener,name,epoch,ip]
+        alias=hashlib.sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
+        record=read_spool_json(FINAL_SPOOL/"starts"/(alias+".json"))
+        if record.get("alias")!=alias or record.get("identity")!=value:
+            return None
+        token=record.get("token","")
+        return token if re.fullmatch(r"[0-9a-f]{32}",token) else None
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return None
+
+
+def final_events(limit=10000):
+    result=[]
+    directory=FINAL_SPOOL/"finals"
+    if not directory.is_dir():
+        return result
+    for path in sorted(directory.glob("*.json"))[:limit]:
+        try:
+            row=read_spool_json(path)
+            token=row.get("final_accounting_id","")
+            if not re.fullmatch(r"[0-9a-f]{32}",token) or path.name!=token+".json":
+                raise ValueError("Invalid final event token")
+            if tracked_session_id(row)!=token or not valid_session(dict(row,connected=True)):
+                raise ValueError("Unmatched final event")
+            result.append((path,dict(row,connected=False,_source_id="local",_final_event=True)))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            print("OPENVPN_FINAL_EVENT_QUARANTINED",path.name)
+    return result
+
+
 def session_key(row):
-    if not valid_session(row):
+    if not valid_session(dict(row,connected=True) if row.get("_final_event") else row):
         raise ValueError("Unverified OpenVPN session identity; refusing billing")
+    token=row.get("final_accounting_id")
+    if isinstance(token,str) and re.fullmatch(r"[0-9a-f]{32}",token):
+        return "local@v7-"+token
     remote = peer_ip(row["real_address"])
     client_id = str(row.get("client_id") or row.get("peer_id") or "").strip()
     seed = "\x1f".join((
