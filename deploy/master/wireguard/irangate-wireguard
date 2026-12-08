@@ -26,6 +26,7 @@ STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
 OVPN_LOCATIONS = Path("/opt/irangate/routing/openvpn-port-locations.json")
 OVPN_CONFIG = Path("/etc/openvpn/server.conf")
+ROUTING_RULES = Path("/opt/irangate/routing/rules.json")
 IFACE = "surena-wg"
 PRIMARY_IFACE = IFACE
 LOCATION = None
@@ -385,6 +386,24 @@ def iface_identity():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + (path / "ifindex").read_text().strip()
 
 
+def has_outbound_binding():
+    if not ROUTING_RULES.exists():
+        return False
+    tag = "wireguard-master" if LOCATION is None else "wireguard-location-" + LOCATION
+    rules = json.loads(ROUTING_RULES.read_text())["rules"]
+    return any(rule.get("enabled", True) and rule.get("inboundTag") == tag for rule in rules)
+
+
+def forward_guard(enable):
+    rule = ("-i", IFACE, "-m", "comment", "--comment", "surena-wg-outbound-guard", "-j", "DROP")
+    base = ("iptables", "-w", "5", "-t", "filter")
+    exists = run(*base, "-C", "FORWARD", *rule, check=False).returncode == 0
+    if enable and not exists:
+        run(*base, "-I", "FORWARD", "1", *rule)
+    elif not enable and exists:
+        run(*base, "-D", "FORWARD", *rule)
+
+
 def firewall(state, enable):
     egress = state["egress"]
     network = str(server_address(state).network)
@@ -408,6 +427,10 @@ def firewall(state, enable):
             run(*base, "-I", chain, "1", *rule)
         elif not enable and exists:
             run(*base, "-D", chain, *rule)
+    if enable and has_outbound_binding():
+        forward_guard(True)
+    elif not enable:
+        forward_guard(False)
 
 
 def start(state):

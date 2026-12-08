@@ -1212,6 +1212,24 @@ def wireguard_profile(tag=WG_INBOUND):
                 interface=interface, subnet=str(address.network), tproxy_port=proxy_port)
 
 
+def protect_wireguard_forwarding(interface):
+    if str(RUNTIME_ROOT) not in {"", "/", "."}:
+        return
+    if interface != WG_INTERFACE and not re.fullmatch(r"swg-[a-z0-9][a-z0-9-]{0,10}", interface):
+        raise SystemExit("Invalid WireGuard forwarding guard interface")
+    base = ["iptables","-w","5","-t","filter"]
+    rule = ["-i",interface,"-m","comment","--comment","surena-wg-outbound-guard","-j","DROP"]
+    if subprocess.run(base+["-C","FORWARD"]+rule,capture_output=True).returncode != 0:
+        subprocess.run(base+["-I","FORWARD","1"]+rule,check=True)
+
+
+def protect_bound_wireguard():
+    for rule in load_json(RULES_FILE,{}).get("rules",[]):
+        tag=rule.get("inboundTag")
+        if is_wireguard_tag(tag) and rule.get("enabled",True) and not retired_wireguard_rule(rule):
+            protect_wireguard_forwarding(wireguard_profile(tag)["interface"])
+
+
 def bind_rule(args) -> None:
     raw_mode = getattr(
         args,
@@ -1495,6 +1513,8 @@ def bind_rule(args) -> None:
             "created_at": now_iso(),
         })
 
+    if is_wg:
+        protect_wireguard_forwarding(interface)
     save_json(
         RULES_FILE,
         rules,
@@ -2042,6 +2062,7 @@ def apply_routing() -> None:
     print("This will apply nftables/ip-rule routing and start irangate-routing.service.")
 
     routing_snapshot()
+    protect_bound_wireguard()
 
     check_engine_config()
     nft_check_plan()
@@ -2070,14 +2091,13 @@ def apply_routing() -> None:
 
         print("Applying policy routing...")
         for command in route_lines:
-            safe_command = command + " 2>/dev/null || true"
-            print(f"$ {safe_command}")
-            result = run_shell(safe_command)
+            print(f"$ {command}")
+            result = run_shell(command)
             if result.returncode != 0:
                 raise SystemExit(result.returncode)
 
         print("Starting irangate-routing.service...")
-        subprocess.run(["systemctl", "enable", "--now", "irangate-routing"], check=False)
+        subprocess.run(["systemctl", "enable", "--now", "irangate-routing"], check=True)
 
         active = subprocess.run(
             ["systemctl", "is-active", "irangate-routing"],
@@ -2367,12 +2387,12 @@ def build_nft_plan():
     control_plane_rules = [
         (
             f"add rule inet {table_name} prerouting "
-            'iifname != "surena-wg" udp dport 500 counter return '
+            'iifname != "surena-wg" iifname != "swg-*" udp dport 500 counter return '
             'comment "irangate-ikev2-bypass-udp500"'
         ),
         (
             f"add rule inet {table_name} prerouting "
-            'iifname != "surena-wg" udp dport 4500 counter return '
+            'iifname != "surena-wg" iifname != "swg-*" udp dport 4500 counter return '
             'comment "irangate-ikev2-bypass-udp4500"'
         ),
         (

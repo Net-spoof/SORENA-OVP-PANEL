@@ -44,6 +44,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert any(x["tag"]=="irangate-tproxy-wireguard-location-turkey-tcp" and x["listen_port"]==12601 for x in cfg["inbounds"])
     lines,_ = r.build_nft_plan()
     assert any('iifname "swg-turkey"' in x and ":12601" in x for x in lines)
+    for port in (500,4500):
+        assert any('iifname != "swg-*" udp dport ' + str(port) in x for x in lines)
     args.port=1234
     try:
         r.bind_rule(args)
