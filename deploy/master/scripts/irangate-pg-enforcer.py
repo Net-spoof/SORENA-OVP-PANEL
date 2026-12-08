@@ -218,6 +218,8 @@ def node_kick_exact(source_id,name,remote,vip):
         return False,"invalid node/session"
     # Old node agents return 404, never fall back to a broad block/unblock.
     url = node_url(node,"/kick-session",name)
+    if not url or not node.get("token"):
+        return False,"node control URL/token unavailable"
     url += "&real_address="+urllib.parse.quote(remote,safe="")+"&virtual_ip="+urllib.parse.quote(vip,safe="")
     req = urllib.request.Request(url,headers={"Authorization":"Bearer "+node.get("token","")})
     try:

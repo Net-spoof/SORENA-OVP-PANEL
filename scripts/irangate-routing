@@ -2537,6 +2537,8 @@ def generate_engine_config(args):
             current.get("outbound")
             not in available_tags
         ):
+            if any("wireguard-" in str(tag) for tag in inbound_tags):
+                raise SystemExit("WireGuard route lost its selected outbound; refusing direct fallback")
             current["outbound"] = "direct"
 
         preserved_rules.append(current)
