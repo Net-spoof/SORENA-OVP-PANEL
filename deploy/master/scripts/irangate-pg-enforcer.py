@@ -502,7 +502,7 @@ def load_live_panel_clients():
     # existing PostgreSQL state instead of a hardcoded minimum.
     with psycopg2.connect(load_env()["IRANGATE_DB_DSN"]) as read_conn:
         with read_conn.cursor() as read_cur:
-            read_cur.execute("SELECT COUNT(*) FROM clients")
+            read_cur.execute("SELECT COUNT(*) FROM clients WHERE block_reason IS DISTINCT FROM 'deleted'")
             existing_count = int(read_cur.fetchone()[0])
     required = min_api_client_count(existing_count)
     if len(clients) < required:
@@ -679,8 +679,8 @@ with conn.cursor() as cur:
     cur.execute("""
         SELECT client_name, used_bytes, traffic_limit_bytes, expire_at, is_blocked, reason
         FROM enforcement_candidates
-        WHERE reason IS NOT NULL
-        ORDER BY used_bytes DESC
+        WHERE reason IS NOT NULL AND NOT is_blocked
+        ORDER BY used_bytes DESC, client_name
     """)
 
     rows = cur.fetchall()

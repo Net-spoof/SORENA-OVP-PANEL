@@ -550,6 +550,13 @@ wireguard_added_total = 0
 active_count = 0
 
 with conn.cursor() as cur:
+    cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
+    cur.execute("SELECT client_name,block_reason FROM clients")
+    known_clients = {name:reason for name,reason in cur.fetchall()}
+    canonical_dir = Path("/opt/irangate/database/clients")
+    if not canonical_dir.is_dir():
+        raise RuntimeError("Canonical client inventory missing")
+    canonical_names = {p.stem for p in canonical_dir.glob("*.json") if p.is_file()}
     if local_session_v3_migration:
         cur.execute("""
             SELECT EXISTS (
@@ -611,6 +618,8 @@ with conn.cursor() as cur:
                 )
             continue
 
+        if known_clients.get(name) == "deleted" or (name not in known_clients and name not in canonical_names):
+            continue
         source = str(x["_source_id"])
         mode = counter_mode(source)
         rx = max(0, rx_of(x))
@@ -938,7 +947,8 @@ if args.apply:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT client_name, rx_bytes, tx_bytes, total_bytes
-                FROM traffic_totals
+                FROM traffic_totals JOIN clients USING(client_name)
+                WHERE clients.block_reason IS DISTINCT FROM 'deleted'
                 ORDER BY client_name
             """)
             for name, rx, tx, total in cur.fetchall():
@@ -951,7 +961,8 @@ if args.apply:
             cur.execute("""
                 SELECT source_id, client_name, session_fingerprint,
                        rx_bytes, tx_bytes, total_bytes
-                FROM traffic_sources
+                FROM traffic_sources JOIN clients USING(client_name)
+                WHERE clients.block_reason IS DISTINCT FROM 'deleted'
                 ORDER BY source_id, client_name
             """)
             for source, name, session, rx, tx, total in cur.fetchall():
@@ -964,8 +975,8 @@ if args.apply:
 
             cur.execute("""
                 SELECT client_name, reason, details
-                FROM quota_blocks
-                WHERE blocked = true
+                FROM quota_blocks JOIN clients USING(client_name)
+                WHERE blocked = true AND clients.block_reason IS DISTINCT FROM 'deleted'
                 ORDER BY client_name
             """)
             for name, reason, details in cur.fetchall():

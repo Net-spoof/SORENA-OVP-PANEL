@@ -795,6 +795,11 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := runClientRetirementCommand("--check-name", req.Name); err != nil {
+		sendError(w, "Client name unavailable or PostgreSQL identity check failed", http.StatusConflict)
+		return
+	}
+
 	selectedPortLocationIDs, err :=
 		validateOpenVPNPortLocationSelection(
 			req.OpenVPNPortLocations,
@@ -945,20 +950,37 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		"wireguard_locations": req.WireGuardLocations,
 	})
 }
+func runClientRetirementCommand(action, name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "/usr/local/bin/irangate-pg-sync-clients.py", action, name).CombinedOutput()
+}
+
 func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 	clientCreateIdentityMu.Lock()
 	defer clientCreateIdentityMu.Unlock()
 	vars := mux.Vars(r)
 	name := vars["name"]
+	if !validNodeACLClientName(name) {
+		sendError(w, "Invalid client name", http.StatusBadRequest)
+		return
+	}
+	if err := syncClientNodeACL(name, nil); err != nil {
+		sendError(w, "Deletion paused: unable to deny access on every node; retry when nodes are reachable", http.StatusServiceUnavailable)
+		return
+	}
 	if err := prepareWireGuardClientDelete(name); err != nil {
 		sendError(w, "WireGuard cleanup failed; client not deleted", http.StatusInternalServerError)
 		return
 	}
-	cmd := exec.Command("irangate", "client", "remove", name)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		sendError(w, "Failed to remove client: "+string(output), http.StatusInternalServerError)
-		return
+	clientPath := filepath.Join(DataBaseDir, "database", "clients", name+".json")
+	if _, statErr := os.Stat(clientPath); !os.IsNotExist(statErr) {
+		cmd := exec.Command("irangate", "client", "remove", name)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			sendError(w, "Failed to remove client: "+string(output), http.StatusInternalServerError)
+			return
+		}
 	}
 
 	if _, err := runMasterWireGuardOptional("delete", name); err != nil {
@@ -981,6 +1003,11 @@ func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	invalidateClientsCache()
+	if output, err := runClientRetirementCommand("--retire-client", name); err != nil {
+		log.Printf("PostgreSQL retirement pending for %s: %v %s", name, err, output)
+		sendError(w, "Local client removed; PostgreSQL retirement pending. Retry deletion with the same name.", http.StatusServiceUnavailable)
+		return
+	}
 	sendSuccess(w, "Client removed and certificate revoked", map[string]string{"name": name})
 }
 

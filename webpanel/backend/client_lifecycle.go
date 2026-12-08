@@ -1165,6 +1165,9 @@ func CheckTrafficLimits() error {
 	}
 
 	exceededCount := 0
+	// Load the authoritative global mirror once per cycle, not once per user.
+	globalTotals := delegatedGlobalUsageMap()
+	legacyTotals := NewTrafficDatabase().loadCumulativeTotalsMap()
 
 	for _, entry := range entries {
 		if entry.IsDir() ||
@@ -1214,9 +1217,12 @@ func CheckTrafficLimits() error {
 			continue
 		}
 
-		totalBytes := fastEnforceGlobalUsage(
-			clientName,
-		)
+		totalBytes, exists := globalTotals[clientName]
+		if !exists {
+			if t, ok := legacyTotals[clientName]; ok {
+				totalBytes = t.TotalReceived + t.TotalSent + t.LastSessionReceived + t.LastSessionSent
+			}
+		}
 
 		if totalBytes < trafficLimit {
 			continue
