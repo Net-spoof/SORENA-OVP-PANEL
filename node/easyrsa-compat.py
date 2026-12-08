@@ -145,6 +145,15 @@ def prepare(base,pki,validate_only=False,force=False,safety=SAFETY):
         return sha.hexdigest()
     if not force and not validate_only and candidate==text and conf.is_file() and stamp.is_file() and stamp.read_text()==fingerprint():
         return False
+    # Verify the real/restored CA pair without signing or modifying its index.
+    ca=pki/"ca.crt";ca_key=pki/"private/ca.key"
+    if ca.exists() or ca_key.exists():
+        if not ca.is_file() or not ca_key.is_file() or not (pki/"index.txt").is_file() or not (pki/"serial").is_file():
+            raise RuntimeError("PKI existing CA incomplete; refusing repair")
+        cert_pub=run(["openssl","x509","-in",ca,"-noout","-pubkey"],"existing-ca-cert")
+        key_pub=run(["openssl","pkey","-in",ca_key,"-passin","pass:","-pubout"],"existing-ca-key")
+        if cert_pub.strip()!=key_pub.strip():
+            raise RuntimeError("PKI existing CA certificate/key mismatch")
     safe_text,probe_pki=probe(base,candidate,script)
     updates={}
     if not conf.is_file() or conf.read_text()!=candidate: updates[conf]=candidate.encode()

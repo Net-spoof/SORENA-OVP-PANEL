@@ -2090,6 +2090,7 @@ uninstall_node() {
   rm -f /etc/systemd/system/irangate-node-control.service
   rm -f /etc/systemd/system/irangate-node-nat.service
   rm -f /usr/local/bin/irangate-node-client
+  rm -f /usr/local/sbin/irangate-node-pki-compat
   rm -f /usr/local/sbin/irangate-node-backup-v1
   rm -f /usr/local/sbin/irangate-node-restore-v1
   rm -rf /run/irangate-node-restore

@@ -53,6 +53,16 @@ with tempfile.TemporaryDirectory() as d:
     run(command+["sign-req","client","after-restore"],env,base)
     run(["openssl","verify","-purpose","sslclient","-CAfile",pki/"ca.crt",pki/"issued/after-restore.crt"])
     assert (pki/"private/existing.key").is_file()
+    # A damaged existing CA must fail instead of generating a replacement.
+    key=pki/"private/ca.key";original_key=key.read_bytes()
+    key.write_bytes((pki/"private/existing.key").read_bytes())
+    try:
+        compat.prepare(base,pki,force=True,safety=safety)
+        raise AssertionError("mismatched CA accepted")
+    except RuntimeError as exc:
+        assert "mismatch" in str(exc)
+    finally:
+        key.write_bytes(original_key)
     client=Path(d)/"client.sh";client.write_text(payloads[Path("/usr/local/bin/irangate-node-client")])
     run(["bash","-n",client])
     assert "private secret" not in compat.diagnose("sign-req","error private secret",1)
