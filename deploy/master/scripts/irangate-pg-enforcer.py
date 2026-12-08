@@ -10,6 +10,8 @@ import base64
 import hashlib
 import hmac
 import re
+import csv
+import ipaddress
 from datetime import datetime, timezone
 
 ENV = Path("/etc/irangate-db.env")
@@ -75,20 +77,39 @@ def call_node(node, path, name):
         print(f"NODE FAIL {node_name}: {path} {name}: {e}")
         return False, str(e)
 
+def local_management_ports():
+    ports = [7505]
+    path = Path("/opt/irangate/routing/openvpn-port-locations.json")
+    if path.exists():
+        for item in json.loads(path.read_text())["locations"]:
+            port = item.get("management_port")
+            if item.get("enabled", True) and type(port) is int and 7511 <= port <= 7710:
+                ports.append(port)
+    return sorted(set(ports))
+
+
+def management_response(port, command):
+    proc = subprocess.run(["nc", "-w", "3", "127.0.0.1", str(port)],
+                          input=command+"\nquit\n", text=True,
+                          capture_output=True, timeout=6)
+    return proc.returncode == 0, proc.stdout
+
+
 def local_block(name):
+    if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name):
+        raise ValueError("Invalid client name")
     BLOCK_DIR.mkdir(parents=True, exist_ok=True)
     (BLOCK_DIR / name).write_text("blocked\n")
-
-    subprocess.run(
-        f'printf "kill {name}\\nquit\\n" | nc -w 2 127.0.0.1 7505',
-        shell=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
+    ok = True
+    for port in local_management_ports():
+        try:
+            success, output = management_response(port,"kill "+name)
+            accepted = "SUCCESS:" in output or "not found" in output.lower() or "no matching" in output.lower()
+            ok = ok and success and accepted
+        except (OSError,subprocess.SubprocessError):
+            ok = False
     print(f"LOCAL BLOCK {name}")
-    return True
-
+    return ok
 
 
 def find_node_for_source(source_id):
@@ -129,28 +150,82 @@ def node_temp_kick_session(source_id, name):
 
     return ok, msg
 
-def local_kill_session(real_address):
-    if not real_address:
+def valid_remote_endpoint(value):
+    if not isinstance(value,str) or any(c.isspace() for c in value):
+        return False
+    host,sep,port = value.rpartition(":")
+    if not sep or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return False
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
         return False
 
-    cmd = f'{{ sleep 0.3; echo "kill {real_address}"; sleep 0.3; echo "quit"; }} | nc -w 3 127.0.0.1 7505'
 
-    r = subprocess.run(
-        cmd,
-        shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+def live_openvpn_match(output,name,remote,vip):
+    return any(len(row)>3 and row[0]=="CLIENT_LIST" and row[1]==name
+               and row[2]==remote and row[3]==vip
+               for row in csv.reader(output.splitlines(),delimiter="\t"))
 
-    out = (r.stdout or "") + (r.stderr or "")
-    print(f"LOCAL KILL SESSION {real_address}")
 
-    if out.strip():
-        print(out.strip()[:500])
+def local_kill_session(real_address, name, fingerprint, virtual_ip):
+    from irangate_local_snapshot import read_snapshot, session_key
+    if not valid_remote_endpoint(real_address) or not virtual_ip:
+        return False
+    valid, rows, _ = read_snapshot(Path("/opt/irangate/traffic/openvpn_session_stats.json"))
+    if not valid:
+        return False
+    if not any(row["client_name"]==name and session_key(row)==fingerprint
+               and row["real_address"]==real_address and row.get("virtual_ip")==virtual_ip for row in rows):
+        return False
+    for port in local_management_ports():
+        try:
+            success, output = management_response(port,"status 3")
+            if success and live_openvpn_match(output,name,real_address,virtual_ip):
+                success, output = management_response(port,"kill "+real_address)
+                return success and "SUCCESS:" in output
+        except (OSError,subprocess.SubprocessError):
+            continue
+    return False
 
-    return True
 
+def ikev2_kick_session(name, fingerprint):
+    # The usage producer reports a stable strongSwan SA id. Revalidate it
+    # against live VICI output before killing exactly that SA.
+    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?:\||$)",str(fingerprint))
+    if not match:
+        return False,"missing IKE session identity"
+    wanted = match.group(1)
+    try:
+        listing = subprocess.run(["swanctl","--list-sas"],capture_output=True,text=True,timeout=10,check=True).stdout
+        current = None
+        for line in listing.splitlines():
+            header = re.match(r"^\S.*#([0-9]+),",line)
+            if header:
+                current = header.group(1)
+            if current==wanted and ("EAP: '"+name+"'") in line:
+                proc = subprocess.run(["swanctl","--terminate","--ike-id",wanted],capture_output=True,text=True,timeout=12)
+                return proc.returncode==0,"IKE SA termination"
+    except (OSError,subprocess.SubprocessError):
+        return False,"IKE session verification failed"
+    return False,"IKE session no longer present"
+
+
+def node_kick_exact(source_id,name,remote,vip):
+    node = find_node_for_source(source_id)
+    if not node or not valid_remote_endpoint(remote) or not vip:
+        return False,"invalid node/session"
+    # Old node agents return 404, never fall back to a broad block/unblock.
+    url = node_url(node,"/kick-session",name)
+    url += "&real_address="+urllib.parse.quote(remote,safe="")+"&virtual_ip="+urllib.parse.quote(vip,safe="")
+    req = urllib.request.Request(url,headers={"Authorization":"Bearer "+node.get("token","")})
+    try:
+        with urllib.request.urlopen(req,timeout=10) as response:
+            body=json.load(response)
+        return body.get("success") is True,"node targeted session termination"
+    except (OSError,ValueError):
+        return False,"node targeted kick unavailable; update node control agent"
 
 
 def ikev2_cmd(*args):
@@ -550,6 +625,12 @@ def guard_enforcer_self_test():
                                  catalog) == []
     assert backend_retry_targets({}, catalog) == []
     assert backend_retry_targets({"wireguard": {"ok": False}}, catalog) == [("wireguard", None)]
+    assert valid_remote_endpoint("192.0.2.1:443")
+    assert valid_remote_endpoint("[2001:db8::1]:443")
+    assert not valid_remote_endpoint("192.0.2.1:443\nquit")
+    assert not valid_remote_endpoint("192.0.2.1:99999")
+    assert live_openvpn_match("CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
+    assert not live_openvpn_match("CLIENT_LIST\tbob\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
     print("guarded_enforcer_self_test = PASS")
 
 
@@ -883,7 +964,8 @@ with conn.cursor() as cur:
             ) AS sessions
         FROM clients c
         JOIN active_sessions s ON s.client_name = c.client_name
-        WHERE c.is_enabled = true
+        WHERE c.is_enabled = true AND NOT c.is_blocked
+          AND s.last_seen > now()-interval '45 seconds'
         GROUP BY c.client_name, c.max_connections
         HAVING count(s.*) > c.max_connections
         ORDER BY active_connections DESC
@@ -897,18 +979,23 @@ with conn.cursor() as cur:
         print(f"WOULD_KILL_OLD_SESSIONS name={name} active={active_conn} limit={max_conn} extra={extra} sessions={sessions}")
 
         if guarded:
-            print("GUARDED_SKIP_CONNECTION_KILL", name, "LIVE_CONNECTION_PROTECTED")
-            continue
+            cur.execute("SELECT traffic_limit_bytes, expire_at FROM clients WHERE client_name=%s",(name,))
+            limits = cur.fetchone()
+            verified = limits and guard_metadata(name,limits[0],limits[1],panel_clients)[0]
+            api_limit = safe_int(panel_clients.get(name,{}).get("connection_limit"))
+            if not verified or api_limit != int(max_conn) or applied_guarded_actions >= max_guarded_actions:
+                print("GUARDED_SKIP_CONNECTION_KILL", name, "METADATA_MISMATCH_OR_ACTION_LIMIT")
+                continue
 
         if apply_changes:
             cur.execute("""
                 SELECT source_id, client_name, session_fingerprint,
                        real_address, virtual_ip, connected_since, last_seen
                 FROM active_sessions
-                WHERE client_name = %s
-                ORDER BY connected_since NULLS FIRST, last_seen ASC
+                WHERE client_name = %s AND last_seen > now()-interval '45 seconds'
+                ORDER BY (source_id = 'wireguard') DESC, connected_since NULLS FIRST, last_seen ASC
                 LIMIT %s
-            """, (name, extra))
+            """, (name, 1 if guarded else extra))
 
             old_sessions = cur.fetchall()
 
@@ -927,16 +1014,17 @@ with conn.cursor() as cur:
                 }
 
                 if source_id == "local":
-                    ok = local_kill_session(real_address)
+                    ok = local_kill_session(real_address, client_name, session_fp, virtual_ip)
                     result["action"] = "local_kill_session"
                     result["ok"] = bool(ok)
 
-                    cur.execute("""
-                        DELETE FROM active_sessions
-                        WHERE source_id = %s
-                          AND client_name = %s
-                          AND session_fingerprint = %s
-                    """, (source_id, client_name, session_fp))
+                    if ok:
+                        cur.execute("""
+                            DELETE FROM active_sessions
+                            WHERE source_id = %s
+                              AND client_name = %s
+                              AND session_fingerprint = %s
+                        """, (source_id, client_name, session_fp))
 
                 elif str(source_id) == "wireguard":
                     ok, msg = wireguard_cmd("kick-session", client_name, session_fp)
@@ -945,8 +1033,8 @@ with conn.cursor() as cur:
                         cur.execute("DELETE FROM active_sessions WHERE source_id=%s AND client_name=%s AND session_fingerprint=%s", (source_id, client_name, session_fp))
 
                 elif str(source_id) == "ikev2":
-                    ok, msg = ikev2_terminate(client_name)
-                    result["action"] = "ikev2_terminate"
+                    ok, msg = ikev2_kick_session(client_name,session_fp)
+                    result["action"] = "ikev2_kick_session"
                     result["ok"] = bool(ok)
                     result["message"] = msg
 
@@ -959,8 +1047,8 @@ with conn.cursor() as cur:
                         """, (source_id, client_name, session_fp))
 
                 else:
-                    ok, msg = node_temp_kick_session(source_id, name)
-                    result["action"] = "node_temp_block_unblock"
+                    ok, msg = node_kick_exact(source_id,name,real_address,virtual_ip)
+                    result["action"] = "node_kick_session"
                     result["ok"] = bool(ok)
                     result["message"] = msg
 
@@ -973,6 +1061,8 @@ with conn.cursor() as cur:
                         """, (source_id, client_name, session_fp))
 
                 killed.append(result)
+            if guarded:
+                applied_guarded_actions += 1
 
             details = {
                 "active_connections": int(active_conn),

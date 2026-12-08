@@ -1744,7 +1744,7 @@ AGENT_PY_EOF
 write_control_server() {
   cat > "$AGENT_DIR/node_control_server.py" <<'CONTROL_PY_EOF'
 #!/usr/bin/env python3
-import os, json, re, subprocess
+import os, json, re, subprocess, ipaddress, csv
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1780,6 +1780,27 @@ def kill_client(name):
     cmd = f'printf "kill {name}\\nquit\\n" | nc -w 2 127.0.0.1 7505'
     subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+def kill_exact_session(name,remote,vip):
+    if not remote or any(c.isspace() for c in remote):
+        return False
+    host,sep,port = remote.rpartition(":")
+    try:
+        if not sep or not 1 <= int(port) <= 65535:
+            return False
+        ipaddress.ip_address(host.strip("[]"))
+        ipaddress.ip_address(vip)
+    except ValueError:
+        return False
+    try:
+        status = subprocess.run(["nc","-w","3","127.0.0.1","7505"],input="status 3\nquit\n",capture_output=True,text=True,timeout=6)
+        if status.returncode or not any(len(row)>3 and row[0]=="CLIENT_LIST" and row[1]==name and row[2]==remote and row[3]==vip for row in csv.reader(status.stdout.splitlines(),delimiter="\t")):
+            return False
+        result = subprocess.run(["nc","-w","3","127.0.0.1","7505"],input="kill "+remote+"\nquit\n",capture_output=True,text=True,timeout=6)
+        return result.returncode==0 and "SUCCESS:" in result.stdout
+    except (OSError,subprocess.SubprocessError):
+        return False
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
@@ -1797,6 +1818,14 @@ class H(BaseHTTPRequestHandler):
 
         if not name:
             return send_json(self, 400, {"success": False, "message": "Invalid name"})
+
+        if u.path == "/kick-session":
+            if not TOKEN:
+                return send_json(self, 403, {"success":False,"message":"Token required"})
+            remote=(q.get("real_address") or [""])[0]
+            vip=(q.get("virtual_ip") or [""])[0]
+            ok=kill_exact_session(name,remote,vip)
+            return send_json(self,200 if ok else 409,{"success":ok,"message":"Session terminated" if ok else "Session not verified"})
 
         if u.path == "/deny-node-client":
             (DENY_DIR / name).write_text("denied\n")
