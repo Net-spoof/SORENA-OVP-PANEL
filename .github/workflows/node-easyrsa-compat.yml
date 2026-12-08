@@ -1,9 +1,11 @@
 name: Node EasyRSA compatibility
 on:
   push:
-    branches: [l2tp-dev]
+    branches: [l2tp-dev, 'test/node-easyrsa-reconciled-20261208']
     paths:
       - 'node/**'
+      - 'scripts/offline/**'
+      - 'deploy/master/scripts/irangate-backup-v2-import.py'
       - 'webpanel/backend/api.go'
       - 'webpanel/backend/node_identity_test.go'
       - 'deploy/master/scripts/irangate-node-migrate-restore'
@@ -18,9 +20,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y easy-rsa openssl
+      - run: sudo apt-get update && sudo apt-get install -y easy-rsa openssl openvpn
       - run: dpkg-query -W easy-rsa openssl; openssl version
       - run: bash -n node/install-node.sh && python3 -m py_compile node/easyrsa-compat.py node/upgrade-pki-safe.py deploy/master/scripts/irangate-node-migrate-restore
+      - run: bash -n scripts/offline/install-master-from-bundle.sh && bash scripts/offline/verify-release-content.sh
       - run: python3 node/test-easyrsa-compat.py
   panel-node-identity:
     runs-on: ubuntu-latest

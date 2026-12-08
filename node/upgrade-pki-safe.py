@@ -69,6 +69,9 @@ def main():
         try:
             # The helper modifies only .cnf files and saves originals itself.
             run("python3",ROOT/"easyrsa-compat.py","--force")
+            if all(path.is_file() and path.read_text()==content for path,content in data.items()):
+                print("PKI_UPGRADE_OK; helpers already current; Agent and OpenVPN not restarted")
+                return
             run("systemctl","stop",AGENT)
             for path,content in data.items():
                 changed.append(path);install(path,content)
