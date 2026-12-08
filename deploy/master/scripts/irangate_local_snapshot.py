@@ -97,7 +97,11 @@ def tracked_session_id(row):
             return None
         epoch=int(date.timestamp())
         ip=str(ipaddress.IPv4Address(row["virtual_ip"]))
-        listener=str(Path(row["status_file"]).resolve())
+        status_file=row["status_file"]
+        if str(status_file).startswith("management:"):
+            mapping=read_spool_json(FINAL_SPOOL/"listener-map.json")
+            status_file=mapping.get(status_file,status_file)
+        listener=str(Path(status_file).resolve())
         name=row["client_name"]
         value=[listener,name,epoch,ip]
         alias=hashlib.sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
@@ -108,6 +112,19 @@ def tracked_session_id(row):
         return token if re.fullmatch(r"[0-9a-f]{32}",token) else None
     except (OSError,ValueError,TypeError,KeyError,AttributeError):
         return None
+
+
+def is_finalized(row):
+    token=row.get("final_accounting_id","")
+    return isinstance(token,str) and bool(re.fullmatch(r"[0-9a-f]{32}",token)) and (FINAL_SPOOL/"done"/token).is_file()
+
+
+def acknowledge_final(path,row):
+    token=row["final_accounting_id"]
+    done=FINAL_SPOOL/"done"
+    done.mkdir(mode=0o700,exist_ok=True)
+    (done/token).touch(mode=0o600,exist_ok=True)
+    path.unlink(missing_ok=True)
 
 
 def final_events(limit=10000):
@@ -192,4 +209,4 @@ def read_snapshot(path=SESSION_FILE, max_age_seconds=90):
             continue
         seen.add(key)
         accepted.append(row)
-    return True, accepted, quarantined
+    return True, [row for row in accepted if not is_finalized(row)], quarantined

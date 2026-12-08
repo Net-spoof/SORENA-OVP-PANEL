@@ -33,6 +33,9 @@ with tempfile.TemporaryDirectory() as tmp:
     code=(SCRIPTS/"irangate-pg-usage-tick.py").read_text()
     code=code.replace("/opt/irangate",str(root)).replace("/etc/irangate-db.env",str(root/"db.env")).replace("/run/lock/irangate-pg-usage-tick.lock",str(root/"tick.lock")).replace("/usr/local/sbin/irangate-wireguard",str(root/"wg"))
     tick=root/"tick.py"; tick.write_text(code)
+    spool=root/"journal";spool.mkdir()
+    for sub in ("starts","finals"): (spool/sub).mkdir()
+    (root/"irangate_local_snapshot.py").write_text((SCRIPTS/"irangate_local_snapshot.py").read_text().replace("/var/lib/surena-openvpn-accounting",str(spool)))
     wg=root/"wg"; wg.write_text("#!/bin/sh\nexit 0\n"); wg.chmod(0o700)
     stamp=datetime.now(timezone.utc).isoformat()
     def account(name):
@@ -91,6 +94,29 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT count(*) FROM active_sessions WHERE client_name='victim'")==[(0,)]
     assert query("SELECT count(*) FROM clients WHERE client_name='never-created'")==[(0,)]
     assert "victim" not in json.loads((traffic/"global_usage_totals.json").read_text())["totals"]
+    # Real hook/consumer integration: short session, sampled session and replay.
+    spec=importlib.util.spec_from_file_location("final_hook",SCRIPTS/"irangate-openvpn-accounting-hook.py")
+    hook=importlib.util.module_from_spec(spec);spec.loader.exec_module(hook);hook.SPOOL=spool
+    account("short"); account("long")
+    env=dict(common_name="short",time_unix=str(int(time.time())),ifconfig_pool_remote_ip="10.8.0.44",trusted_ip="192.0.2.44",trusted_port="1234",bytes_received="1200000",bytes_sent="100")
+    hook.record_connect("/test/status",env)
+    hook.record_disconnect("/test/status",env)
+    env.update(common_name="long",ifconfig_pool_remote_ip="10.8.0.45",bytes_received="100",bytes_sent="20")
+    start=hook.record_connect("/test/status",env)
+    live=dict(local_row("long",100),current_sent=20,current_total=120,connected_since=datetime.fromtimestamp(int(env["time_unix"]),timezone.utc).isoformat().replace("+00:00","Z"),virtual_ip="10.8.0.45",final_accounting_id=start["token"])
+    write_snapshots([node_row("alive",110)],[local_row("alive",40),live],mixed,ike)
+    apply()
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("short",))==[(1200100,)]
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("long",))==[(120,)]
+    env.update(bytes_received="150",bytes_sent="30")
+    hook.record_disconnect("/test/status",env)
+    apply()
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("long",))==[(180,)]
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name IN ('short','long')")==[(0,)]
+    hook.record_disconnect("/test/status",env)
+    apply()
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("long",))==[(180,)]
+    print("OPENVPN_FINAL_POSTGRES_PASS short, live/final delta, stale presence, replay")
     # 3,000 synthetic accounts, two remote sessions each, plus mixed protocols.
     rows=[]
     for i in range(3000):

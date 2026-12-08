@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from irangate_local_snapshot import read_snapshot, session_key, valid_session, SCHEMA_VERSION, COUNTER_KIND, final_events
+from irangate_local_snapshot import read_snapshot, session_key, valid_session, SCHEMA_VERSION, COUNTER_KIND, final_events, acknowledge_final
 
 ENV = Path("/etc/irangate-db.env")
 LOCAL = Path("/opt/irangate/traffic/openvpn_session_stats.json")
@@ -907,7 +907,7 @@ if args.apply:
     # Acknowledge only after PostgreSQL commits. An interrupted ack is safe to replay.
     for path,row in final_batch:
         try:
-            path.unlink(missing_ok=True)
+            acknowledge_final(path,row)
         except OSError as exc:
             print("OPENVPN_FINAL_ACK_PENDING",path.name,exc)
 
