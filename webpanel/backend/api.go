@@ -4583,7 +4583,7 @@ func main() {
 	if backupCommandMode() && os.Args[1] != "--sync-admin-from-env" {
 		result, err := backupCLI(os.Args[1:])
 		if err != nil { log.Fatal(err) }
-		fmt.Println(result)
+		if result != "" { fmt.Println(result) }
 		return
 	}
 	if len(os.Args) > 1 &&
@@ -4608,6 +4608,7 @@ func main() {
 	}
 
 	if err := validateJWTSecret(JWTSecret); err != nil { log.Fatal(err) }
+	startBackupWorkspaceCleanup()
 	origins, err := panelCORSOrigins(os.Getenv("WEBPANEL_CORS_ORIGINS"))
 	if err != nil { log.Fatal(err) }
 	if err := initDatabases(); err != nil {

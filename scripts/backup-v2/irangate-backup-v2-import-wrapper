@@ -3,6 +3,15 @@ set -Eeuo pipefail
 umask 077
 
 BASE="/usr/local/bin/irangate-backup-v2-import.py"
+# A private, locked operation directory contains all decrypted material and
+# Python temporary extraction trees. Children inherit the lock across parent death.
+WORK_ROOT=/opt/irangate/backups/v2
+mkdir -p -m 0700 "$WORK_ROOT"
+[[ -d "$WORK_ROOT" && ! -L "$WORK_ROOT" && "$(stat -c '%u:%a' "$WORK_ROOT")" == 0:700 ]] || { echo "Unsafe backup workspace root" >&2; exit 1; }
+WORK="$(mktemp -d "$WORK_ROOT/.wrapper-work-XXXXXXXX")"
+exec 8>"$WORK/.lock"
+flock -x 8
+export TMPDIR="$WORK"
 
 ARCHIVE=""
 VALIDATE_ONLY=0
@@ -17,6 +26,7 @@ cleanup() {
     if [[ -n "$TMP" ]]; then
         rm -rf "$TMP" 2>/dev/null || true
     fi
+    rm -rf -- "$WORK"
 }
 
 trap cleanup EXIT

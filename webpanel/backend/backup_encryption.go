@@ -252,15 +252,17 @@ func publishEncryptedStream(src io.Reader, destination, pass string) error {
 // New exports are temporary. Never retain raw archives after a successful
 // exporter invocation, even when validation/encryption fails.
 func createProtectedBackup(destination string, pass string) (result string, err error) {
-	raw, err := runBackupV2Export()
+	work, err := newBackupWorkspace(backupV2Root, ".raw-export-")
 	if err != nil { return "", err }
 	defer func() {
-		if removeErr := os.RemoveAll(filepath.Dir(raw)); removeErr != nil {
+		if removeErr := work.cleanup(); removeErr != nil {
 			result = ""
 			err = errors.Join(err, fmt.Errorf("remove temporary raw backup: %w", removeErr))
 		}
 	}()
-	if err := validateBackupV2(raw); err != nil { return "", fmt.Errorf("backup validation failed: %w", err) }
+	raw, err := runBackupV2Export(work)
+	if err != nil { return "", err }
+	if err := validateBackupV2(raw, work.lock); err != nil { return "", fmt.Errorf("backup validation failed: %w", err) }
 	if destination == "" { destination = filepath.Join(backupV2Root, filepath.Base(raw)+".enc") }
 	if err := publishEncryptedBackup(raw, destination, pass); err != nil { return "", err }
 	return destination, nil

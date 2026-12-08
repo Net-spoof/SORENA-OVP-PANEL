@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -801,15 +800,11 @@ func executeBackup(
 	cleanupOldBackups(schedule)
 }
 
-func runBackupV2Export() (result string, err error) {
-	if err := os.MkdirAll(backupV2Root, 0700); err != nil { return "", err }
-	rawDir, err := os.MkdirTemp(backupV2Root, ".raw-export-")
-	if err != nil { return "", err }
-	defer func() {
-		if result == "" { err = errors.Join(err, os.RemoveAll(rawDir)) }
-	}()
+func runBackupV2Export(work *backupWorkspace) (result string, err error) {
+	rawDir := work.dir
 	cmd := exec.Command(scheduledBackupExporter, "--internal-raw")
-	cmd.Env = append(os.Environ(), "SURENA_RAW_EXPORT_DIR="+rawDir)
+	cmd.ExtraFiles = []*os.File{work.lock}
+	cmd.Env = append(os.Environ(), "SURENA_RAW_EXPORT_DIR="+rawDir, "TMPDIR="+rawDir)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
@@ -826,13 +821,14 @@ func runBackupV2Export() (result string, err error) {
 }
 
 func validateBackupV2(
-	path string,
+	path string, locks ...*os.File,
 ) error {
 	cmd := exec.Command(
 		scheduledBackupValidator,
 		"--validate-only",
 		path,
 	)
+	cmd.ExtraFiles = locks
 
 	output, err := cmd.CombinedOutput()
 

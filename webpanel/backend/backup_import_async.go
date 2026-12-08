@@ -159,9 +159,9 @@ func backupImportFailureText(stderr, stdout []byte, runErr error) string {
 // The backupExecutionMu lock is acquired by the request handler before this
 // function is launched. Only the worker releases it. The uploaded file is
 // retained until the restore process finishes, not until the HTTP 202 reply.
-func runBackupImportAsync(job backupImportJob, uploadPath string) {
+func runBackupImportAsync(job backupImportJob, uploadPath string, work *backupWorkspace) {
     defer backupExecutionMu.Unlock()
-    defer os.Remove(uploadPath)
+    defer work.cleanup()
     defer backupImportActive.Delete(job.ID)
 
     var stdout, stderr bytes.Buffer
@@ -170,6 +170,8 @@ func runBackupImportAsync(job backupImportJob, uploadPath string) {
         "--restore",
         uploadPath,
     )
+    cmd.ExtraFiles = []*os.File{work.lock}
+    cmd.Env = append(os.Environ(), "TMPDIR="+work.dir)
     cmd.Stdout = &stdout
     cmd.Stderr = &stderr
     runErr := cmd.Run()

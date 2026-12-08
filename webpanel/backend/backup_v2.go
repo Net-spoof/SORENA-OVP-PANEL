@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -111,127 +110,27 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		backupV2MaxUpload,
 	)
 
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		sendError(
-			w,
-			"Backup upload is invalid or too large",
-			http.StatusBadRequest,
-		)
-
-		return
-	}
-
-	defer r.MultipartForm.RemoveAll()
-	file, handler, err := r.FormFile("backup")
-
-	if err != nil {
-		sendError(
-			w,
-			"Failed to read backup upload",
-			http.StatusBadRequest,
-		)
-
-		return
-	}
-
-	defer file.Close()
-
-	name := strings.ToLower(
-		handler.Filename,
-	)
-
-	encrypted := strings.HasSuffix(name, ".tar.gz.enc")
-	if !encrypted && r.FormValue("allow_legacy_raw") != "1" {
+	// Stream multipart into a locked private workspace instead of allowing
+	// net/http to spill plaintext to anonymous files in /tmp.
+	work, err := newBackupWorkspace(backupV2Root, ".import-work-")
+	if err != nil { sendError(w, "Failed to create import workspace", http.StatusInternalServerError); return }
+	removeTempOnReturn := true
+	defer func() { if removeTempOnReturn { _ = work.cleanup() } }()
+	tempPath := filepath.Join(work.dir, "upload.tar.gz")
+	name, fields, err := receiveBackupMultipart(r, tempPath)
+	if err != nil { sendError(w, "Backup upload is invalid or too large", http.StatusBadRequest); return }
+	encrypted := strings.HasSuffix(strings.ToLower(name), ".tar.gz.enc")
+	if !encrypted && fields["allow_legacy_raw"] != "1" {
 		sendError(w, "Explicit administrator consent required for unencrypted legacy backup", http.StatusBadRequest)
 		return
 	}
-	if !encrypted && !strings.HasSuffix(name, ".tar.gz") &&
-		!strings.HasSuffix(name, ".tgz") &&
-		!strings.HasSuffix(name, ".gz") {
-
-		sendError(
-			w,
-			"Backup v2 file must use .tar.gz, .tgz, .gz or .tar.gz.enc",
-			http.StatusBadRequest,
-		)
-
+	name = strings.ToLower(name)
+	if !encrypted && !strings.HasSuffix(name, ".tar.gz") && !strings.HasSuffix(name, ".tgz") && !strings.HasSuffix(name, ".gz") {
+		sendError(w, "Backup v2 file must use .tar.gz, .tgz, .gz or .tar.gz.enc", http.StatusBadRequest)
 		return
 	}
-
-	importDir := filepath.Join(
-		backupV2Root,
-		"imports",
-	)
-
-	if err := os.MkdirAll(importDir, 0700); err != nil {
-		sendError(
-			w,
-			"Failed to create import directory",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	tempFile, err := os.CreateTemp(
-		importDir,
-		"upload-*.tar.gz",
-	)
-
-	if err != nil {
-		sendError(
-			w,
-			"Failed to create temporary import file",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	tempPath := tempFile.Name()
-	removeTempOnReturn := true
-	defer func() {
-		if removeTempOnReturn {
-			_ = os.Remove(tempPath)
-		}
-	}()
-
-	if err := tempFile.Chmod(0600); err != nil {
-		_ = tempFile.Close()
-
-		sendError(
-			w,
-			"Failed to secure temporary import file",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	if _, err := io.Copy(tempFile, file); err != nil {
-		_ = tempFile.Close()
-
-		sendError(
-			w,
-			"Failed to save uploaded backup",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	if err := tempFile.Close(); err != nil {
-		sendError(
-			w,
-			"Failed to finalize uploaded backup",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
 	if encrypted {
-		if err := decryptBackupUpload(tempPath, r.FormValue("backup_password")); err != nil {
+		if err := decryptBackupUpload(tempPath, fields["backup_password"]); err != nil {
 			sendError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -272,7 +171,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		// Ownership of the exclusive lock and uploaded archive passes to
 		// the worker, which persists completion/failure for later polling.
 		removeTempOnReturn = false
-		go runBackupImportAsync(job, tempPath)
+		go runBackupImportAsync(job, tempPath, work)
 		sendSuccess(
 			w,
 			"Backup restore started in background",
@@ -289,6 +188,8 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		mode,
 		tempPath,
 	)
+	cmd.ExtraFiles = []*os.File{work.lock}
+	cmd.Env = append(os.Environ(), "TMPDIR="+work.dir)
 
 	var stderr bytes.Buffer
 
