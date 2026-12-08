@@ -40,7 +40,7 @@ PANEL_DOMAIN=""
 SUBSCRIPTION_PUBLIC_HOST=""
 SUBSCRIPTION_SCHEME="http"
 ADMIN_USER="admin"
-ADMIN_PASS="adminadmin"
+ADMIN_PASS=""
 WEB_PATH=""
 display_banner() {
     clear
@@ -299,11 +299,11 @@ prompt_webpanel_config() {
     done
 
     echo ""
-    echo -e "${YELLOW}Optional domain configuration:${NC}"
-    echo -e "${YELLOW}Leave empty to use server IP in Panel and Subscription URLs.${NC}"
+    echo -e "${YELLOW}Required HTTPS domain for public panel access:${NC}"
+    echo -e "${YELLOW}Point the DNS record to this server before installation.${NC}"
 
     while true; do
-        read -r -p "Panel Domain (optional): " PANEL_DOMAIN
+        read -r -p "Panel Domain (required for HTTPS): " PANEL_DOMAIN
 
         PANEL_DOMAIN="$(
             printf '%s' "$PANEL_DOMAIN" \
@@ -315,9 +315,8 @@ prompt_webpanel_config() {
         )"
 
         if [[ -z "$PANEL_DOMAIN" ]]; then
-            SUBSCRIPTION_PUBLIC_HOST="$SERVER_IP"
-            SUBSCRIPTION_SCHEME="http"
-            break
+            log_warn "A public panel requires a valid TLS domain."
+            continue
         fi
 
         if [[ "$PANEL_DOMAIN" =~ ^[a-z0-9.-]+$ ]] \
@@ -365,18 +364,19 @@ prompt_webpanel_config() {
     done
 
     while true; do
-        read -r -s -p "Admin Password [adminadmin]: " input_admin_pass
+        read -r -s -p "Admin Password (12+ characters, Enter for random): " input_admin_pass
         echo ""
 
-        ADMIN_PASS="${input_admin_pass:-adminadmin}"
+        ADMIN_PASS="${input_admin_pass:-}"
+        [[ -n "$ADMIN_PASS" ]] || ADMIN_PASS="$(openssl rand -hex 18)"
 
         if [[ "$ADMIN_PASS" =~ [[:space:]] ]]; then
             log_warn "Password cannot contain whitespace."
             continue
         fi
 
-        if [[ ${#ADMIN_PASS} -lt 4 ]]; then
-            log_warn "Password must contain at least 4 characters."
+        if [[ ${#ADMIN_PASS} -lt 12 || ${#ADMIN_PASS} -gt 72 || "${ADMIN_PASS,,}" == "${ADMIN_USER,,}" || "${ADMIN_PASS,,}" == "admin12345678" || "${ADMIN_PASS,,}" == "password1234" || "$ADMIN_PASS" == "123456789012" || "${ADMIN_PASS,,}" == "changeme1234" ]]; then
+            log_warn "Use a unique 12–72 character password."
             continue
         fi
 
@@ -1237,7 +1237,7 @@ install_webpanel() {
         jwt_secret="$(sed -n 's/^JWT_SECRET=//p' /etc/irangate/webpanel.env | head -n1)"
     fi
 
-    if [[ -z "$jwt_secret" ]]; then
+    if [[ ${#jwt_secret} -lt 32 || "$jwt_secret" == "your-secret-key-change-this-in-production" ]]; then
         jwt_secret="$(openssl rand -hex 32)"
     fi
 
@@ -1254,6 +1254,7 @@ WEBPANEL_ADMIN_EMAIL=admin@irangate.local
 JWT_SECRET=$jwt_secret
 EOF
     chmod 600 /etc/irangate/webpanel.env
+    ensure_backup_encryption_passphrase
 
     log_info "Synchronizing Web Panel admin credentials with admin database..."
 
@@ -1318,6 +1319,18 @@ EOF
     log_info "IranGate Web Panel installed successfully"
 }
 
+ensure_backup_encryption_passphrase() {
+    local path=/etc/irangate/backup-encryption.passphrase
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+        ( umask 077; set -o noclobber; openssl rand -hex 32 > "$path" )
+    fi
+    [[ -f "$path" && ! -L "$path" && "$(stat -c '%u:%a' "$path")" == "0:600" ]] || {
+        log_error "Backup passphrase must be a root-owned regular file with mode 0600"
+        return 1
+    }
+    log_info "Preserve the backup password separately: $path (root only)"
+}
+
 configure_webpanel_access() {
     log_info "Configuring Web Panel and Subscription public access..."
 
@@ -1364,7 +1377,7 @@ EOF
 
         CERT_DIR="/etc/letsencrypt/live/${PANEL_DOMAIN}"
 
-        if [[ ! -s "$CERT_DIR/fullchain.pem" || ! -s "$CERT_DIR/privkey.pem" ]]; then
+        if [[ ! -s "$CERT_DIR/fullchain.pem" || ! -s "$CERT_DIR/privkey.pem" ]] || ! openssl x509 -in "$CERT_DIR/fullchain.pem" -checkend 86400 -noout >/dev/null; then
             log_info "Requesting Let's Encrypt certificate for $PANEL_DOMAIN..."
 
             certbot certonly \
@@ -1384,7 +1397,12 @@ EOF
             return 1
         fi
 
+        openssl x509 -in "$CERT_DIR/fullchain.pem" -checkhost "$PANEL_DOMAIN" -checkend 0 -noout >/dev/null || return 1
         cat > /etc/nginx/conf.d/irangate-panel-domain.conf <<EOF
+map \$http_upgrade \$surena_connection_upgrade {
+    default upgrade;
+    '' close;
+}
 server {
     listen 80;
     listen [::]:80;
@@ -1413,6 +1431,10 @@ server {
     location / {
         proxy_pass http://127.0.0.1:${WEBPANEL_PORT};
         proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$surena_connection_upgrade;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
 
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$host;
@@ -1463,8 +1485,8 @@ EOF
     else
         cat > /etc/nginx/conf.d/irangate-subscription.conf <<EOF
 server {
-    listen ${SUBSCRIPTION_PORT};
-    listen [::]:${SUBSCRIPTION_PORT};
+    # Offline installation without trusted certificates is local-only.
+    listen 127.0.0.1:${SUBSCRIPTION_PORT};
     server_name _;
 
     location /sub/ {
@@ -1499,11 +1521,13 @@ EOF
                 ufw allow "${SUBSCRIPTION_PORT}/tcp" >/dev/null
             fi
         else
-            ufw allow "${WEBPANEL_PORT}/tcp" >/dev/null
-            ufw allow "${SUBSCRIPTION_PORT}/tcp" >/dev/null
+            log_info "No public panel or subscription firewall rule in local-only mode."
         fi
     fi
 
+    if [[ -n "$PANEL_DOMAIN" ]]; then
+        curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || { log_error "Trusted HTTPS panel health check failed"; return 1; }
+    fi
     log_info "Web Panel and Subscription access configured successfully."
 }
 
@@ -2084,9 +2108,9 @@ show_final_summary() {
         fi
     else
         if [[ -n "$clean_web_path" ]]; then
-            panel_url="http://$SERVER_IP:$WEBPANEL_PORT/$clean_web_path/"
+            panel_url="http://127.0.0.1:$WEBPANEL_PORT/$clean_web_path/"
         else
-            panel_url="http://$SERVER_IP:$WEBPANEL_PORT/"
+            panel_url="http://127.0.0.1:$WEBPANEL_PORT/"
         fi
     fi
 
@@ -2104,7 +2128,7 @@ show_final_summary() {
             echo -e "  ${GREEN}✓${NC} Base URL: ${CYAN}https://$PANEL_DOMAIN:$SUBSCRIPTION_PORT/sub/TOKEN${NC}"
         fi
     else
-        echo -e "  ${GREEN}✓${NC} Base URL: ${CYAN}http://$SERVER_IP:$SUBSCRIPTION_PORT/sub/TOKEN${NC}"
+        echo -e "  ${GREEN}✓${NC} Base URL: ${CYAN}http://127.0.0.1:$SUBSCRIPTION_PORT/sub/TOKEN${NC}"
     fi
 
     echo ""

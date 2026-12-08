@@ -226,9 +226,16 @@ PY_IP
 
     DNS=2
     CLIENT_NAME=client
-    PANEL_DOMAIN=""
-    SUBSCRIPTION_PUBLIC_HOST="$SERVER_IP"
+    PANEL_DOMAIN="${IRANGATE_PANEL_DOMAIN:-}"
+    SUBSCRIPTION_PUBLIC_HOST=127.0.0.1
     SUBSCRIPTION_SCHEME=http
+    if [[ -n "$PANEL_DOMAIN" ]]; then
+        [[ "$PANEL_DOMAIN" =~ ^[a-z0-9.-]+$ && "$PANEL_DOMAIN" == *.* && "$PANEL_DOMAIN" != .* && "$PANEL_DOMAIN" != *. ]] || die "Invalid TLS domain"
+        [[ -s "/etc/letsencrypt/live/$PANEL_DOMAIN/fullchain.pem" && -s "/etc/letsencrypt/live/$PANEL_DOMAIN/privkey.pem" ]] || die "Offline HTTPS requires a preinstalled trusted certificate; omit domain for local-only SSH access"
+        openssl x509 -in "/etc/letsencrypt/live/$PANEL_DOMAIN/fullchain.pem" -checkhost "$PANEL_DOMAIN" -checkend 86400 -noout >/dev/null || die "Offline certificate invalid or expiring"
+        SUBSCRIPTION_PUBLIC_HOST="$PANEL_DOMAIN"
+        SUBSCRIPTION_SCHEME=https
+    fi
     WEB_PATH=""
 
     info "Setup preview: IP=$SERVER_IP VPN=$PORT/$PROTOCOL Panel=$WEBPANEL_PORT/tcp Subscription=$SUBSCRIPTION_PORT/tcp"
@@ -251,8 +258,8 @@ PY_IP
     } > "$STATE_FILE"
     chmod 600 "$STATE_FILE"
 
-    printf 'Username: %s\nPassword: %s\nPanel: http://%s:%s/\n' \
-        "$ADMIN_USER" "$ADMIN_PASS" "$SERVER_IP" "$WEBPANEL_PORT" > "$CREDENTIALS"
+    printf 'Username: %s\nPassword: %s\nPanel (SSH tunnel): http://127.0.0.1:%s/\n' \
+        "$ADMIN_USER" "$ADMIN_PASS" "$WEBPANEL_PORT" > "$CREDENTIALS"
     chmod 600 "$CREDENTIALS"
     info "Generated admin credentials: $CREDENTIALS (root-only)"
 fi
@@ -311,8 +318,8 @@ install_webpanel() {
 WEBPANEL_PORT=$WEBPANEL_PORT
 SUBSCRIPTION_PORT=$SUBSCRIPTION_PORT
 SUBSCRIPTION_PUBLIC_HOST=$SUBSCRIPTION_PUBLIC_HOST
-SUBSCRIPTION_SCHEME=http
-PANEL_DOMAIN=
+SUBSCRIPTION_SCHEME=$SUBSCRIPTION_SCHEME
+PANEL_DOMAIN=$PANEL_DOMAIN
 WEBPANEL_BASEPATH=/
 WEBPANEL_STATIC_DIR=/opt/irangate/webpanel/frontend
 WEBPANEL_ADMIN_USER=$ADMIN_USER
@@ -320,6 +327,7 @@ WEBPANEL_ADMIN_EMAIL=admin@irangate.local
 JWT_SECRET=$secret
 ENV
     chmod 600 /etc/irangate/webpanel.env
+    ensure_backup_encryption_passphrase
     WEBPANEL_ADMIN_USER="$ADMIN_USER" WEBPANEL_ADMIN_PASS="$ADMIN_PASS" \
         IRANGATE_DATA_DIR=/opt/irangate \
         /usr/local/bin/irangate-webpanel --sync-admin-from-env
@@ -498,8 +506,12 @@ run_stage openvpn-runtime fix_openvpn_runtime
 run_stage verification check_final_services
 touch "$STATE_DIR/complete"
 info "OFFLINE MASTER INSTALL COMPLETE"
-printf 'Panel: http://%s:%s/\nSubscription: http://%s:%s/sub/\n' \
-    "$SERVER_IP" "$WEBPANEL_PORT" "$SERVER_IP" "$SUBSCRIPTION_PORT"
+if [[ -n "$PANEL_DOMAIN" ]]; then
+    printf 'Panel: https://%s/\nSubscription: https://%s:%s/sub/\n' "$PANEL_DOMAIN" "$PANEL_DOMAIN" "$SUBSCRIPTION_PORT"
+else
+    printf 'Panel (SSH tunnel): http://127.0.0.1:%s/\nSubscription (local only): http://127.0.0.1:%s/sub/\n' "$WEBPANEL_PORT" "$SUBSCRIPTION_PORT"
+    info "Public access requires a trusted HTTPS reverse proxy."
+fi
 info "Admin credentials: $CREDENTIALS (root only)"
 info "Routing remains disabled until an outbound is configured and applied."
 info "No Internet access was used on the destination server."

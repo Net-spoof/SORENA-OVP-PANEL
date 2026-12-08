@@ -43,6 +43,16 @@ health() {
     curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1
 }
 health || die "Panel must be healthy before upgrade"
+# Do not silently strand administrators when the new server binds loopback only.
+PANEL_DOMAIN="$(sed -n 's/^PANEL_DOMAIN=//p' /etc/irangate/webpanel.env | tail -1)"
+if [[ -n "$PANEL_DOMAIN" ]]; then
+    curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "Trusted TLS reverse proxy must work before upgrading"
+else
+    [[ "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || die "Configure trusted TLS first, or explicitly confirm SSH-tunnel-only access with SURENA_CONFIRM_LOCAL_ONLY=1"
+fi
+jwt_secret="$(sed -n 's/^JWT_SECRET=//p' /etc/irangate/webpanel.env | head -n1)"
+[[ "${#jwt_secret}" -ge 32 && "$jwt_secret" != "your-secret-key-change-this-in-production" ]] || die "Configure a secure JWT_SECRET before upgrading"
+unset jwt_secret
 exec 9>/run/surena-code-upgrade.lock
 flock -n 9 || die "Concurrent upgrade detected"
 
@@ -233,6 +243,9 @@ for n in $(seq 1 45); do
     sleep 1
 done
 [[ "$OK" -eq 1 ]] || die "New panel failed health; rollback required"
+if [[ -n "$PANEL_DOMAIN" ]]; then
+    curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "HTTPS health check failed after upgrade"
+fi
 NOW_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
 NOW_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 [[ "$NOW_CLIENTS" == "$ORIG_CLIENTS" && "$NOW_NODES" == "$ORIG_NODES" ]] ||
