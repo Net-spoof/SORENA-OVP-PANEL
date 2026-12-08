@@ -28,6 +28,13 @@ ask() {
 }
 
 install_packages() {
+  if [ "$NODE_OFFLINE" = 1 ]; then
+    local cmd
+    for cmd in openvpn make-cadir curl jq python3 iptables nc openssl flock; do
+      command -v "$cmd" >/dev/null || { echo "Offline install: required local dependency missing: $cmd" >&2; return 1; }
+    done
+    return
+  fi
   export DEBIAN_FRONTEND=noninteractive
   apt update
   apt install -y openvpn easy-rsa curl jq python3 python3-pip iptables netcat-openbsd openssl util-linux
@@ -229,7 +236,7 @@ esac
 
 [ -n "$NAME" ] || { echo "Client name is required" >&2; exit 1; }
 SAFE_NAME="$(printf '%s' "$NAME" | tr -cd 'A-Za-z0-9_.@+-')"
-[ "$SAFE_NAME" = "$NAME" ] || { echo "Invalid client name" >&2; exit 1; }
+[ "$SAFE_NAME" = "$NAME" ] && [ "$NAME" != "." ] && [ "$NAME" != ".." ] || { echo "Invalid client name" >&2; exit 1; }
 
 mkdir -p /run
 exec 9>/run/irangate-node-pki.lock
@@ -376,6 +383,7 @@ create_client() {
       req_pub="$(openssl req -in "$PKI_DIR/reqs/$SAFE_NAME.req" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum)"
       key_pub="$(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout -outform DER | sha256sum)"
       [ "$req_pub" = "$key_pub" ] || { echo "PKI request/key mismatch" >&2; return 1; }
+      openssl req -in "$PKI_DIR/reqs/$SAFE_NAME.req" -noout -verify >/dev/null 2>&1 || { echo "PKI invalid existing CSR" >&2; return 1; }
       run_easyrsa sign-req sign-req client "$SAFE_NAME"
     else
     EASYRSA_REQ_CN="$SAFE_NAME" run_easyrsa gen-req gen-req "$SAFE_NAME" nopass
@@ -383,6 +391,10 @@ create_client() {
     fi
   fi
   [ -s "$PKI_DIR/private/$SAFE_NAME.key" ] || { echo "PKI existing certificate has no private key" >&2; return 1; }
+  cert_pub="$(openssl x509 -in "$PKI_DIR/issued/$SAFE_NAME.crt" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum)"
+  key_pub="$(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout -outform DER | sha256sum)"
+  [ "$cert_pub" = "$key_pub" ] || { echo "PKI existing certificate/key mismatch" >&2; return 1; }
+  openssl verify -purpose sslclient -CAfile "$PKI_DIR/ca.crt" "$PKI_DIR/issued/$SAFE_NAME.crt" >/dev/null 2>&1 || { echo "PKI client certificate verification failed" >&2; return 1; }
   write_profile ""
   printf '%s\n' "$OVPN_FILE"
 }
@@ -2205,8 +2217,18 @@ install_vpn_direct_bypass() {
 
 main() {
   need_root
-
-  PUBLIC_IP="$(detect_ip)"
+  NODE_OFFLINE=0
+  case "$*" in
+    "") ;;
+    --offline) NODE_OFFLINE=1 ;;
+    *) echo "Usage: install-node.sh [--offline]" >&2; return 1 ;;
+  esac
+  [ -f "$IRANGATE_NODE_SCRIPT_DIR/easyrsa-compat.py" ] || { echo "Complete node repository required" >&2; return 1; }
+  if [ "$NODE_OFFLINE" = 1 ]; then
+    PUBLIC_IP="$(hostname -I | awk '{print $1}')"
+  else
+    PUBLIC_IP="$(detect_ip)"
+  fi
   echo "SURENA OpenVPN Node Installer"
   echo
 
@@ -2225,7 +2247,7 @@ main() {
   install_packages
   write_pki_compat
   write_env
-  setup_openvpn
+  ( flock -w 150 9 && setup_openvpn ) 9>/run/irangate-node-pki.lock
   setup_network
   install_vpn_direct_bypass
   write_client_tool
