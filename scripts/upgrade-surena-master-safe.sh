@@ -149,8 +149,10 @@ fi
     die "Require >2 GiB free on root volume for safe rollback"
 [[ -d /opt/irangate/database/clients && -s /opt/irangate/webpanel/nodes.json ]] ||
     die "Clients or nodes store missing"
-BACK="/root/surena-code-rollback.$(date +%Y%m%d-%H%M%S)"
+BACK="$(mktemp -d /root/surena-code-rollback.XXXXXXXX)"
 mkdir -p "$BACK/bin" "$BACK/sbin" "$BACK/units"
+# Keep the compatible recovery binary even if the installed version rolls back.
+install -m 0700 "$WORK/build/webpanel" "$BACK/recovery-webpanel"
 for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
@@ -166,32 +168,51 @@ done
 for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard irangate-openvpn-port-locations; do
     [[ ! -f "/usr/local/sbin/$f" ]] || cp -a "/usr/local/sbin/$f" "$BACK/sbin/"
 done
-install -d -m 0700 "$BACK/ikev2-secrets"
-for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf; do
-    [[ ! -f "$f" ]] || cp -a "$f" "$BACK/ikev2-secrets/$(basename "$f")"
-done
 cp -a "$FRONT" "$BACK/frontend"
-cp -a /opt/irangate/webpanel/nodes.json "$BACK/nodes.json"
-cp -a /opt/irangate/database/clients "$BACK/clients"
-# DSN is loaded without printing it; shell argument still visible briefly in ps.
-DB_DSN="$(python3 - <<'PY'
+# Code rollback files above are not user data. Sensitive data is streamed
+# directly into authenticated encryption; no raw dump or tar is created.
+declare -a sensitive=(opt/irangate/webpanel/nodes.json opt/irangate/database/clients)
+declare -A credential_hash
+for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf /etc/irangate/wireguard-master.json; do
+    if [[ -f "$f" ]]; then
+        sensitive+=("${f#/}")
+        credential_hash["$f"]="$(sha256sum "$f" | cut -d' ' -f1)"
+    fi
+done
+# The staging names are not published until the producer also exits cleanly.
+if ! tar -C / -czf - "${sensitive[@]}" | "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/.pending.tar.gz.enc"; then
+    rm -f "$BACK/.pending.tar.gz.enc"
+    die "Sensitive rollback archive failed"
+fi
+"$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending.tar.gz.enc"
+mv -T "$BACK/.pending.tar.gz.enc" "$BACK/private-files.tar.gz.enc"
+if ! python3 - <<'PY' | "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/.pending.dump.enc"
+import os,subprocess
 from pathlib import Path
-for line in Path("/etc/irangate-db.env").read_text().splitlines():
-    if line.startswith("IRANGATE_DB_DSN="):
-        print(line.split("=", 1)[1].strip())
+from psycopg2.extensions import parse_dsn,make_dsn
+for line in Path('/etc/irangate-db.env').read_text().splitlines():
+    if line.startswith('IRANGATE_DB_DSN='):
+        dsn=parse_dsn(line.split('=',1)[1].strip().strip('"').strip("'"))
         break
+else:
+    raise SystemExit("DB DSN missing")
+env=os.environ.copy()
+password=dsn.pop('password',None)
+if password: env['PGPASSWORD']=password
+subprocess.run(['pg_dump','-Fc','--dbname',make_dsn(**dsn)],env=env,check=True,timeout=360)
 PY
-)"
-[[ -n "$DB_DSN" ]] || die "No DB DSN"
-pg_dump --dbname="$DB_DSN" -Fc -f "$BACK/postgresql.dump"
-unset DB_DSN
-[[ -s "$BACK/postgresql.dump" ]] || die "PostgreSQL backup failed"
+then
+    rm -f "$BACK/.pending.dump.enc"
+    die "Encrypted PostgreSQL dump failed"
+fi
+"$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending.dump.enc"
+mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"
+sync -f "$BACK"
 ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
 ORIG_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 log "Backups verified. Applying code files only; no user/usage writes."
 CHANGED=1
 if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl stop irangate-wireguard.service; fi
-[[ ! -f /etc/irangate/wireguard-master.json ]] || cp -a /etc/irangate/wireguard-master.json "$BACK/"
 # A 20-second accounting timer must not execute during a mixed-version install.
 # Restore only an already-active timer; never silently enable a disabled timer.
 if systemctl is-active --quiet irangate-pg-usage-tick.timer; then
@@ -255,9 +276,8 @@ NOW_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 [[ "$NOW_CLIENTS" == "$ORIG_CLIENTS" && "$NOW_NODES" == "$ORIG_NODES" ]] ||
     die "Client count or nodes metadata unexpectedly changed"
 for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf; do
-    saved="$BACK/ikev2-secrets/$(basename "$f")"
-    if [[ -f "$saved" ]]; then
-        [[ -f "$f" && "$(sha256sum "$f" | cut -d' ' -f1)" == "$(sha256sum "$saved" | cut -d' ' -f1)" ]] ||
+    if [[ -n "${credential_hash[$f]:-}" ]]; then
+        [[ -f "$f" && "$(sha256sum "$f" | cut -d' ' -f1)" == "${credential_hash[$f]}" ]] ||
             die "Credential data changed unexpectedly during code-only upgrade: $f"
     fi
 done

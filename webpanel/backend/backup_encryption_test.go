@@ -51,3 +51,21 @@ func TestAtomicEncryptedBackupPublication(t *testing.T) {
 	if err := publishEncryptedBackup(source,target,"another-test-password"); err == nil { t.Fatal("existing backup overwritten") }
 	if _,err := os.Stat(source);err!=nil { t.Fatal("source lost before migration confirmation",err) }
 }
+
+func TestRollbackStreamPublication(t *testing.T) {
+	dir := t.TempDir()
+	pass := "rollback-test-passphrase"
+	data := bytes.Repeat([]byte("sensitive database and keys"), 50000)
+	for _, name := range []string{"rollback.tar.gz.enc", "postgresql.dump.enc"} {
+		target := filepath.Join(dir, name)
+		if err := publishEncryptedStream(bytes.NewReader(data), target, pass); err != nil { t.Fatal(err) }
+		f, err := os.Open(target)
+		if err != nil { t.Fatal(err) }
+		var decoded bytes.Buffer
+		err = decryptBackup(&decoded, f, pass)
+		f.Close()
+		if err != nil || !bytes.Equal(data, decoded.Bytes()) { t.Fatal("rollback roundtrip", err) }
+		if err := publishEncryptedStream(bytes.NewReader(data), target, pass); err == nil { t.Fatal("overwrote rollback") }
+	}
+	if err := publishEncryptedStream(bytes.NewReader(data), filepath.Join(dir,"raw.dump"), pass); err == nil { t.Fatal("accepted raw destination") }
+}

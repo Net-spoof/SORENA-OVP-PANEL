@@ -4029,10 +4029,10 @@ update_panel() {
     done
 
     if (( ${#existing_targets[@]} > 0 )); then
-        if ! tar \
-            -czpPf \
-            "$rollback_dir/live-files.tar.gz" \
-            "${existing_targets[@]}"
+        if ! (set -o pipefail; tar \
+            -czpPf - \
+            "${existing_targets[@]}" | "$panel_build" --seal-rollback-stream "$rollback_dir/live-files.tar.gz.enc" &&
+            "$panel_build" --verify-rollback "$rollback_dir/live-files.tar.gz.enc")
         then
             echo -e "${RED}Rollback snapshot failed.${NC}"
 
@@ -4145,17 +4145,20 @@ update_panel() {
         irangate-ikev2-firewall.service \
         >/dev/null 2>&1 || true
 
+    # Verify before removing any live files; preserve recovery material on failure.
+    if [[ ! -f "$rollback_dir/live-files.tar.gz.enc" ]] ||
+        ! "$panel_build" --verify-rollback "$rollback_dir/live-files.tar.gz.enc"; then
+        echo "Rollback archive verification failed; manual recovery required: $rollback_dir" >&2
+        return 1
+    fi
     while IFS= read -r target; do
         [[ -n "$target" ]] || continue
-
-        rm -rf "$target"
+        rm -rf "$target" || return 1
     done <"$rollback_dir/targets.list"
 
-    if [[ -f "$rollback_dir/live-files.tar.gz" ]]; then
-        tar \
-            -xzpPf \
-            "$rollback_dir/live-files.tar.gz" ||
-            true
+    if ! (set -o pipefail; "$panel_build" --open-rollback-stream "$rollback_dir/live-files.tar.gz.enc" | tar -xzpPf -); then
+        echo "Rollback extraction failed; recovery material retained: $rollback_dir (reader: $panel_build)" >&2
+        return 1
     fi
 
     git reset \

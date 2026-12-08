@@ -210,7 +210,17 @@ func decryptBackupUpload(path, pass string) error {
 // Encrypt, authenticate a full read-back, and publish atomically in the
 // destination directory. The caller retains ownership of the source.
 func publishEncryptedBackup(source, destination, pass string) error {
-	if !strings.HasSuffix(destination, ".tar.gz.enc") {
+	src, err := os.Open(source)
+	if err != nil { return err }
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil { return err }
+	if !info.Mode().IsRegular() { return errors.New("backup source is not a regular file") }
+	return publishEncryptedStream(src, destination, pass)
+}
+
+func publishEncryptedStream(src io.Reader, destination, pass string) error {
+	if !strings.HasSuffix(destination, ".tar.gz.enc") && !strings.HasSuffix(destination, ".dump.enc") {
 		return errors.New("encrypted backup destination must end in .tar.gz.enc")
 	}
 	select {
@@ -219,12 +229,6 @@ func publishEncryptedBackup(source, destination, pass string) error {
 	default:
 		return errors.New("another backup encryption operation is running")
 	}
-	src, err := os.Open(source)
-	if err != nil { return err }
-	defer src.Close()
-	info, err := src.Stat()
-	if err != nil { return err }
-	if !info.Mode().IsRegular() { return errors.New("backup source is not a regular file") }
 	dst, err := os.CreateTemp(filepath.Dir(destination), ".backup-encrypted-*")
 	if err != nil { return err }
 	defer os.Remove(dst.Name())
@@ -268,7 +272,7 @@ func createProtectedBackup(destination string, pass string) (result string, err 
 func backupCommandMode() bool {
 	if len(os.Args) < 2 { return false }
 	switch os.Args[1] {
-	case "--export-encrypted-backup", "--decrypt-backup-to", "--encrypt-legacy-backup", "--sync-admin-from-env":
+	case "--export-encrypted-backup", "--decrypt-backup-to", "--encrypt-legacy-backup", "--sync-admin-from-env", "--seal-rollback-stream", "--verify-rollback", "--open-rollback-stream":
 		return true
 	}
 	return false
@@ -277,6 +281,24 @@ func backupCommandMode() bool {
 func backupCLI(args []string) (string, error) {
 	if os.Geteuid() != 0 { return "", errors.New("backup commands require root") }
 	switch args[0] {
+	case "--seal-rollback-stream", "--verify-rollback", "--open-rollback-stream":
+		if len(args) != 2 || (!strings.HasSuffix(args[1], ".tar.gz.enc") && !strings.HasSuffix(args[1], ".dump.enc")) {
+			return "", errors.New("select an encrypted rollback archive or dump")
+		}
+		pass, err := readBackupPassphrase()
+		if err != nil { return "", err }
+		if args[0] == "--seal-rollback-stream" {
+			return "", publishEncryptedStream(os.Stdin, args[1], pass)
+		}
+		info, err := os.Lstat(args[1])
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() & 0077 != 0 { return "", errors.New("rollback must be a private regular file") }
+		f, err := os.Open(args[1])
+		if err != nil { return "", err }
+		defer f.Close()
+		if err := decryptBackup(io.Discard, f, pass); err != nil { return "", err }
+		if args[0] == "--verify-rollback" { return "", nil }
+		if _, err := f.Seek(0, io.SeekStart); err != nil { return "", err }
+		return "", decryptBackup(os.Stdout, f, pass)
 	case "--export-encrypted-backup":
 		if len(args)!=1 { return "", errors.New("unexpected export arguments") }
 		pass, err := readBackupPassphrase()
