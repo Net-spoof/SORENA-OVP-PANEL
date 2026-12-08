@@ -3904,6 +3904,8 @@ update_panel() (
     fi
 
     export PATH="/usr/local/go/bin:$PATH"
+    export GOTOOLCHAIN=go1.26.11
+    [[ "$(go env GOVERSION)" == go1.26.11 ]] || { echo "Patched Go compiler unavailable" >&2; return 1; }
 
     cli_build="$(
         mktemp \

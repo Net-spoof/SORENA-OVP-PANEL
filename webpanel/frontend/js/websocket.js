@@ -15,7 +15,9 @@ class WebSocketClient {
         const wsUrl = `${protocol}//${window.location.host}/ws`;
 
         try {
-            this.ws = new WebSocket(wsUrl);
+            const token = localStorage.getItem('token');
+            if (!token || (localStorage.getItem('role') || 'root') !== 'root') return;
+            this.ws = new WebSocket(wsUrl, ['surena-v1', 'bearer.' + token]);
 
             this.ws.onopen = () => {
                 this.isConnected = true;
@@ -67,7 +69,8 @@ class WebSocketClient {
         if (this.reconnectTimer) return;
 
         this.reconnectTimer = setTimeout(() => {
-            this.connect();
+            this.reconnectTimer = null;
+            if (this.autoReconnect && localStorage.getItem('token')) this.connect();
         }, this.reconnectInterval);
     }
 
