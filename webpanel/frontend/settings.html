@@ -416,6 +416,7 @@
                     <input type="file" id="backupFile" multiple onchange="resetBackupImportPreview()" class="w-full border rounded-lg p-2">
                     <label class="block text-sm mt-2">Backup password (encrypted archives only)</label>
                     <input type="password" id="backupPassword" autocomplete="off" class="w-full border rounded-lg p-2" placeholder="Enter backup password">
+                    <label class="block text-sm mt-2"><input type="checkbox" id="allowLegacyRawBackup"> I explicitly authorize importing a legacy unencrypted backup.</label>
                     <p class="text-xs text-gray-500 mt-2">
                         Choose a .tar.gz or encrypted .tar.gz.enc archive, or select all Telegram numbered parts together.
                         Validate before restoring. Restoring overwrites current clients, database, OpenVPN and node state.
@@ -1135,7 +1136,7 @@
             try {
                 const archive = selectedBackupArchive();
                 status.textContent = 'Validating ' + archive.name + ' (no restore)...';
-                const result = await api.validateBackup(archive, document.getElementById('backupPassword').value);
+                const result = await api.validateBackup(archive, document.getElementById('backupPassword').value, document.getElementById('allowLegacyRawBackup').checked);
                 const details = result.data || {};
                 const counts = [
                     details.client_json_count != null ? 'Clients: ' + details.client_json_count : null,
@@ -1223,7 +1224,7 @@
             }
 
             try {
-                const validated = await api.validateBackup(archive, document.getElementById('backupPassword').value);
+                const validated = await api.validateBackup(archive, document.getElementById('backupPassword').value, document.getElementById('allowLegacyRawBackup').checked);
                 const details = validated.data || {};
                 status.textContent = '✅ Validated: ' + archive.name +
                     ' | Clients: ' + (details.client_json_count ?? '?') +
@@ -1245,7 +1246,7 @@
                 status.textContent = 'Restoring ' + archive.name +
                     '. Do not close this page; VPN and panel access may briefly disconnect.';
 
-                const started = await api.startBackupRestore(archive, document.getElementById('backupPassword').value);
+                const started = await api.startBackupRestore(archive, document.getElementById('backupPassword').value, document.getElementById('allowLegacyRawBackup').checked);
                 document.getElementById('backupPassword').value = '';
                 const jobID = started.job_id;
                 localStorage.setItem(backupRestoreJobStorageKey, jobID);

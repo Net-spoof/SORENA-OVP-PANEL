@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -199,4 +200,60 @@ func decryptBackupUpload(path, pass string) error {
 		return fmt.Errorf("close encrypted upload: %w", err)
 	}
 	return os.Rename(dst.Name(), path)
+}
+
+
+// Encrypt, authenticate a full read-back, and publish atomically in the
+// destination directory. The caller retains ownership of the source.
+func publishEncryptedBackup(source, destination, pass string) error {
+	if !strings.HasSuffix(destination, ".tar.gz.enc") {
+		return errors.New("encrypted backup destination must end in .tar.gz.enc")
+	}
+	select {
+	case backupCryptoSlots <- struct{}{}:
+		defer func() { <-backupCryptoSlots }()
+	default:
+		return errors.New("another backup encryption operation is running")
+	}
+	src, err := os.Open(source)
+	if err != nil { return err }
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil { return err }
+	if !info.Mode().IsRegular() { return errors.New("backup source is not a regular file") }
+	dst, err := os.CreateTemp(filepath.Dir(destination), ".backup-encrypted-*")
+	if err != nil { return err }
+	defer os.Remove(dst.Name())
+	defer dst.Close()
+	expected := sha256.New()
+	if err := encryptBackup(dst, io.TeeReader(src, expected), pass); err != nil { return err }
+	if err := dst.Sync(); err != nil { return err }
+	if _, err := dst.Seek(0, io.SeekStart); err != nil { return err }
+	actual := sha256.New()
+	if err := decryptBackup(actual, dst, pass); err != nil { return err }
+	if !bytes.Equal(expected.Sum(nil), actual.Sum(nil)) { return errors.New("encrypted backup read-back mismatch") }
+	if err := dst.Close(); err != nil { return err }
+	// Hard-link publication is atomic and refuses to overwrite a prior backup.
+	if err := os.Link(dst.Name(), destination); err != nil { return err }
+	dir, err := os.Open(filepath.Dir(destination))
+	if err != nil { return err }
+	defer dir.Close()
+	return dir.Sync()
+}
+
+// New exports are temporary. Never retain raw archives after a successful
+// exporter invocation, even when validation/encryption fails.
+func createProtectedBackup(destination string, pass string) (result string, err error) {
+	raw, err := runBackupV2Export()
+	if err != nil { return "", err }
+	defer func() {
+		if removeErr := os.Remove(raw); removeErr != nil && !os.IsNotExist(removeErr) {
+			result = ""
+			err = errors.Join(err, fmt.Errorf("remove temporary raw backup: %w", removeErr))
+		}
+	}()
+	if err := validateBackupV2(raw); err != nil { return "", fmt.Errorf("backup validation failed: %w", err) }
+	if destination == "" { destination = raw + ".enc" }
+	if err := publishEncryptedBackup(raw, destination, pass); err != nil { return "", err }
+	return destination, nil
 }

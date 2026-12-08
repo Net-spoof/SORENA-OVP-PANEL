@@ -355,54 +355,14 @@ func createTelegramScheduledBackup() (
 	backupExecutionMu.Lock()
 	defer backupExecutionMu.Unlock()
 
-	sourceBackup, err := runBackupV2Export()
-	if err != nil {
-		return "", err
-	}
-
-	if err := validateBackupV2(
-		sourceBackup,
-	); err != nil {
-
-		_ = os.Remove(sourceBackup)
-
-		return "", fmt.Errorf(
-			"Backup v2 validation failed: %w",
-			err,
-		)
-	}
-
+	pass, err := readBackupPassphrase()
+	if err != nil { return "", fmt.Errorf("backup encryption passphrase must be configured: %w", err) }
 	backupDir := scheduledBackupDir()
-
-	if err := os.MkdirAll(
-		backupDir,
-		0700,
-	); err != nil {
-
-		return "", err
-	}
-
+	if err := os.MkdirAll(backupDir, 0700); err != nil { return "", err }
 	now := time.Now()
-
-	filename := fmt.Sprintf(
-		"backup_%s_%s_%d.tar.gz",
-		telegramBackupScheduleID,
-		now.Format("20060102_150405"),
-		now.UnixNano(),
-	)
-
-	destination := filepath.Join(
-		backupDir,
-		filename,
-	)
-
-	if err := moveBackupFile(
-		sourceBackup,
-		destination,
-	); err != nil {
-
-		return "", err
-	}
+	filename := fmt.Sprintf("backup_%s_%s_%d.tar.gz.enc", telegramBackupScheduleID, now.Format("20060102_150405"), now.UnixNano())
+	destination, err := createProtectedBackup(filepath.Join(backupDir, filename), pass)
+	if err != nil { return "", err }
 
 	cfg, err := loadTelegramBackupConfig()
 	if err == nil {
@@ -805,34 +765,15 @@ func executeTelegramBackupWithSlot(
 		return err
 	}
 
-	// Never transmit an unencrypted archive containing client private keys.
-	pass, err := readBackupPassphrase()
-	if err != nil {
-		err = fmt.Errorf("Telegram backup requires /etc/irangate/backup-encryption.passphrase (root, 0600): %w", err)
-		setTelegramBackupResult(err)
-		return err
-	}
-	backupPath, err :=
-		createTelegramScheduledBackup()
-
+	backupPath, err := createTelegramScheduledBackup()
 	if err != nil {
 		setTelegramBackupResult(err)
 		return err
 	}
-
-	/*
-		حتی اگر Telegram خطا بدهد،
-		backupPath روی سرور باقی می‌ماند.
-	*/
-	protected, cleanup, err := encryptedBackupCopy(backupPath, pass)
-	if err != nil {
-		setTelegramBackupResult(err)
-		return err
-	}
-	defer cleanup()
+	// The retained local file is already authenticated and encrypted.
 	if err := sendTelegramBackupDocument(
 		credentials,
-		protected,
+		backupPath,
 	); err != nil {
 
 		setTelegramBackupResult(err)

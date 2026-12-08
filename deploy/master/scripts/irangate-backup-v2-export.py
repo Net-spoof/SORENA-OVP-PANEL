@@ -1325,7 +1325,7 @@ def main() -> int:
 
     timestamp = (
         datetime.now(timezone.utc)
-        .strftime("%Y%m%dT%H%M%SZ")
+        .strftime("%Y%m%dT%H%M%S%fZ")
     )
 
     archive_path = (

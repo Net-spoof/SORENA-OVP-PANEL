@@ -317,7 +317,7 @@ class API {
 
         const filename = match
             ? match[1]
-            : `irangate-backup-v2-${new Date().toISOString().replace(/[:.]/g, '-')}.tar.gz`;
+            : `irangate-backup-v2-${new Date().toISOString().replace(/[:.]/g, '-')}.tar.gz.enc`;
 
         const url = window.URL.createObjectURL(blob);
 
@@ -343,10 +343,11 @@ class API {
 
     // Backup validation and restore use the same validated v2 importer.
     // validateOnly never writes current VPN, database or panel state.
-    async importBackup(file, validateOnly = false, password = '') {
+    async importBackup(file, validateOnly = false, password = '', allowLegacyRaw = false) {
         const formData = new FormData();
         formData.append('backup', file, file.name);
         if (password) formData.append('backup_password', password);
+        if (allowLegacyRaw) formData.append('allow_legacy_raw', '1');
 
         const token = localStorage.getItem('token');
         const path = validateOnly
@@ -379,16 +380,17 @@ class API {
         return result;
     }
 
-    async validateBackup(file, password = '') {
-        return this.importBackup(file, true, password);
+    async validateBackup(file, password = '', allowLegacyRaw = false) {
+        return this.importBackup(file, true, password, allowLegacyRaw);
     }
 
     // The restore runs independently of the HTTP connection: no Nginx 504
     // while restoring databases, node snapshots and OpenVPN services.
-    async startBackupRestore(file, password = '') {
+    async startBackupRestore(file, password = '', allowLegacyRaw = false) {
         const formData = new FormData();
         formData.append('backup', file, file.name);
         if (password) formData.append('backup_password', password);
+        if (allowLegacyRaw) formData.append('allow_legacy_raw', '1');
         const response = await fetch(`${API_BASE}/backup/import?async=1`, {
             method: 'POST',
             headers: {

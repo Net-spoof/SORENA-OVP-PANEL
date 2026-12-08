@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -70,39 +69,12 @@ func exportBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 
 	backupPath, err := func() (string, error) {
 		defer backupExecutionMu.Unlock()
-		archive, exportErr := runBackupV2Export()
-		if exportErr != nil {
-			return "", exportErr
-		}
-		// Never offer a broken archive as a successful browser download.
-		if validateErr := validateBackupV2(archive); validateErr != nil {
-			return "", fmt.Errorf("Backup v2 validation failed: %w", validateErr)
-		}
-		return archive, nil
+		pass, err := readBackupPassphrase()
+		if err != nil { return "", fmt.Errorf("backup encryption passphrase must be configured: %w", err) }
+		return createProtectedBackup("", pass)
 	}()
-
 	if err != nil {
-		sendError(
-			w,
-			"Backup v2 export failed: "+err.Error(),
-			http.StatusInternalServerError,
-		)
-		return
-	}
-
-	// Configured passphrase also protects manual downloads. Legacy local
-	// exports remain supported when no passphrase has been configured.
-	pass, passErr := readBackupPassphrase()
-	if passErr == nil {
-		protected, cleanup, encErr := encryptedBackupCopy(backupPath, pass)
-		if encErr != nil {
-			sendError(w, "Backup encryption failed", http.StatusInternalServerError)
-			return
-		}
-		defer cleanup()
-		backupPath = protected
-	} else if !errors.Is(passErr, os.ErrNotExist) {
-		sendError(w, passErr.Error(), http.StatusInternalServerError)
+		sendError(w, "Backup v2 export failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	filename := filepath.Base(backupPath)
@@ -169,6 +141,10 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	)
 
 	encrypted := strings.HasSuffix(name, ".tar.gz.enc")
+	if !encrypted && r.FormValue("allow_legacy_raw") != "1" {
+		sendError(w, "Explicit administrator consent required for unencrypted legacy backup", http.StatusBadRequest)
+		return
+	}
 	if !encrypted && !strings.HasSuffix(name, ".tar.gz") &&
 		!strings.HasSuffix(name, ".tgz") &&
 		!strings.HasSuffix(name, ".gz") {
