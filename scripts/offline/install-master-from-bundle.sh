@@ -13,8 +13,8 @@ info() { echo "[SURENA Offline] $*"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"; }
 MODE="${2:-}"
 case "$MODE" in
-    ""|--resume) ;;
-    *) die "Unknown option: $MODE (supported: --resume)" ;;
+    ""|--resume|--node) ;;
+    *) die "Unknown option: $MODE (supported: --resume or --node)" ;;
 esac
 STATE_DIR="/var/lib/irangate-offline"
 STATE_FILE="$STATE_DIR/install.env"
@@ -48,6 +48,9 @@ EXPECTED_OS="$(cat "$ROOT/offline-assets/ubuntu-version")"
 # A full fresh installation is destructive to existing PKI, auth, and node state.
 # Refuse to overwrite an already-deployed IranGate host.
 if [[ "$MODE" != "--resume" ]]; then
+    if [[ -e /etc/irangate-node-agent.env || -e /etc/openvpn/server/server.conf ]]; then
+        die "Existing node or OpenVPN installation detected; use the node --repair-pki procedure"
+    fi
     if [[ -e /etc/irangate/webpanel.env || -e /etc/irangate-db.env ||
           -e /etc/openvpn/easy-rsa/pki/ca.crt || -s "$STATE_FILE" ]]; then
         die "Existing installation detected. To finish a previous run of THIS offline installer, use: bash FILE.run --resume. Never overwrite an unrelated deployment."
@@ -82,6 +85,12 @@ APT_OPTS=(
 )
 
 apt-get "${APT_OPTS[@]}" update
+if [[ "$MODE" == "--node" ]]; then
+    info "Installing only node dependencies from the verified local bundle"
+    apt-get "${APT_OPTS[@]}" install -y --no-install-recommends openvpn easy-rsa curl jq python3 python3-pip iptables netcat-openbsd openssl util-linux iproute2 iputils-ping procps ca-certificates
+    bash "$ROOT/node/install-node.sh" --offline
+    exit 0
+fi
 mapfile -t REQUIRED < <(grep -vE '^($|#)' "$ROOT/offline-assets/apt-required.txt")
 [[ "${#REQUIRED[@]}" -gt 20 ]] || die "Dependency manifest is incomplete"
 apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${REQUIRED[@]}"

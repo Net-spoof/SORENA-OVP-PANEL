@@ -1093,6 +1093,24 @@ def send_node_restore(
             else http.client.HTTPConnection
         )
 
+        # Older agents would blindly replace PKI with the archive config.
+        # Keep that snapshot pending rather than mutate a node that has not
+        # installed the destination compatibility gate.
+        capability_path = request_path.rsplit("/backup/restore", 1)[0] + "/capabilities"
+        capability_conn = connection_class(host, port, timeout=15)
+        try:
+            capability_conn.request("GET", capability_path, headers={"Authorization": "Bearer " + target_token})
+            capability_response = capability_conn.getresponse()
+            capability_body = capability_response.read(65536)
+            try:
+                supported = capability_response.status == 200 and json.loads(capability_body).get("pki_compatibility_version") == 1
+            except (ValueError, AttributeError):
+                supported = False
+            if not supported:
+                fail("Destination node requires the EasyRSA compatibility upgrade before restoring its PKI")
+        finally:
+            capability_conn.close()
+
         connection = connection_class(
             host,
             port,
@@ -1174,6 +1192,8 @@ def send_node_restore(
                 + str(payload.get("message") or payload)
             )
 
+        if payload.get("pki_compatibility") is not True:
+            fail("Destination did not confirm restored PKI compatibility")
         return payload
 
 

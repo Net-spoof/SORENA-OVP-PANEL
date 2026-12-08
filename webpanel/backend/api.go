@@ -2431,6 +2431,18 @@ func createNodeHandler(w http.ResponseWriter, r *http.Request) {
 	sendSuccess(w, "Node created successfully", node)
 }
 
+// A node ID is the durable foreign key for client assignments, subscription
+// URLs and traffic counters. Endpoint replacement is not node recreation.
+func preserveNodeIdentity(existing, patch NodeConfig) NodeConfig {
+	patch.ID = existing.ID
+	patch.IsLocal = existing.IsLocal
+	if strings.TrimSpace(patch.AgentURL) == "" {
+		patch.AgentURL = existing.AgentURL
+	}
+	patch.AgentURL = strings.TrimRight(patch.AgentURL, "/")
+	return patch
+}
+
 func updateNodeHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 
@@ -2453,11 +2465,7 @@ func updateNodeHandler(w http.ResponseWriter, r *http.Request) {
 				patch.AgentURL = "local"
 				patch.ID = "local"
 			} else {
-				if patch.ID == "" {
-					patch.ID = nf.Nodes[i].ID
-				}
-				patch.ID = normalizeNodeID(patch.ID)
-				patch.AgentURL = strings.TrimRight(patch.AgentURL, "/")
+				patch = preserveNodeIdentity(nf.Nodes[i], patch)
 			}
 
 			if patch.Name == "" {

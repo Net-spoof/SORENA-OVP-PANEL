@@ -959,6 +959,8 @@ def main() -> int:
             validate_only=True,
         )
 
+        if validation.get("pki_compatibility") is not True:
+            fail("Upgrade destination node PKI runtime before applying the snapshot")
         if not validation.get("validated_only"):
             fail(
                 "restore endpoint did not validate only"
@@ -984,6 +986,8 @@ def main() -> int:
         if not applied.get("restored"):
             fail("node snapshot was not applied")
 
+        if applied.get("pki_compatibility") is not True:
+            fail("Destination node did not confirm EasyRSA compatibility; upgrade its node runtime before migration")
         if not applied.get("openvpn_active"):
             fail(
                 "OpenVPN is not active after node restore"
