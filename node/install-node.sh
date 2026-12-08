@@ -68,6 +68,7 @@ setup_openvpn() {
   cd "$EASYRSA_DIR"
 
   if [ ! -d pki ]; then
+    [ ! -e "$SERVER_DIR/ca.crt" ] && [ ! -e "$SERVER_DIR/server.key" ] && [ ! -e "$SERVER_DIR/server.crt" ] || { echo "Existing server credentials but missing PKI; restore the original PKI instead of regenerating" >&2; return 1; }
     ./easyrsa --batch init-pki
   fi
 
@@ -1764,7 +1765,7 @@ class Handler(BaseHTTPRequestHandler):
             )
 
             if r.returncode != 0:
-                safe_diagnostics = [line for line in r.stderr.splitlines() if re.fullmatch(r"PKI stage=[A-Za-z0-9_-]+ exit=[0-9]+ diagnostics=[A-Z0-9_,]+", line)]
+                safe_diagnostics = [line for line in r.stderr.splitlines() if re.fullmatch(r"(?:PKI_COMPATIBILITY_FAILED )?PKI stage=[A-Za-z0-9_-]+ exit=[0-9]+ diagnostics=[A-Z0-9_,]+", line)]
                 detail = "; ".join(safe_diagnostics)[-1000:] or "PKI operation failed; inspect node compatibility and certificate state"
                 print(f"NODE_PKI_FAILURE action={path} exit={r.returncode} {detail}", file=sys.stderr, flush=True)
                 return send_json(self, 500, {

@@ -7,6 +7,7 @@ on:
       - 'webpanel/backend/api.go'
       - 'webpanel/backend/node_identity_test.go'
       - 'deploy/master/scripts/irangate-node-migrate-restore'
+      - 'deploy/master/scripts/irangate-backup-v2-import.py'
       - '.github/workflows/node-easyrsa-compat.yml'
   workflow_dispatch:
 jobs:
