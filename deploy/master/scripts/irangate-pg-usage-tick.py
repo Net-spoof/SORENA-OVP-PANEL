@@ -486,6 +486,7 @@ if args.self_test:
     raise SystemExit(0)
 
 import psycopg2  # production-only dependency; self-test needs no live DB
+from psycopg2.extras import execute_values
 
 # Serialize snapshot and commit, including reset-triggered manual ticks.
 tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
@@ -589,11 +590,7 @@ with conn.cursor() as cur:
         set(["local", "wireguard"])
         | {str(x.get("_source_id")) for x in items if x.get("_source_id")}
     )
-    for snapshot_source in snapshot_sources:
-        cur.execute(
-            "DELETE FROM active_sessions WHERE source_id = %s",
-            (snapshot_source,),
-        )
+    cur.execute("DELETE FROM active_sessions WHERE source_id = ANY(%s)",(snapshot_sources,))
 
     # Session-scoped IKEv2 counter rows are durable for restart/replay
     # idempotency, but old epochs do not need to live forever.
@@ -602,6 +599,28 @@ with conn.cursor() as cur:
         WHERE (source_id LIKE 'ikev2@%' OR source_id LIKE 'local@%')
           AND updated_at < now() - interval '30 days'
     """)
+
+    # Prefetch only current stream keys, not the entire historical ledger.
+    # All accounting writers use the same tick lock; metadata retirement uses
+    # the shared advisory lock acquired above. Keep migration semantics intact.
+    stream_keys = set()
+    names = set()
+    for x in items:
+        name = str(name_of(x) or "").strip()
+        if not name or name.upper() == "UNDEF" or known_clients.get(name) == "deleted" or (name not in known_clients and name not in canonical_names):
+            continue
+        source = str(x["_source_id"])
+        stream_keys.add((counter_epoch_key(source,x,session_of(x)),name))
+        names.add(name)
+    if names:
+        execute_values(cur,"INSERT INTO clients(client_name,display_name,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,n) for n in sorted(names)],template="(%s,%s,now())",page_size=500)
+        execute_values(cur,"INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,) for n in sorted(names)],template="(%s,0,0,0,now())",page_size=500)
+        cur.execute("SELECT client_name,total_bytes FROM traffic_totals WHERE client_name=ANY(%s)",(sorted(names),))
+        aggregate_totals = dict(cur.fetchall())
+        ledger = {(source,name):(session,rx,tx,total) for source,name,session,rx,tx,total in execute_values(cur,"""SELECT t.source_id,t.client_name,t.session_fingerprint,t.rx_bytes,t.tx_bytes,t.total_bytes FROM traffic_sources t JOIN (VALUES %s) AS k(source_id,client_name) USING(source_id,client_name) FOR UPDATE OF t""",sorted(stream_keys),page_size=500,fetch=True)}
+    else:
+        aggregate_totals, ledger = {}, {}
+    deltas, last_seen_by_name, source_rows, presence_rows = {}, {}, {}, {}
 
     for x in items:
         raw_name = name_of(x)
@@ -640,40 +659,12 @@ with conn.cursor() as cur:
         if connected:
             active_count += len(active_presence_rows(source,x,session))
 
-        cur.execute("""
-            INSERT INTO clients (client_name, display_name, updated_at)
-            VALUES (%s,%s,now())
-            ON CONFLICT (client_name) DO NOTHING
-        """, (name, name))
-
-        cur.execute("""
-            INSERT INTO traffic_totals (client_name, rx_bytes, tx_bytes, total_bytes, updated_at)
-            VALUES (%s,0,0,0,now())
-            ON CONFLICT (client_name) DO NOTHING
-        """, (name,))
-
-        cur.execute("""
-            UPDATE clients
-            SET last_seen = COALESCE(%s, last_seen), updated_at = now()
-            WHERE client_name = %s
-        """, (last_seen, name))
-
-        cur.execute("""
-            SELECT rx_bytes, tx_bytes, total_bytes
-            FROM traffic_totals
-            WHERE client_name = %s
-        """, (name,))
-        aggregate_row = cur.fetchone() or (0, 0, 0)
-        aggregate_total_before = int(aggregate_row[2] or 0)
-
-        cur.execute("""
-            SELECT session_fingerprint, rx_bytes, tx_bytes, total_bytes
-            FROM traffic_sources
-            WHERE source_id = %s AND client_name = %s
-            FOR UPDATE
-        """, (accounting_source, name))
-
-        old = cur.fetchone()
+        if last_seen is not None:
+            prior_seen = last_seen_by_name.get(name)
+            if prior_seen is None or last_seen > prior_seen:
+                last_seen_by_name[name] = last_seen
+        aggregate_total_before = int(aggregate_totals.get(name,0) or 0)
+        old = ledger.get((accounting_source,name))
 
         drx = dtx = dtotal = 0
         action = "baseline"
@@ -690,19 +681,9 @@ with conn.cursor() as cur:
             if source == "wireguard":
                 wireguard_added_total += add_total
 
-            cur.execute("""
-                UPDATE traffic_totals
-                SET rx_bytes = rx_bytes + %s,
-                    tx_bytes = tx_bytes + %s,
-                    total_bytes = total_bytes + %s,
-                    updated_at = now()
-                WHERE client_name = %s
-            """, (
-                max(0, add_rx),
-                max(0, add_tx),
-                max(0, add_total),
-                name,
-            ))
+            previous = deltas.get(name,(0,0,0))
+            deltas[name] = (previous[0]+max(0,add_rx),previous[1]+max(0,add_tx),previous[2]+max(0,add_total))
+            aggregate_totals[name] = int(aggregate_totals.get(name,0) or 0) + max(0,add_total)
 
             return action_name
 
@@ -832,53 +813,13 @@ with conn.cursor() as cur:
                     dtotal,
                 )
 
-        cur.execute("""
-            INSERT INTO traffic_sources (
-                source_id, client_name, session_fingerprint,
-                rx_bytes, tx_bytes, total_bytes,
-                connected, real_address, virtual_ip, updated_at
-            )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,now())
-            ON CONFLICT (source_id, client_name) DO UPDATE SET
-                session_fingerprint = EXCLUDED.session_fingerprint,
-                rx_bytes = EXCLUDED.rx_bytes,
-                tx_bytes = EXCLUDED.tx_bytes,
-                total_bytes = EXCLUDED.total_bytes,
-                connected = EXCLUDED.connected,
-                real_address = EXCLUDED.real_address,
-                virtual_ip = EXCLUDED.virtual_ip,
-                updated_at = now()
-        """, (
-            accounting_source, name, session, rx, tx, total,
-            connected, real_address, virtual_ip,
-        ))
-
+        ledger[(accounting_source,name)] = (session,rx,tx,total)
+        source_rows[(accounting_source,name)] = (accounting_source,name,session,rx,tx,total,connected,real_address,virtual_ip)
         if connected:
-            for presence_id, presence_remote, presence_vip, presence_since in active_presence_rows(source,x,session):
-                cur.execute("""
-                    INSERT INTO active_sessions (
-                        source_id, client_name, session_fingerprint,
-                        real_address, virtual_ip, connected_since, last_seen
-                    )
-                    VALUES (%s,%s,%s,%s,%s,%s,now())
-                    ON CONFLICT (source_id, client_name, session_fingerprint) DO UPDATE SET
-                        real_address = EXCLUDED.real_address,
-                        virtual_ip = EXCLUDED.virtual_ip,
-                        connected_since = COALESCE(active_sessions.connected_since, EXCLUDED.connected_since),
-                        last_seen = now()
-                """, (
-                    source,
-                    name,
-                    presence_id,
-                    presence_remote,
-                    presence_vip,
-                    presence_since,
-                ))
+            for presence_id,presence_remote,presence_vip,presence_since in active_presence_rows(source,x,session):
+                presence_rows[(source,name,presence_id)] = (source,name,presence_id,presence_remote,presence_vip,presence_since)
         else:
-            cur.execute("""
-                DELETE FROM active_sessions
-                WHERE source_id = %s AND client_name = %s AND session_fingerprint = %s
-            """, (source, name, session))
+            presence_rows.pop((source,name,session),None)
 
         if args.verbose:
             print(
@@ -896,6 +837,23 @@ with conn.cursor() as cur:
                 "total=",
                 total,
             )
+
+    # Bounded-size batches replace per-session SQL round trips. One transaction
+    # retains the original all-or-nothing counters and migration guards.
+    if deltas:
+        execute_values(cur,"""UPDATE traffic_totals t SET rx_bytes=t.rx_bytes+v.rx,tx_bytes=t.tx_bytes+v.tx,total_bytes=t.total_bytes+v.total,updated_at=now() FROM (VALUES %s) AS v(name,rx,tx,total) WHERE t.client_name=v.name""",
+                       [(n,*v) for n,v in sorted(deltas.items())],template="(%s,%s::bigint,%s::bigint,%s::bigint)",page_size=500)
+    if last_seen_by_name:
+        execute_values(cur,"""UPDATE clients c SET last_seen=GREATEST(c.last_seen,v.seen),updated_at=now() FROM (VALUES %s) AS v(name,seen) WHERE c.client_name=v.name AND c.block_reason IS DISTINCT FROM 'deleted'""",
+                       sorted(last_seen_by_name.items()),template="(%s,%s::timestamptz)",page_size=500)
+    if source_rows:
+        execute_values(cur,"""INSERT INTO traffic_sources(source_id,client_name,session_fingerprint,rx_bytes,tx_bytes,total_bytes,connected,real_address,virtual_ip,updated_at) VALUES %s
+            ON CONFLICT(source_id,client_name) DO UPDATE SET session_fingerprint=EXCLUDED.session_fingerprint,rx_bytes=EXCLUDED.rx_bytes,tx_bytes=EXCLUDED.tx_bytes,total_bytes=EXCLUDED.total_bytes,connected=EXCLUDED.connected,real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,updated_at=now()""",
+            list(source_rows.values()),template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,now())",page_size=500)
+    if presence_rows:
+        execute_values(cur,"""INSERT INTO active_sessions(source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen) VALUES %s
+            ON CONFLICT(source_id,client_name,session_fingerprint) DO UPDATE SET real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,connected_since=COALESCE(active_sessions.connected_since,EXCLUDED.connected_since),last_seen=now()""",
+            list(presence_rows.values()),template="(%s,%s,%s,%s,%s,%s,now())",page_size=500)
 
 # Accounting epochs remain durable, but a long-gone session is not connected.
 # Never delete its already-booked usage or its deduplication ledger here.
