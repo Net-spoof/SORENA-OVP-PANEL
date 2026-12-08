@@ -395,11 +395,11 @@ def collect_candidates(
         if not directory.is_dir():
             continue
 
-        archives.extend(
-            path
-            for path in directory.glob("*.tar.gz")
-            if path.is_file()
-        )
+        for pattern in ("*.tar.gz.enc", "*.tar.gz"):
+            archives.extend(
+                path for path in directory.glob(pattern)
+                if path.is_file() and not path.is_symlink()
+            )
 
     archives = sorted(
         set(archives),
@@ -416,7 +416,18 @@ def collect_candidates(
             continue
 
         try:
-            raw = archive_path.read_bytes()
+            if archive_path.name.endswith(".tar.gz.enc"):
+                # The encrypted size bounds the decrypted stream. Authenticate
+                # before releasing plaintext, and never write it to disk.
+                result = subprocess.run(
+                    ["/usr/local/bin/irangate-webpanel", "--open-rollback-stream", str(archive_path)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240, check=True,
+                )
+                raw = result.stdout
+                if len(raw) > MAX_ARCHIVE_BYTES:
+                    continue
+            else:
+                raw = archive_path.read_bytes()
         except Exception as exc:
             print(
                 f"Warning: cannot read {archive_path}: {exc}",
@@ -791,7 +802,7 @@ def run_exporter() -> Path:
         if line.strip().startswith(
             "/opt/irangate/backups/v2/"
         )
-        and line.strip().endswith(".tar.gz")
+        and line.strip().endswith(".tar.gz.enc")
     ]
 
     if not paths:

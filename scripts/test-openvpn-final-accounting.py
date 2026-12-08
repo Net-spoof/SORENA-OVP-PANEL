@@ -75,4 +75,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert list((hook.SPOOL/"starts").glob("unmatched-*.event"))
     unknown=dict(env,common_name="out-of-order")
     assert hook.record_disconnect(listener,unknown) is None
+    hook.QUARANTINE_LIMIT=2
+    before=list((hook.SPOOL/"starts").glob("unmatched-*.event"))
+    assert len(before)==2
+    for _ in range(3):
+        assert hook.record_disconnect(listener,unknown) is None
+    status=hook.quarantine_status()
+    assert status["retained"]==2 and status["overflow"]==3
+    assert not (hook.SPOOL/"finals"/(fourth["token"]+".json")).exists()
+    assert all(path.exists() for path in before)
 print("OpenVPN durable connect/final counter regression PASS")

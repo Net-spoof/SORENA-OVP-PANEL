@@ -67,7 +67,8 @@ jobs:
       - name: Compile accounting consumers and producer
         run: python3 -m py_compile deploy/master/scripts/irangate_local_snapshot.py deploy/master/scripts/irangate-local-status-snapshot.py deploy/master/scripts/irangate-pg-usage-tick.py deploy/master/scripts/irangate-pg-sync-sessions.py
       - name: Validate safe upgrader syntax
-        run: bash -n scripts/upgrade-surena-master-safe.sh
+        run: |
+          for f in scripts/upgrade-surena-master-safe.sh scripts/upgrade-surena-after-restore-safe.sh scripts/ovp-panel scripts/migrate-legacy-rollbacks.sh scripts/test-encrypted-rollback.sh; do bash -n "$f"; done
       - name: Session format and migration regression
         run: |
           python3 deploy/master/scripts/irangate-local-status-snapshot.py --self-test
@@ -99,6 +100,10 @@ jobs:
       - name: Go panel unit tests
         working-directory: webpanel/backend
         run: go test -count=1 ./...
+      - name: Encrypted rollback stream and migration primitives
+        run: |
+          (cd webpanel/backend && go build -o /tmp/surena-recovery-test .)
+          sudo bash scripts/test-encrypted-rollback.sh /tmp/surena-recovery-test
 
   postgres-accounting-scale:
     runs-on: ubuntu-latest

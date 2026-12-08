@@ -3661,7 +3661,10 @@ irangate_update_health() {
 }
 
 
-update_panel() {
+update_panel() (
+    umask 077
+    exec 9>/run/surena-code-upgrade.lock
+    flock -n 9 || { echo "Concurrent panel update detected" >&2; return 1; }
     local repo
     local branch
     local old_commit
@@ -3830,6 +3833,7 @@ update_panel() {
     rm -f "$backup_output"
 
     if [[ -z "$backup_path" ||
+          "$backup_path" != *.tar.gz.enc ||
           ! -f "$backup_path" ]]
     then
         echo -e "${RED}Invalid backup archive path.${NC}"
@@ -4208,7 +4212,7 @@ update_panel() {
     echo "Pre-Update Backup: $backup_path"
 
     return 1
-}
+)
 
 full_uninstall() {
     clear

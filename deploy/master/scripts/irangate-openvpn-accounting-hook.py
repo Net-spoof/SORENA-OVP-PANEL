@@ -16,6 +16,7 @@ from datetime import datetime,timezone
 from pathlib import Path
 
 SPOOL=Path("/var/lib/surena-openvpn-accounting")
+QUARANTINE_LIMIT=4096
 
 def atomic_file(path,data,exclusive=False):
     path=Path(path)
@@ -63,7 +64,26 @@ def quarantine_disconnect(listener,env,reason):
     event={k:env.get(k) for k in ("common_name","time_unix","ifconfig_pool_remote_ip",
            "trusted_ip","trusted_ip6","trusted_port","bytes_received","bytes_sent")}
     event.update(listener=str(listener),reason=reason,received_ns=time.time_ns())
-    atomic_file(SPOOL/"starts"/("unmatched-"+uuid.uuid4().hex+".event"),event,exclusive=True)
+    directory=SPOOL/"starts"
+    # Preserve existing evidence until reviewed. When the bounded spool
+    # is full, count overflow explicitly rather than silently billing it.
+    count=0
+    for path in directory.glob("unmatched-*.event"):
+        count+=1
+        if count>=QUARANTINE_LIMIT:
+            break
+    if count<QUARANTINE_LIMIT:
+        atomic_file(directory/("unmatched-"+uuid.uuid4().hex+".event"),event,exclusive=True)
+    else:
+        state=directory/"unmatched-overflow.state"
+        try:
+            overflow=json.loads(state.read_text())
+        except FileNotFoundError:
+            overflow={"count":0,"first_ns":time.time_ns()}
+        overflow["count"]=min(int(overflow["count"])+1,2**63-1)
+        overflow["last_ns"]=time.time_ns()
+        atomic_file(state,overflow)
+        print("SURENA_OPENVPN_QUARANTINE_CAPACITY_EXCEEDED", "retained="+str(count), "overflow="+str(overflow["count"]),file=sys.stderr)
     print("SURENA_OPENVPN_DISCONNECT_QUARANTINED",reason,file=sys.stderr)
     return None
 
@@ -173,7 +193,23 @@ def _record_disconnect(listener,env):
         atomic_file(start,current)
     return row
 
+def quarantine_status():
+    with journal_lock():
+        events=list((SPOOL/"starts").glob("unmatched-*.event"))
+        state=SPOOL/"starts"/"unmatched-overflow.state"
+        try:
+            overflow=json.loads(state.read_text())
+        except FileNotFoundError:
+            overflow={"count":0}
+        return {"retained":len(events),"capacity":QUARANTINE_LIMIT,
+                "oldest_mtime":min((p.stat().st_mtime for p in events),default=None),
+                "overflow":int(overflow["count"])}
+
+
 def main():
+    if sys.argv[1:]==["--quarantine-status"]:
+        print(json.dumps(quarantine_status(),separators=(",",":")))
+        return 0
     action,listener=sys.argv[1:3]
     if action=="connect":
         original=sys.argv[3]

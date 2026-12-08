@@ -30,7 +30,7 @@ die() { log "STOP: $*" >&2; exit 1; }
 [[ "$EUID" -eq 0 ]] || die "Must run as root"
 [[ "$MODE" == --preflight || "$MODE" == --apply ]] || die "Usage: --preflight|--apply COMMIT"
 [[ "$REV" =~ ^[a-f0-9]{40}$ ]] || die "Pin an exact 40-character commit"
-for cmd in curl tar go python3 systemctl sha256sum pg_dump flock; do
+for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock; do
     command -v "$cmd" >/dev/null || die "Missing $cmd"
 done
 [[ -s "$BIN" ]] || die "Master binary missing at $BIN (migrated servers may use another ExecStart; inspect systemctl cat irangate-webpanel)"
@@ -160,7 +160,7 @@ if systemctl is-active --quiet irangate-wireguard.service; then WG_WAS_ACTIVE=1;
 log "Backup and database export: $BACK"
 for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
-         irangate-backup-v2-export.py irangate-backup-v2-import.py \
+         irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     [[ ! -f "/usr/local/bin/$f" ]] || cp -a "/usr/local/bin/$f" "$BACK/bin/"
@@ -206,6 +206,7 @@ then
     die "Encrypted PostgreSQL dump failed"
 fi
 "$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending.dump.enc"
+"$BACK/recovery-webpanel" --open-rollback-stream "$BACK/.pending.dump.enc" | pg_restore --list >/dev/null
 mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"
 sync -f "$BACK"
 ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
@@ -238,6 +239,7 @@ if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then
     bash "$SRC/scripts/install-wireguard-master.sh" --install-only --no-packages
 fi
 install -m 0755 "$SRC/scripts/ovp-panel" /usr/local/bin/ovp-panel
+install -m 0755 "$SRC/deploy/master/scripts/irangate-node-migrate-restore" /usr/local/bin/irangate-node-migrate-restore
 install -m 0755 "$SRC/scripts/irangate-openvpn-port-locations" /usr/local/sbin/irangate-openvpn-port-locations
 [[ ! -f "$SRC/scripts/irangate-routing" ]] ||
     install -m 0755 "$SRC/scripts/irangate-routing" /usr/local/bin/irangate-routing
@@ -284,14 +286,16 @@ done
 /usr/local/sbin/irangate-ikev2-credential-audit --strict
 /usr/local/sbin/irangate-ikev2-backup-guard --live
 mkdir -p "/opt/surena-releases/$REV"
-cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
-printf '%s\n' "$REV" > /opt/surena-releases/CURRENT
+cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
 if [[ "$TICK_TIMER_WAS_ACTIVE" -eq 1 ]]; then
     systemctl start irangate-pg-usage-tick.timer
 fi
 if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then
     systemctl start irangate-wireguard.service
 fi
+health || die "Panel health failed after runtime restart"
+printf '%s\n' "$REV" > /opt/surena-releases/.CURRENT.new
+mv -T /opt/surena-releases/.CURRENT.new /opt/surena-releases/CURRENT
 DONE=1
 log "SUCCESS: SURENA Master code updated to $REV"
 log "Rollback data retained: $BACK"

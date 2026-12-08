@@ -287,7 +287,9 @@ func backupCLI(args []string) (string, error) {
 		if len(args) != 2 || (!strings.HasSuffix(args[1], ".tar.gz.enc") && !strings.HasSuffix(args[1], ".dump.enc")) {
 			return "", errors.New("select an encrypted rollback archive or dump")
 		}
-		pass, err := readBackupPassphrase()
+		keyFile := os.Getenv("SURENA_BACKUP_PASSWORD_FILE")
+		if keyFile == "" { keyFile = backupPassphrasePath }
+		pass, err := readBackupPassphraseFile(keyFile)
 		if err != nil { return "", err }
 		if args[0] == "--seal-rollback-stream" {
 			return "", publishEncryptedStream(os.Stdin, args[1], pass)
