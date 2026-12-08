@@ -17,6 +17,10 @@ on:
       - 'webpanel/backend/traffic_database.go'
       - 'webpanel/backend/client_lifecycle.go'
       - 'scripts/test-pg-accounting-scale.py'
+      - 'scripts/test-openvpn-final-accounting.py'
+      - 'scripts/enable-openvpn-final-accounting.py'
+      - 'scripts/backup-v2/irangate-backup-v2-import-wrapper'
+      - 'scripts/irangate-openvpn-port-locations'
       - 'scripts/upgrade-surena-master-safe.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -37,6 +41,10 @@ on:
       - 'webpanel/backend/traffic_database.go'
       - 'webpanel/backend/client_lifecycle.go'
       - 'scripts/test-pg-accounting-scale.py'
+      - 'scripts/test-openvpn-final-accounting.py'
+      - 'scripts/enable-openvpn-final-accounting.py'
+      - 'scripts/backup-v2/irangate-backup-v2-import-wrapper'
+      - 'scripts/irangate-openvpn-port-locations'
       - 'scripts/upgrade-surena-master-safe.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -57,6 +65,8 @@ jobs:
           python3 deploy/master/scripts/irangate-local-status-snapshot.py --self-test
           python3 deploy/master/scripts/irangate-pg-usage-tick.py --self-test
           python3 deploy/master/scripts/irangate-pg-sync-clients.py --self-test
+          python3 scripts/test-openvpn-final-accounting.py
+          python3 -m py_compile scripts/enable-openvpn-final-accounting.py
           python3 deploy/master/scripts/irangate-node-usage-sync.py --self-test
           python3 -m py_compile scripts/irangate-openvpn-port-locations
           bash -n node/install-node.sh scripts/upgrade-surena-node-control-safe.sh

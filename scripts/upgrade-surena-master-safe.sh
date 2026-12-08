@@ -103,6 +103,8 @@ if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 -m py_compile "$SRC/scripts/irangate-openvpn-port-locations" "$SRC/deploy/master/scripts/irangate-pg-enforcer.py"
     python3 "$SRC/deploy/master/scripts/irangate-pg-enforcer.py" --self-test
     python3 "$SRC/deploy/master/scripts/irangate-pg-sync-clients.py" --self-test
+    python3 "$SRC/scripts/test-openvpn-final-accounting.py"
+    python3 -m py_compile "$SRC/scripts/enable-openvpn-final-accounting.py"
     python3 -m py_compile "$SRC/deploy/master/scripts/irangate-pg-reset-client.py"
     bash -n "$SRC/scripts/install-wireguard-master.sh"
 fi
@@ -142,7 +144,7 @@ log "Backup and database export: $BACK"
 for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
          irangate-backup-v2-export.py irangate-backup-v2-import.py \
-         irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
+         irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     [[ ! -f "/usr/local/bin/$f" ]] || cp -a "/usr/local/bin/$f" "$BACK/bin/"
 done
@@ -186,6 +188,7 @@ systemctl stop irangate-webpanel
 install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
+install -m 0755 "$SRC/deploy/master/scripts/irangate-openvpn-accounting-hook.py" /usr/local/bin/irangate-openvpn-accounting-hook.py
 for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"

@@ -70,6 +70,7 @@ UNIQUE_DIRECTIVES = {
     "log",
     "log-append",
     "client-connect",
+    "client-disconnect",
     "script-security",
 }
 
@@ -516,6 +517,12 @@ def render_server_config(
         f"openvpn-port-{item['id']}.log"
     )
 
+    accounting = rooted("/var/lib/surena-openvpn-accounting/enabled").is_file()
+    connect_line = f"client-connect {hook_path}"
+    disconnect_line = ""
+    if accounting:
+        connect_line = f'client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect {item["status_file"]} {hook_path}"'
+        disconnect_line = f'client-disconnect "/usr/local/bin/irangate-openvpn-accounting-hook.py disconnect {item["status_file"]}"'
     unique = [
         "",
         "# IRANGATE_OPENVPN_PORT_LOCATION_V1",
@@ -535,7 +542,8 @@ def render_server_config(
         "status-version 3",
         f"log-append {log_path}",
         "script-security 2",
-        f"client-connect {hook_path}",
+        connect_line,
+        disconnect_line,
         "",
     ]
 

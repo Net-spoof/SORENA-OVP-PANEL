@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Explicit staging activation. Restarts supported local OpenVPN instances."""
+import argparse
+import grp
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+HOOK="/usr/local/bin/irangate-openvpn-accounting-hook.py"
+SPOOL=Path("/var/lib/surena-openvpn-accounting")
+ROOT=Path("/etc/openvpn")
+def run(*args,**kwargs):
+    return subprocess.run(args,check=True,text=True,**kwargs)
+
+def active_units():
+    listing=run("systemctl","list-units","--type=service","--state=running","--no-legend","--plain",capture_output=True).stdout
+    units=[line.split()[0] for line in listing.splitlines() if line.strip()]
+    return sorted(x for x in units if re.fullmatch(r"openvpn@server(?:-[a-zA-Z0-9-]+)?\.service",x))
+
+def plan(conf):
+    if not conf.is_file() or conf.is_symlink():
+        raise RuntimeError(f"Unsupported configuration: {conf}")
+    content=conf.read_text()
+    parsed=[]
+    for line in content.splitlines():
+        fields=shlex.split(line,comments=True) if line.strip() and not line.lstrip().startswith((";","#")) else []
+        parsed.append((line,fields))
+    def one(name):
+        rows=[fields[1:] for _,fields in parsed if fields and fields[0]==name]
+        if len(rows)>1: raise RuntimeError(f"Duplicate {name}: {conf}")
+        return rows[0] if rows else []
+    status=one("status")
+    if not status: raise RuntimeError(f"Missing status directive: {conf}")
+    path=Path(status[0])
+    if not path.is_absolute(): path=ROOT/path
+    path=path.resolve()
+    if path.parent!=ROOT or not re.fullmatch(r"openvpn-status(?:-[A-Za-z0-9-]+)?\.log",path.name):
+        raise RuntimeError(f"Unsupported status file: {path}")
+    if one("user") not in ([],["nobody"]) or one("group") not in ([],["nogroup"]):
+        raise RuntimeError("This staging helper supports nobody:nogroup only")
+    management=one("management")
+    if len(management)<2 or management[0] not in ("127.0.0.1","localhost"):
+        raise RuntimeError(f"Unsupported management socket: {conf}")
+    port=int(management[1])
+    if not 1<=port<=65535: raise RuntimeError("Invalid management port")
+    original=one("client-connect")
+    disconnect=one("client-disconnect")
+    if original and len(original)==1 and original[0].startswith(HOOK+" connect "):
+        original=[shlex.split(original[0])[-1]]
+    if len(original)>1 or (original and original[0]!="-" and (not original[0].startswith("/etc/openvpn/") or not Path(original[0]).is_file())):
+        raise RuntimeError(f"Unsupported existing connect hook: {conf}")
+    if disconnect and disconnect!=[f"{HOOK} disconnect {path}"]:
+        raise RuntimeError(f"Existing custom disconnect hook requires manual integration: {conf}")
+    guard=original[0] if original else "-"
+    lines=[line for line,fields in parsed if not fields or fields[0] not in ("client-connect","client-disconnect","status-version","script-security")]
+    lines += ["","status-version 3","script-security 2",f'client-connect "{HOOK} connect {path} {guard}"',f'client-disconnect "{HOOK} disconnect {path}"',""]
+    return "\n".join(lines),f"management:{port}",str(path)
+
+def replace_file(path,content):
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".surena-accounting-")
+    try:
+        with os.fdopen(fd,"w") as out:
+            os.fchmod(out.fileno(),0o600)
+            out.write(content);out.flush();os.fsync(out.fileno())
+        os.replace(tmp,path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--apply",action="store_true")
+    args=ap.parse_args()
+    if os.geteuid()!=0: raise SystemExit("Root required")
+    if not Path(HOOK).is_file(): raise SystemExit("Install the updated master first")
+    for version in range(2,7):
+        if not Path(f"/opt/irangate/traffic/pg_usage_accounting_v{version}.marker").is_file():
+            raise SystemExit(f"Accounting migration v{version} incomplete; refuse activation")
+    units=active_units()
+    if not units: raise SystemExit("No supported running OpenVPN service found")
+    plans=[]
+    mapping={}
+    for unit in units:
+        conf=ROOT/(unit.split("@",1)[1].removesuffix(".service")+".conf")
+        new,key,status=plan(conf)
+        if key in mapping or status in mapping.values(): raise SystemExit("Duplicate listener identity")
+        mapping[key]=status
+        plans.append((unit,conf,new))
+        print(unit,status,"requires restart" if new!=conf.read_text() else "already configured")
+    if not args.apply:
+        print("Preflight only; no changes made")
+        return
+    backup=Path("/root")/("surena-openvpn-accounting-"+datetime.now().strftime("%Y%m%d-%H%M%S"))
+    backup.mkdir(mode=0o700)
+    for _,conf,_ in plans: shutil.copy2(conf,backup/conf.name)
+    SPOOL.mkdir(mode=0o750,exist_ok=True)
+    gid=grp.getgrnam("nogroup").gr_gid
+    os.chown(SPOOL,0,gid);os.chmod(SPOOL,0o750)
+    for name in ("starts","finals"):
+        directory=SPOOL/name
+        directory.mkdir(exist_ok=True)
+        os.chown(directory,0,gid);os.chmod(directory,0o770)
+    (SPOOL/"done").mkdir(mode=0o700,exist_ok=True)
+    old_map=(SPOOL/"listener-map.json").read_text() if (SPOOL/"listener-map.json").exists() else None
+    prior_enabled=(SPOOL/"enabled").exists()
+    changed=[]
+    try:
+        replace_file(SPOOL/"listener-map.json",json.dumps(mapping))
+        for unit,conf,new in plans:
+            if new==conf.read_text(): continue
+            changed.append((unit,conf))
+            run("systemctl","stop",unit)
+            replace_file(conf,new)
+            run("systemctl","start",unit)
+            run("systemctl","is-active","--quiet",unit)
+        (SPOOL/"enabled").touch(mode=0o600)
+    except BaseException:
+        for unit,conf in reversed(changed):
+            subprocess.run(["systemctl","stop",unit],check=False)
+            shutil.copy2(backup/conf.name,conf)
+            subprocess.run(["systemctl","start",unit],check=False)
+        if old_map is None: (SPOOL/"listener-map.json").unlink(missing_ok=True)
+        else: replace_file(SPOOL/"listener-map.json",old_map)
+        if not prior_enabled: (SPOOL/"enabled").unlink(missing_ok=True)
+        raise
+    print("Final accounting enabled; backup:",backup)
+
+if __name__=="__main__":
+    main()
