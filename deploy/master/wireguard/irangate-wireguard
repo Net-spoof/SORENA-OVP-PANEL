@@ -524,18 +524,74 @@ def iso(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
 
 
-def snapshot(state, publish=True):
-    transfer, handshakes, endpoints = capture(state)
+def read_eligibility():
     try:
-        allowed = database_eligibility()
+        return database_eligibility()
     except Exception:
-        # Missing DB must not turn the new VPN into an unmetered tunnel.
-        allowed = {}
         print("WireGuard: quota database unavailable; removing active peers", file=sys.stderr)
+        return {}
+
+
+def admission_plan(candidates, allowed):
+    """Allocate remaining account slots across ALL WireGuard listeners.
+    Prefer existing handshakes; idle peers may compete for a free slot until
+    the next poll. The next poll detaches all excess peers, not just one port.
+    candidates: (client, location, handshake), already eligibility-filtered.
+    """
+    by_name = {}
+    for name, location, hs in candidates:
+        by_name.setdefault(name, []).append((location, hs))
+    admitted = set()
+    for name, entries in by_name.items():
+        permitted, maximum, other = allowed.get(name, (False, 1, 0))
+        if not permitted:
+            continue
+        slots = max(0, max(1, maximum) - other)
+        active = sorted((loc for loc, hs in entries if hs), key=lambda loc: (loc is not None, loc or ""))
+        for loc in active[:slots]:
+            admitted.add((name, loc))
+        if len(active) < slots:
+            admitted.update((name, loc) for loc, hs in entries if not hs)
+    return admitted
+
+
+def snapshot_all(root):
+    allowed = read_eligibility()
+    samples, candidates = {}, []
+    now = time.time()
+
+    def collect(state):
+        sample = capture(state)
+        samples[LOCATION] = sample
+        if not iface_identity() or not state.get("enabled", True):
+            return
+        for name, peer in state["peers"].items():
+            if not eligible(name, peer, allowed):
+                continue
+            hs = int((sample[1].get(peer["public"]) or [0])[0])
+            candidates.append((name, LOCATION, hs if 0 < hs <= now and now-hs <= FRESH else 0))
+
+    collect(root)
+    for ident in sorted(root.get("locations", {})):
+        with location_context(root, ident) as child:
+            collect(child)
+    admitted = admission_plan(candidates, allowed)
+    rows = snapshot(root, publish=False, sample=samples[None], allowed=allowed, admitted=admitted)
+    for ident in sorted(root.get("locations", {})):
+        with location_context(root, ident) as child:
+            rows.extend(snapshot(child, publish=False, sample=samples[ident], allowed=allowed, admitted=admitted))
+    atomic(STATS, rows, 0o644)
+    return rows
+
+
+def snapshot(state, publish=True, sample=None, allowed=None, admitted=None):
+    transfer, handshakes, endpoints = capture(state) if sample is None else sample
+    if allowed is None:
+        allowed = read_eligibility()
     up = bool(iface_identity()) and state.get("enabled", True)
     for name, p in state["peers"].items():
         present = p["public"] in transfer
-        permitted = up and eligible(name, p, allowed)
+        permitted = up and eligible(name, p, allowed) and (admitted is None or (name, LOCATION) in admitted)
         if present and not permitted:
             detach(state, p)
             handshakes.pop(p["public"], None)
@@ -548,7 +604,7 @@ def snapshot(state, publish=True):
         if not metadata_selected(name, p):
             continue
         hs = int((handshakes.get(p["public"]) or [0])[0])
-        online = up and eligible(name, p, allowed) and 0 < hs <= now and now-hs <= FRESH
+        online = up and eligible(name, p, allowed) and (admitted is None or (name, LOCATION) in admitted) and 0 < hs <= now and now-hs <= FRESH
         row = dict(client_name=name, source_id="wireguard", node_id="wireguard" if LOCATION is None else "wireguard-" + LOCATION,
                    node_name="Master WireGuard" if LOCATION is None else state["name"], session_id=credential_epoch(p),
                    current_received=p["rx"], current_sent=p["tx"],
@@ -794,11 +850,7 @@ def main():
             if errors:
                 raise RuntimeError("Unable to stop all WireGuard interfaces")
         elif action == "snapshot":
-            rows = snapshot(state, publish=False)
-            for ident in sorted(state.get("locations", {})):
-                with location_context(state, ident) as child:
-                    rows.extend(snapshot(child, publish=False))
-            atomic(STATS, rows, 0o644)
+            snapshot_all(state)
         elif action == "host":
             state["host"] = validate_host(values[0])
             save(state)

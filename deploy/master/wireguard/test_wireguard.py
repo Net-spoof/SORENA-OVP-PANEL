@@ -159,6 +159,14 @@ with tempfile.TemporaryDirectory() as d:
             with patch.object(wg,"database_eligibility",return_value={name:(True,2,0)}):
                 rows = wg.snapshot(child,publish=False)
                 assert rows[0]["current_received"] == saved["rx"] and not rows[0]["connected"]
+    # Shared connection budget: OpenVPN/IKEv2/remote sessions use slots first.
+    candidates = [(name,None,100),(name,"turkey",101),(name,"finland",102)]
+    assert wg.admission_plan(candidates,{name:(True,1,0)}) == {(name,None)}
+    assert wg.admission_plan(candidates,{name:(True,2,1)}) == {(name,None)}
+    assert wg.admission_plan(candidates,{name:(True,2,2)}) == set()
+    assert wg.admission_plan(candidates,{name:(False,5,0)}) == set()
+    assert wg.admission_plan([(name,None,0),(name,"turkey",101)],{name:(True,1,0)}) == {(name,"turkey")}
+    assert wg.admission_plan([(name,None,0),(name,"turkey",0)],{name:(True,1,0)}) == {(name,None),(name,"turkey")}
     # Create-time DNS and MTU must be validated before starting a listener.
     with patch.object(wg,"iface_identity",return_value="boot:20"), patch.object(wg,"validate_route_overlap"), patch.object(wg,"run") as command, patch.object(wg,"keypair",return_value=("secret","public")), patch.object(wg,"start") as start:
         command.return_value.stdout = ""
