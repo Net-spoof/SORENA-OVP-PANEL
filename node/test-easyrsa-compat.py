@@ -137,15 +137,16 @@ with tempfile.TemporaryDirectory() as d:
         scope["align_destination_listener"](unpacked)
     compat.prepare(base,incoming,force=True,safety=safety)
     scope["replace_path"](incoming,pki,True)
+    compat.prepare(base,pki,force=True,safety=safety)
     assert snapshot(pki)==snapshot(old_pki)
     assert hashlib.sha256(archive.read_bytes()).hexdigest()==archive_hash
     create("archive-restored")
     assert (pki/"private/existing.key").read_bytes()==(old_pki/"private/existing.key").read_bytes()
     print("NODE_ENCRYPTED_BACKUP_RESTORE_PASS real archive, checksum, normalization, preserved PKI and new profile")
     try:
-        compat.validate_probe_config(b"[ CA_default ]\ndir = /etc/openvpn/easy-rsa/pki\n")
+        compat.safe_probe_config("[ CA_default ]\ndir = /etc/openvpn/easy-rsa/pki\n")
         raise AssertionError("unsafe CA directory accepted")
     except RuntimeError: pass
-    assert "PRIVATE KEY" not in compat.diagnostic("-----BEGIN PRIVATE KEY-----\nsecret")
+    assert "PRIVATE KEY" not in compat.diagnose("sign-req","-----BEGIN PRIVATE KEY-----\nsecret",1)
 
 print("NODE_EASYRSA_COMPAT_REAL_PASS: issuance, imported config, preserved CA/keys/index, repeatability")
