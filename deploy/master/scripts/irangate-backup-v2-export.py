@@ -394,6 +394,26 @@ def copy_final_accounting_spool(stage):
     return True
 
 
+def copy_quarantine_evidence(stage, source=None):
+    """Copy immutable, non-billable evidence outside the live tick lock."""
+    import irangate_local_snapshot as journal
+    source=(source or journal.FINAL_SPOOL)/"starts"
+    target=stage/"config/openvpn-final-accounting/starts"
+    if not source.is_dir() or not target.is_dir():
+        return
+    for path in source.iterdir():
+        if path.name!="unmatched-overflow.state" and not re.fullmatch(r"unmatched-[0-9a-f]{32}\.event",path.name):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Unsafe OpenVPN quarantine evidence entry")
+        if path.stat().st_size>65536:
+            raise RuntimeError("Oversized OpenVPN quarantine evidence entry")
+        # Atomic publication makes each source complete, even while new
+        # events are added. Manual removal must be coordinated with backup.
+        shutil.copy2(path,target/path.name)
+        (target/path.name).chmod(0o600)
+
+
 def copy_runtime_extras(stage: Path) -> int:
     root = stage / "extras" / "runtime"
     root.mkdir(
@@ -1357,6 +1377,7 @@ def main() -> int:
             run_pg_dump(stage,snapshot)
         components.append("postgres")
         if final_present:
+            copy_quarantine_evidence(stage)
             components.append("openvpn-final-accounting")
         if traffic_present:
             components.append("traffic-state")

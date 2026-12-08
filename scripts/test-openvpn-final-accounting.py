@@ -75,13 +75,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert list((hook.SPOOL/"starts").glob("unmatched-*.event"))
     unknown=dict(env,common_name="out-of-order")
     assert hook.record_disconnect(listener,unknown) is None
-    hook.QUARANTINE_LIMIT=2
+    hook.QUARANTINE_WARNING_THRESHOLD=2
     before=list((hook.SPOOL/"starts").glob("unmatched-*.event"))
     assert len(before)==2
-    for _ in range(3):
-        assert hook.record_disconnect(listener,unknown) is None
+    # Exceed the old cap; the hot path must not enumerate the directory.
+    from unittest.mock import patch
+    import contextlib,io
+    started=time.monotonic()
+    with contextlib.redirect_stderr(io.StringIO()),patch.object(Path,"glob",side_effect=AssertionError("hot path scanned directory")),patch.object(hook.os,"scandir",side_effect=AssertionError("hot path scanned directory")):
+        for n in range(4098):
+            event=dict(unknown,bytes_received=str(n),bytes_sent="7")
+            assert hook.record_disconnect(listener,event) is None
+    elapsed=time.monotonic()-started
     status=hook.quarantine_status()
-    assert status["retained"]==2 and status["overflow"]==3
+    assert status["retained"]==4100 and status["legacy_overflow"]==0 and status["warning"]
     assert not (hook.SPOOL/"finals"/(fourth["token"]+".json")).exists()
     assert all(path.exists() for path in before)
+    events=[json.loads(path.read_text()) for path in (hook.SPOOL/"starts").glob("unmatched-*.event") if path not in before]
+    assert len(events)==4098
+    assert {int(event["bytes_received"]) for event in events}==set(range(4098))
+    assert all(event["bytes_sent"]=="7" for event in events)
+    # The legacy overflow count is retained as an explicit historical loss.
+    (hook.SPOOL/"starts"/"unmatched-overflow.state").write_text('{"count":3}')
+    assert hook.quarantine_status()["legacy_overflow"]==3
+    print("OpenVPN quarantine retained 4098 additional complete records in %.2fs" % elapsed)
 print("OpenVPN durable connect/final counter regression PASS")

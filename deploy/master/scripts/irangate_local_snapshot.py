@@ -281,6 +281,18 @@ def prune_acknowledged_if_due():
     except FileNotFoundError:
         pass
     count=prune_acknowledged()
+    # A periodic, read-only scan outside the hook's journal lock. The
+    # accounting tick must never fail simply because monitoring failed.
+    try:
+        import subprocess
+        result=subprocess.run(
+            ["/usr/local/bin/irangate-openvpn-accounting-hook.py","--quarantine-status"],
+            capture_output=True,text=True,timeout=5,check=True)
+        status=json.loads(result.stdout)
+        if status.get("warning"):
+            print("SURENA_OPENVPN_QUARANTINE_REVIEW_REQUIRED",json.dumps(status,separators=(",",":")))
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        print("SURENA_OPENVPN_QUARANTINE_MONITOR_FAILED",type(exc).__name__)
     marker.touch(mode=0o600,exist_ok=True)
     return count
 

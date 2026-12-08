@@ -16,7 +16,7 @@ from datetime import datetime,timezone
 from pathlib import Path
 
 SPOOL=Path("/var/lib/surena-openvpn-accounting")
-QUARANTINE_LIMIT=4096
+QUARANTINE_WARNING_THRESHOLD=4096
 
 def atomic_file(path,data,exclusive=False):
     path=Path(path)
@@ -64,26 +64,11 @@ def quarantine_disconnect(listener,env,reason):
     event={k:env.get(k) for k in ("common_name","time_unix","ifconfig_pool_remote_ip",
            "trusted_ip","trusted_ip6","trusted_port","bytes_received","bytes_sent")}
     event.update(listener=str(listener),reason=reason,received_ns=time.time_ns())
+    # No directory enumeration on the connect/disconnect hot path.
+    # Every uncertain record, including records past the warning threshold,
+    # keeps the original counters. Never silently replace data with a count.
     directory=SPOOL/"starts"
-    # Preserve existing evidence until reviewed. When the bounded spool
-    # is full, count overflow explicitly rather than silently billing it.
-    count=0
-    for path in directory.glob("unmatched-*.event"):
-        count+=1
-        if count>=QUARANTINE_LIMIT:
-            break
-    if count<QUARANTINE_LIMIT:
-        atomic_file(directory/("unmatched-"+uuid.uuid4().hex+".event"),event,exclusive=True)
-    else:
-        state=directory/"unmatched-overflow.state"
-        try:
-            overflow=json.loads(state.read_text())
-        except FileNotFoundError:
-            overflow={"count":0,"first_ns":time.time_ns()}
-        overflow["count"]=min(int(overflow["count"])+1,2**63-1)
-        overflow["last_ns"]=time.time_ns()
-        atomic_file(state,overflow)
-        print("SURENA_OPENVPN_QUARANTINE_CAPACITY_EXCEEDED", "retained="+str(count), "overflow="+str(overflow["count"]),file=sys.stderr)
+    atomic_file(directory/("unmatched-"+uuid.uuid4().hex+".event"),event,exclusive=True)
     print("SURENA_OPENVPN_DISCONNECT_QUARANTINED",reason,file=sys.stderr)
     return None
 
@@ -194,16 +179,33 @@ def _record_disconnect(listener,env):
     return row
 
 def quarantine_status():
-    with journal_lock():
-        events=list((SPOOL/"starts").glob("unmatched-*.event"))
-        state=SPOOL/"starts"/"unmatched-overflow.state"
-        try:
-            overflow=json.loads(state.read_text())
-        except FileNotFoundError:
-            overflow={"count":0}
-        return {"retained":len(events),"capacity":QUARANTINE_LIMIT,
-                "oldest_mtime":min((p.stat().st_mtime for p in events),default=None),
-                "overflow":int(overflow["count"])}
+    # Evidence is immutable after atomic publication. Monitoring need not
+    # take the session lock or block a connect/disconnect callback.
+    count=0
+    oldest=None
+    directory=SPOOL/"starts"
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not re.fullmatch(r"unmatched-[0-9a-f]{32}\.event",entry.name):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                mtime=entry.stat(follow_symlinks=False).st_mtime
+                count+=1
+                oldest=mtime if oldest is None else min(oldest,mtime)
+            except FileNotFoundError:
+                continue
+    try:
+        legacy=json.loads((directory/"unmatched-overflow.state").read_text())
+    except FileNotFoundError:
+        legacy={"count":0}
+    fs=os.statvfs(directory)
+    return {"retained":count,"warning_threshold":QUARANTINE_WARNING_THRESHOLD,
+            "oldest_mtime":oldest,"legacy_overflow":int(legacy["count"]),
+            "free_bytes":fs.f_bavail*fs.f_frsize,"free_inodes":fs.f_favail,
+            "warning":count>=QUARANTINE_WARNING_THRESHOLD or fs.f_favail<1024 or
+                       fs.f_bavail*fs.f_frsize<256*1024*1024 or int(legacy["count"])>0}
 
 
 def main():

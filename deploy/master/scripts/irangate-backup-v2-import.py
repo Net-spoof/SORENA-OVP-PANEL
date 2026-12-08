@@ -2747,6 +2747,21 @@ def validate_final_accounting_archive(root):
             fail("OpenVPN journal configuration incomplete")
     if not (source/"starts").is_dir() or not (source/"finals").is_dir():
         fail("OpenVPN journal directories missing")
+    for path in (source/"starts").iterdir():
+        if path.name=="unmatched-overflow.state" or re.fullmatch(r"unmatched-[0-9a-f]{32}\.event",path.name):
+            if not path.is_file() or path.stat().st_size>65536:
+                fail("Invalid OpenVPN quarantine evidence")
+            try:
+                evidence=json.loads(path.read_text())
+                if not isinstance(evidence,dict):
+                    raise ValueError("not an object")
+                if path.name.endswith(".event"):
+                    if not isinstance(evidence.get("received_ns"),int) or not isinstance(evidence.get("reason"),str):
+                        raise ValueError("invalid event")
+                elif not isinstance(evidence.get("count"),int) or evidence["count"]<0:
+                    raise ValueError("invalid legacy overflow")
+            except (ValueError,OSError):
+                fail("Invalid OpenVPN quarantine evidence")
     prior=journal.FINAL_SPOOL
     try:
         journal.FINAL_SPOOL=source
@@ -2775,8 +2790,9 @@ def restore_final_accounting_spool(root):
     for name in ("starts","finals"):
         directory=target/name
         os.chown(directory,0,gid);directory.chmod(0o770)
-        for path in directory.glob("*.json"):
-            os.chown(path,uid,gid);path.chmod(0o600)
+        for path in directory.iterdir():
+            if path.is_file():
+                os.chown(path,uid,gid);path.chmod(0o600)
     for name in ("enabled","listener-map.json"):
         path=target/name
         os.chown(path,0,0);path.chmod(0o600)
