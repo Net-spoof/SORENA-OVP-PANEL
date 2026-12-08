@@ -202,6 +202,14 @@ def process_node_clients(state, node_id, node_name, clients, now_iso, now_ts):
             "connected_since": first.get("connected_since", ""),
             "last_seen": now_iso, "last_connection": now_iso,
             "last_updated": now_iso, "last_updated_ts": now_ts,
+            # Preserve individual live sessions separately from the one
+            # cumulative accounting row per node/account.
+            "node_sessions": list({stable_session_id(row): {
+                "session_id": "node@" + stable_session_id(row),
+                "real_address": row.get("real_address") or "",
+                "virtual_ip": row.get("virtual_ip") or row.get("virtual_address") or "",
+                "connected_since": row.get("connected_since") or "",
+            } for row in rows}.values()),
         })
         print(node_id, name, "+", delta_rx + delta_tx, "total=", combined)
     return output
@@ -255,6 +263,8 @@ def self_test():
     assert c[0]["total_bytes"] == 11_120_000_030
     d = process_node_clients(state, "tr", "Turkey", [row(30, 12, since="1001"), row(40, 13, since="1002", vip="10.8.0.3")], now, 4)
     assert d[0]["total_bytes"] == 11_120_000_070
+    assert len(d[0]["node_sessions"]) == 2
+    assert len({x["session_id"] for x in d[0]["node_sessions"]}) == 2
     assert process_node_clients(state, "tr", "Turkey", [row(30, 12, since="1001"), row(40, 13, since="1002", vip="10.8.0.3")], now, 5)[0]["total_bytes"] == 11_120_000_070
     legacy = {"last": {"fi:alice": {"rx": 0, "tx": 11_000_000_000}},
               "totals": {"fi:alice": {"rx": 0, "tx": 15_000_000_000}}}

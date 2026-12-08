@@ -182,6 +182,23 @@ def session_of(x):
     return "|".join(parts)
 
 
+def active_presence_rows(source, row, fallback_session):
+    if source in ("local","ikev2","wireguard") or "node_sessions" not in row:
+        return [(fallback_session, pick(row,"real_address","remote_address"),
+                 pick(row,"virtual_ip","virtual_address"),
+                 parse_time(pick(row,"connected_since","last_connection")))]
+    entries = row["node_sessions"]
+    if not isinstance(entries,list):
+        raise ValueError("Invalid node presence list")
+    result = {}
+    for item in entries:
+        sid = item.get("session_id","") if isinstance(item,dict) else ""
+        if not isinstance(sid,str) or not sid.startswith("node@") or len(sid)!=29 or any(c not in "0123456789abcdef" for c in sid[5:]):
+            raise ValueError("Invalid node presence identity")
+        result[sid] = (sid,item.get("real_address"),item.get("virtual_ip"),parse_time(item.get("connected_since")))
+    return list(result.values())
+
+
 def peer_ip(address):
     """Normalize a remote peer address without its ephemeral NAT port."""
     from ipaddress import ip_address
@@ -364,6 +381,10 @@ def self_test_accounting_identity():
     assert counter_mode("local") == "session"
     assert counter_mode("ikev2") == "session"
     assert counter_mode("turkey") == "cumulative"
+    node_row = {"node_sessions":[{"session_id":"node@"+"a"*24},{"session_id":"node@"+"b"*24}]}
+    assert len(active_presence_rows("turkey",node_row,"fallback")) == 2
+    assert len(active_presence_rows("turkey",{"node_sessions":node_row["node_sessions"]*2},"fallback")) == 2
+    assert len(active_presence_rows("wireguard",{},"wireguard@"+"a"*32)) == 1
     key_a = counter_epoch_key("local", local_a, "a")
     key_b = counter_epoch_key("local", local_b, "b")
     assert key_a != key_b, (key_a, key_b)
@@ -608,7 +629,7 @@ with conn.cursor() as cur:
 
         processed += 1
         if connected:
-            active_count += 1
+            active_count += len(active_presence_rows(source,x,session))
 
         cur.execute("""
             INSERT INTO clients (client_name, display_name, updated_at)
@@ -824,25 +845,26 @@ with conn.cursor() as cur:
         ))
 
         if connected:
-            cur.execute("""
-                INSERT INTO active_sessions (
-                    source_id, client_name, session_fingerprint,
-                    real_address, virtual_ip, connected_since, last_seen
-                )
-                VALUES (%s,%s,%s,%s,%s,%s,now())
-                ON CONFLICT (source_id, client_name, session_fingerprint) DO UPDATE SET
-                    real_address = EXCLUDED.real_address,
-                    virtual_ip = EXCLUDED.virtual_ip,
-                    connected_since = COALESCE(active_sessions.connected_since, EXCLUDED.connected_since),
-                    last_seen = now()
-            """, (
-                source,
-                name,
-                session,
-                real_address,
-                virtual_ip,
-                connected_since,
-            ))
+            for presence_id, presence_remote, presence_vip, presence_since in active_presence_rows(source,x,session):
+                cur.execute("""
+                    INSERT INTO active_sessions (
+                        source_id, client_name, session_fingerprint,
+                        real_address, virtual_ip, connected_since, last_seen
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,now())
+                    ON CONFLICT (source_id, client_name, session_fingerprint) DO UPDATE SET
+                        real_address = EXCLUDED.real_address,
+                        virtual_ip = EXCLUDED.virtual_ip,
+                        connected_since = COALESCE(active_sessions.connected_since, EXCLUDED.connected_since),
+                        last_seen = now()
+                """, (
+                    source,
+                    name,
+                    presence_id,
+                    presence_remote,
+                    presence_vip,
+                    presence_since,
+                ))
         else:
             cur.execute("""
                 DELETE FROM active_sessions
