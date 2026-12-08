@@ -119,64 +119,54 @@ def systemctl_is_active(unit: str) -> bool:
 
 
 @contextmanager
-def paused_sync_pipeline():
-    active_timers = [
-        unit
-        for unit in TIMER_UNITS
-        if systemctl_is_active(unit)
-    ]
+def live_accounting_checkpoint(stage):
+    """Export a stable DB view and durable counters without stopping services.
 
-    log("pausing sync/enforcement timers")
-    wg_unit = "irangate-wireguard.service"
-    wg_active = systemctl_is_active(wg_unit)
-
-    try:
-        if wg_active:
-            subprocess.run(["systemctl", "stop", wg_unit], check=True)
-        for unit in active_timers:
-            subprocess.run(
-                [
-                    "systemctl",
-                    "stop",
-                    unit,
-                ],
-                check=True,
-            )
-
-        for unit in SERVICE_UNITS:
-            subprocess.run(
-                [
-                    "systemctl",
-                    "stop",
-                    unit,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-
-        if wg_active or Path("/var/lib/surena-openvpn-accounting/enabled").is_file():
-            subprocess.run(["/usr/local/bin/irangate-local-status-snapshot.py"], check=True)
-            subprocess.run(["/usr/local/bin/irangate-pg-usage-tick.py", "--apply"], check=True)
-        yield
-
-    finally:
-        log("resuming sync/enforcement timers")
-
-        for unit in active_timers:
-            subprocess.run(
-                [
-                    "systemctl",
-                    "start",
-                    unit,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-
-        if wg_active:
-            subprocess.run(["systemctl", "start", wg_unit], check=True)
+    The usage tick's filesystem lock excludes concurrent counter commits
+    only during the small checkpoint. PostgreSQL MVCC keeps the exported
+    snapshot stable while normal ticks/enforcement continue during pg_dump,
+    remote downloads and compression.
+    """
+    import psycopg2
+    db=read_env_file(DB_ENV_FILE)
+    # No systemctl stop/restart: the WG unit BindsTo the accounting timer.
+    if systemctl_is_active("irangate-wireguard.service") or Path("/var/lib/surena-openvpn-accounting/enabled").is_file():
+        subprocess.run(["/usr/local/bin/irangate-local-status-snapshot.py"],check=True,timeout=25)
+        subprocess.run(["/usr/local/bin/irangate-pg-usage-tick.py","--apply"],check=True,timeout=60)
+    with psycopg2.connect(db["IRANGATE_DB_DSN"],connect_timeout=5) as conn:
+        conn.set_session(isolation_level="REPEATABLE READ",readonly=True)
+        with Path("/run/lock/irangate-pg-usage-tick.lock").open("a") as lock:
+            deadline=time.monotonic()+15
+            while True:
+                try:
+                    fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError("Accounting checkpoint busy; retry backup")
+                    time.sleep(.1)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL statement_timeout='5s'")
+                    cur.execute("SELECT pg_export_snapshot()")
+                    snapshot=cur.fetchone()[0]
+                wg_state=Path("/etc/irangate/wireguard-master.json")
+                if wg_state.is_file():
+                    with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
+                        # Refuse contention rather than holding the tick lock
+                        # while waiting on a long configuration operation.
+                        fcntl.flock(wg_lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        dst=stage/"config/wireguard-master.json"
+                        copy_optional(wg_state,dst)
+                        dst.chmod(0o600)
+                # The final journal is copied before acknowledging any more
+                # events; the snapshot may include an event already committed
+                # but not yet removed. Its stable token makes replay safe.
+                final_present=copy_final_accounting_spool(stage)
+                traffic_present=copy_traffic_state(stage)
+            finally:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+        yield snapshot,final_present,traffic_present
 
 
 def copy_optional(
@@ -998,7 +988,7 @@ def export_remote_node_snapshots(
 
     return index["summary"]
 
-def run_pg_dump(stage: Path) -> None:
+def run_pg_dump(stage: Path, snapshot: str | None = None) -> None:
     db = read_env_file(DB_ENV_FILE)
 
     required = [
@@ -1055,6 +1045,8 @@ def run_pg_dump(stage: Path) -> None:
         str(dump_path),
     ]
 
+    if snapshot:
+        command.extend(["--snapshot",snapshot])
     # Keep all essential PostgreSQL client/accounting state. Omit only
     # historical audit/events and ephemeral sessions in compact mode.
     # --exclude-table-data retains the table definitions for v2 restore.
@@ -1350,193 +1342,184 @@ def main() -> int:
             exist_ok=True,
         )
 
-        with paused_sync_pipeline():
+        with live_accounting_checkpoint(stage) as (snapshot,final_present,traffic_present):
+            run_pg_dump(stage,snapshot)
+        components.append("postgres")
+        if final_present:
+            components.append("openvpn-final-accounting")
+        if traffic_present:
+            components.append("traffic-state")
 
-            run_pg_dump(stage)
+        # All subsequent work is outside the database snapshot and tick lock.
 
+        if copy_optional(
+            Path(
+                "/opt/irangate/database/clients"
+            ),
+            (
+                stage
+                / "runtime"
+                / "database"
+                / "clients"
+            ),
+        ):
             components.append(
-                "postgres"
+                "client-json"
             )
 
-            if copy_optional(
-                Path(
-                    "/opt/irangate/database/clients"
+        for name in (
+            "settings.json",
+            "cron.json",
+        ):
+            copy_optional(
+                (
+                    Path(
+                        "/opt/irangate/database"
+                    )
+                    / name
                 ),
                 (
                     stage
                     / "runtime"
                     / "database"
-                    / "clients"
+                    / name
                 ),
-            ):
-                components.append(
-                    "client-json"
-                )
+            )
 
-            for name in (
-                "settings.json",
-                "cron.json",
-            ):
-                copy_optional(
-                    (
-                        Path(
-                            "/opt/irangate/database"
-                        )
-                        / name
-                    ),
-                    (
-                        stage
-                        / "runtime"
-                        / "database"
-                        / name
-                    ),
-                )
+        webpanel_dst = (
+            stage
+            / "runtime"
+            / "webpanel"
+        )
 
-            webpanel_dst = (
+        for name in (
+            "nodes.json",
+            "admin.json",
+            "delegated_admins.json",
+            "telegram.json",
+            # Keep the Telegram notification credentials and backup
+            # schedule together with the rest of the panel state.
+            "telegram_config.json",
+            "telegram_backup_schedule.json",
+            "server.json",
+            "subscriptions.json",
+            "users.json",
+            "roles.json",
+        ):
+            copy_optional(
+                (
+                    Path(
+                        "/opt/irangate/webpanel"
+                    )
+                    / name
+                ),
+                webpanel_dst / name,
+            )
+
+        copy_optional(
+            Path(
+                "/opt/irangate/webpanel/templates"
+            ),
+            webpanel_dst / "templates",
+        )
+
+        components.append(
+            "webpanel-runtime"
+        )
+
+        copy_optional(
+            Path(
+                "/opt/irangate/server_config.json"
+            ),
+            (
                 stage
                 / "runtime"
-                / "webpanel"
-            )
+                / "server_config.json"
+            ),
+        )
 
-            for name in (
-                "nodes.json",
-                "admin.json",
-                "delegated_admins.json",
-                "telegram.json",
-                # Keep the Telegram notification credentials and backup
-                # schedule together with the rest of the panel state.
-                "telegram_config.json",
-                "telegram_backup_schedule.json",
-                "server.json",
-                "subscriptions.json",
-                "users.json",
-                "roles.json",
-            ):
-                copy_optional(
-                    (
-                        Path(
-                            "/opt/irangate/webpanel"
-                        )
-                        / name
-                    ),
-                    webpanel_dst / name,
-                )
+        copy_optional(
+            Path(
+                "/opt/irangate/logs/revocations.json"
+            ),
+            (
+                stage
+                / "runtime"
+                / "logs"
+                / "revocations.json"
+            ),
+        )
 
-            copy_optional(
-                Path(
-                    "/opt/irangate/webpanel/templates"
-                ),
-                webpanel_dst / "templates",
-            )
+        copy_optional(
+            Path(
+                "/opt/irangate/clients"
+            ),
+            (
+                stage
+                / "runtime"
+                / "generated-clients"
+            ),
+        )
 
+        copy_optional(
+            Path(
+                "/etc/irangate/traffic_config.json"
+            ),
+            (
+                stage
+                / "config"
+                / "traffic_config.json"
+            ),
+        )
+
+        copy_optional(
+            Path(
+                "/etc/irangate/webpanel.env"
+            ),
+            (
+                stage
+                / "config"
+                / "webpanel.env"
+            ),
+        )
+
+        components.append(
+            "panel-config"
+        )
+
+        if copy_openvpn_state(stage):
             components.append(
-                "webpanel-runtime"
+                "openvpn-runtime-pki"
             )
 
-            copy_optional(
-                Path(
-                    "/opt/irangate/server_config.json"
-                ),
-                (
-                    stage
-                    / "runtime"
-                    / "server_config.json"
-                ),
-            )
+        node_snapshot_summary = (
+            export_remote_node_snapshots(stage)
+        )
+        components.append(
+            "node-snapshots"
+        )
 
-            copy_optional(
-                Path(
-                    "/opt/irangate/logs/revocations.json"
-                ),
-                (
-                    stage
-                    / "runtime"
-                    / "logs"
-                    / "revocations.json"
-                ),
-            )
-
-            copy_optional(
-                Path(
-                    "/opt/irangate/clients"
-                ),
-                (
-                    stage
-                    / "runtime"
-                    / "generated-clients"
-                ),
-            )
-
-            if copy_traffic_state(stage):
-                components.append(
-                    "traffic-state"
-                )
-
-            copy_optional(
-                Path(
-                    "/etc/irangate/traffic_config.json"
-                ),
-                (
-                    stage
-                    / "config"
-                    / "traffic_config.json"
-                ),
-            )
-
-            copy_optional(
-                Path(
-                    "/etc/irangate/webpanel.env"
-                ),
-                (
-                    stage
-                    / "config"
-                    / "webpanel.env"
-                ),
-            )
-
-            components.append(
-                "panel-config"
-            )
-
-            if copy_openvpn_state(stage):
-                components.append(
-                    "openvpn-runtime-pki"
-                )
-
-            node_snapshot_summary = (
-                export_remote_node_snapshots(stage)
-            )
-            components.append(
-                "node-snapshots"
-            )
-
-            # WG keys and cumulative ledger belong to the same backup as PostgreSQL.
-            wg_state = Path("/etc/irangate/wireguard-master.json")
-            selected_wg = any(json.loads(path.read_text()).get("wireguard_enabled") is True for path in (stage / "runtime/database/clients").glob("*.json"))
-            if selected_wg and not wg_state.is_file():
-                raise RuntimeError("WireGuard users exist but the credential store is missing")
-            if wg_state.is_file():
-                with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
-                    fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)
-                    dst = stage / "config" / "wireguard-master.json"
-                    copy_optional(wg_state, dst)
-                    dst.chmod(0o600)
-                    wg = json.loads(dst.read_text())
-                    for client_path in (stage / "runtime/database/clients").glob("*.json"):
-                        client = json.loads(client_path.read_text())
-                        if client.get("wireguard_enabled") is True:
-                            stores = [wg] if client.get("wireguard_primary", True) else []
-                            for ident in client.get("wireguard_locations") or []:
-                                stores.append(wg.get("locations", {}).get(ident, {}))
-                            if not stores or any(store.get("peers", {}).get(client_path.stem, {}).get("id") != client.get("wireguard_credential_id") for store in stores):
-                                raise RuntimeError("WireGuard credential/metadata mismatch; refusing inconsistent backup")
-                components.append("master-wireguard")
-            if copy_final_accounting_spool(stage):
-                components.append("openvpn-final-accounting")
-            copy_runtime_extras(stage)
-            components.append(
-                "runtime-extras"
-            )
+        # Validate the checkpointed credentials against copied metadata.
+        # A concurrent credential change fails export instead of producing
+        # an archive that cannot safely be restored.
+        dst = stage / "config/wireguard-master.json"
+        selected_wg = any(json.loads(path.read_text()).get("wireguard_enabled") is True for path in (stage / "runtime/database/clients").glob("*.json"))
+        if selected_wg and not dst.is_file():
+            raise RuntimeError("WireGuard users exist but the credential store is missing")
+        if dst.is_file():
+            wg=json.loads(dst.read_text())
+            for client_path in (stage / "runtime/database/clients").glob("*.json"):
+                client=json.loads(client_path.read_text())
+                if client.get("wireguard_enabled") is True:
+                    stores=[wg] if client.get("wireguard_primary",True) else []
+                    stores.extend(wg.get("locations",{}).get(ident,{}) for ident in client.get("wireguard_locations") or [])
+                    if not stores or any(store.get("peers",{}).get(client_path.stem,{}).get("id")!=client.get("wireguard_credential_id") for store in stores):
+                        raise RuntimeError("WireGuard credential/metadata mismatch; retry backup")
+            components.append("master-wireguard")
+        copy_runtime_extras(stage)
+        components.append(
+            "runtime-extras"
+        )
 
         write_manifest(
             stage,
