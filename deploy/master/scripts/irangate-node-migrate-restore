@@ -959,6 +959,8 @@ def main() -> int:
             validate_only=True,
         )
 
+        if validation.get("pki_compatibility") is not True:
+            fail("Upgrade destination node PKI runtime before applying the snapshot")
         if not validation.get("validated_only"):
             fail(
                 "restore endpoint did not validate only"

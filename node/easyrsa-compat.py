@@ -106,6 +106,10 @@ def probe(base,config,script):
         run(cmd+["sign-req","client","surena-probe"],"probe-sign-req",env,root)
         run(["openssl","verify","-purpose","sslclient","-CAfile",pki/"ca.crt",pki/"issued/surena-probe.crt"],"probe-verify",env,root)
         safe=pki/"safessl-easyrsa.cnf"
+        # EasyRSA 3.1.x uses transient config per invocation and exposes a
+        # dedicated command for the optional persistent SafeSSL artifact.
+        if not safe.is_file() and "make-safe-ssl" in script:
+            run(cmd+["make-safe-ssl"],"probe-safe-ssl",env,root)
         if safe.is_file():
             return safe.read_text(),str(pki)
         if "safessl-easyrsa.cnf" in script and "EASYRSA_SAFE_CONF" in script:

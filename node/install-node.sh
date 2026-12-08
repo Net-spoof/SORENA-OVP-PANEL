@@ -1187,6 +1187,7 @@ def main() -> int:
                     {
                         "success": True,
                         "validated_only": True,
+                        "pki_compatibility": True,
                         "format": manifest.get("format"),
                         "created_at": manifest.get("created_at"),
                         "checksum_files": checksum_count,
@@ -2203,6 +2204,9 @@ install_vpn_direct_bypass() {
   )"
 
   local_installer="$repo_root/scripts/install-vpn-direct-bypass.sh"
+  if [ "$NODE_OFFLINE" = 1 ]; then
+    [ -f "$repo_root/deploy/common/usr/local/sbin/irangate-vpn-direct-bypass" ] && [ -f "$repo_root/deploy/common/etc/systemd/system/irangate-vpn-direct-bypass.service" ] || { echo "Offline runtime files missing" >&2; return 1; }
+  fi
 
   if [ -f "$local_installer" ]; then
     bash -n "$local_installer"
