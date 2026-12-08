@@ -66,6 +66,7 @@ UNIQUE_DIRECTIVES = {
     "ifconfig-pool-persist",
     "management",
     "status",
+    "status-version",
     "log",
     "log-append",
     "client-connect",
@@ -531,6 +532,7 @@ def render_server_config(
             f"{item['management_port']}"
         ),
         f"status {item['status_file']} 10",
+        "status-version 3",
         f"log-append {log_path}",
         "script-security 2",
         f"client-connect {hook_path}",

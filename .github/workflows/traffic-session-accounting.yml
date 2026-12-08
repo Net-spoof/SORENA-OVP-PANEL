@@ -52,6 +52,8 @@ jobs:
         run: |
           python3 deploy/master/scripts/irangate-local-status-snapshot.py --self-test
           python3 deploy/master/scripts/irangate-pg-usage-tick.py --self-test
+          python3 deploy/master/scripts/irangate-node-usage-sync.py --self-test
+          python3 -m py_compile scripts/irangate-openvpn-port-locations
       - name: Master WireGuard counter and installer regression
         run: |
           python3 -m py_compile deploy/master/wireguard/irangate-wireguard deploy/master/scripts/irangate-pg-enforcer.py deploy/master/scripts/irangate-pg-reset-client.py deploy/master/scripts/irangate-backup-v2-export.py deploy/master/scripts/irangate-backup-v2-import.py

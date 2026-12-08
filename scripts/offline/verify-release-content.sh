@@ -98,7 +98,7 @@ require_text deploy/master/scripts/irangate-local-status-snapshot.py "echo 'stat
 require_text deploy/master/scripts/irangate-local-status-snapshot.py 'choose_snapshot(read_status_files())'
 require_text deploy/master/scripts/irangate-pg-usage-tick.py 'from irangate_local_snapshot import read_snapshot, session_key, valid_session'
 require_text deploy/master/scripts/irangate-pg-usage-tick.py 'ACCOUNTING_V6_MARKER'
-require_text deploy/master/scripts/irangate-pg-sync-sessions.py 'from irangate_local_snapshot import'
+require_text deploy/master/scripts/irangate-pg-sync-sessions.py 'os.execv(str(tool), [str(tool), "--apply"])'
 require_text deploy/master/systemd/irangate-pg-usage-tick.service 'irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply'
 require_text scripts/repair/surena-migrated-local-baseline.py 'openvpn_session_stats.json'
 require_text scripts/repair/surena-migrated-local-baseline.py 'mod.session_key'

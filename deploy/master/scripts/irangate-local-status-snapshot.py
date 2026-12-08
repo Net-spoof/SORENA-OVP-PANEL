@@ -12,7 +12,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot
+from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND
 
 OUT = SESSION_FILE
 STATUS_PATHS = [
@@ -111,11 +111,26 @@ def parse_status_text(text, captured=None):
     return result
 
 
+def local_port_status_paths(config=Path("/opt/irangate/routing/openvpn-port-locations.json")):
+    if not config.exists():
+        return {}
+    data = json.loads(config.read_text())
+    rows = {}
+    for loc in data["locations"]:
+        ident = str(loc.get("id",""))
+        path = "/etc/openvpn/openvpn-status-port-" + ident + ".log"
+        port = loc.get("management_port")
+        if loc.get("enabled",True) and ident and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in ident) and loc.get("status_file") == path and type(port) is int and 7511 <= port <= 7710:
+            rows[path] = port
+    return rows
+
+
 def read_status_files():
     result = []
     seen_files = set()
     seen_sessions = set()
-    for path in STATUS_PATHS:
+    extra = local_port_status_paths()
+    for path in STATUS_PATHS + list(extra):
         p = Path(path)
         try:
             canonical = str(p.resolve())
@@ -129,7 +144,10 @@ def read_status_files():
             text = p.read_text(errors="replace")
         except OSError:
             continue
-        for client in parse_status_text(text):
+        parsed = parse_status_text(text)
+        if path in extra and any(not valid_session(dict(row,status_file=canonical,schema_version=SCHEMA_VERSION,counter_kind=COUNTER_KIND)) for row in parsed):
+            parsed = read_management(extra[path])
+        for client in parsed:
             key = (
                 client["client_name"], client["real_address"],
                 client["connected_since"], client["virtual_ip"],
@@ -141,10 +159,12 @@ def read_status_files():
     return result
 
 
-def read_management():
+def read_management(port=7505):
     # OpenVPN Management defaults to status v1, which omits per-session
     # identity in some deployments. Force v3 (TSV) for billable counters.
-    cmd = "{ sleep 0.2; echo 'status 3'; sleep 0.2; echo quit; } | nc -w 3 127.0.0.1 7505"
+    if type(port) is not int or not 1 <= port <= 65535:
+        return []
+    cmd = "{ sleep 0.2; echo 'status 3'; sleep 0.2; echo quit; } | nc -w 3 127.0.0.1 " + str(port)
     try:
         result = subprocess.run(
             ["bash", "-lc", cmd], capture_output=True, text=True, timeout=5
@@ -154,7 +174,7 @@ def read_management():
     # Parse only the protocol response, never error text.
     rows = parse_status_text(result.stdout or "")
     for row in rows:
-        row["status_file"] = "management:7505"
+        row["status_file"] = "management:" + str(port)
     return rows
 
 
@@ -281,6 +301,9 @@ END
     assert origin == "management_status3"
     import tempfile
     with tempfile.TemporaryDirectory() as d:
+        config = Path(d) / "locations.json"
+        config.write_text(json.dumps({"locations":[{"id":"turkey","enabled":True,"status_file":"/etc/openvpn/openvpn-status-port-turkey.log","management_port":7511},{"id":"disabled","enabled":False,"status_file":"/etc/openvpn/openvpn-status-port-disabled.log","management_port":7512}]}))
+        assert local_port_status_paths(config) == {"/etc/openvpn/openvpn-status-port-turkey.log":7511}
         path = Path(d) / "sessions.json"
         sample = dict(b[0], status_file="/etc/openvpn/openvpn-status.log")
         payload, rejected = make_payload([sample], stamp)
