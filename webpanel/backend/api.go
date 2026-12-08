@@ -2329,11 +2329,13 @@ func updateNodeHandler(w http.ResponseWriter, r *http.Request) {
 				patch.AgentURL = "local"
 				patch.ID = "local"
 			} else {
-				if patch.ID == "" {
-					patch.ID = nf.Nodes[i].ID
-				}
-				patch.ID = normalizeNodeID(patch.ID)
+				// The node ID is an accounting, ACL and subscription identity.
+				// A display name, country or endpoint edit must never change it.
+				patch.ID = nf.Nodes[i].ID
 				patch.AgentURL = strings.TrimRight(patch.AgentURL, "/")
+				if patch.AgentURL == "" {
+					patch.AgentURL = nf.Nodes[i].AgentURL
+				}
 			}
 
 			if patch.Name == "" {

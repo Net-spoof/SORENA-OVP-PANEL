@@ -207,3 +207,7 @@ Node snapshot workflows support export and restore of relevant service state. Ke
 <div align="center">
   <a href="../README.md">SURENA Home</a> · <a href="https://t.me/NET_SPOOF">Support @NET_SPOOF</a>
 </div>
+
+### EasyRSA compatibility repair (existing nodes)
+
+From a complete authenticated checkout run `sudo bash node/install-node.sh --repair-pki`. This runs an isolated CA/request/sign/verify probe, backs up changed OpenSSL config files and installed helpers, then updates the client/restore/Agent helpers. It restarts only the HTTP Agent, not OpenVPN. Never rerun fresh installation to repair a production PKI. The node installer also accepts `--offline` when all listed packages are already installed from a trusted offline source. No package download is attempted in that mode; use an appropriate local public/tunnel endpoint. Node restore validates the archive before normalizing the extracted configuration using the destination EasyRSA. Preserve the logical node ID when editing the Master endpoint and restore the original node PKI before issuing existing profiles. A replacement CA is not equivalent to the old node: previously downloaded profiles need the original CA, TLS key and reachable endpoint.
