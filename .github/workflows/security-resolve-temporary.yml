@@ -1,0 +1,41 @@
+name: Resolve security dependencies for review
+on:
+  push:
+    branches: [test/security-dependency-resolution-20261209]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Resolve and print public module manifests
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
+          go mod edit -go=1.26.11
+          go get golang.org/x/sys@latest golang.org/x/text@latest github.com/spf13/viper@latest github.com/spf13/cobra@latest
+          go mod tidy
+          (
+            cd webpanel/backend
+            go mod edit -go=1.26.11
+            go get github.com/golang-jwt/jwt/v5@v5.3.1 golang.org/x/net@latest golang.org/x/crypto@latest golang.org/x/sys@latest github.com/gorilla/websocket@latest
+            go mod tidy
+          )
+          for f in go.mod go.sum webpanel/backend/go.mod webpanel/backend/go.sum; do
+            echo "MANIFEST-BEGIN:$f"
+            cat "$f"
+            echo "MANIFEST-END:$f"
+          done
+      - name: Check reachable vulnerabilities
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go test ./...
+          "$(go env GOPATH)/bin/govulncheck" ./...
+          (cd webpanel/backend && go test ./... && "$(go env GOPATH)/bin/govulncheck" ./...)
