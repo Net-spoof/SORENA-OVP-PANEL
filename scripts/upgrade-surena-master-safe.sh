@@ -142,7 +142,7 @@ for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
     [[ ! -f "/usr/local/bin/$f" ]] || cp -a "/usr/local/bin/$f" "$BACK/bin/"
 done
-for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard; do
+for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard irangate-openvpn-port-locations; do
     [[ ! -f "/usr/local/sbin/$f" ]] || cp -a "/usr/local/sbin/$f" "$BACK/sbin/"
 done
 install -d -m 0700 "$BACK/ikev2-secrets"
@@ -190,6 +190,7 @@ if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then
     bash "$SRC/scripts/install-wireguard-master.sh" --install-only --no-packages
 fi
 install -m 0755 "$SRC/scripts/ovp-panel" /usr/local/bin/ovp-panel
+install -m 0755 "$SRC/scripts/irangate-openvpn-port-locations" /usr/local/sbin/irangate-openvpn-port-locations
 [[ ! -f "$SRC/scripts/irangate-routing" ]] ||
     install -m 0755 "$SRC/scripts/irangate-routing" /usr/local/bin/irangate-routing
 [[ ! -f "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" ]] ||

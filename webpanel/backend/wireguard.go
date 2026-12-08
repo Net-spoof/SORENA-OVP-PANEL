@@ -91,6 +91,8 @@ func subscriptionWireGuardLocations(data map[string]interface{}, token, version 
 }
 
 func createWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+	openVPNPortLocationsMutex.Lock()
+	defer openVPNPortLocationsMutex.Unlock()
     if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
     var req struct {
         ID string `json:"id"`
@@ -113,6 +115,8 @@ func createWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
 }
 
 func toggleWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+	openVPNPortLocationsMutex.Lock()
+	defer openVPNPortLocationsMutex.Unlock()
     if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
     id := mux.Vars(r)["id"]
     var req struct { Enabled *bool `json:"enabled"` }
@@ -126,6 +130,8 @@ func toggleWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
 }
 
 func editWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+	openVPNPortLocationsMutex.Lock()
+	defer openVPNPortLocationsMutex.Unlock()
     if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
     id := mux.Vars(r)["id"]
     var req struct {
@@ -147,6 +153,8 @@ func editWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
 }
 
 func deleteWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+	openVPNPortLocationsMutex.Lock()
+	defer openVPNPortLocationsMutex.Unlock()
     if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
     id:=mux.Vars(r)["id"]
     if !wgLocationID.MatchString(id) {sendError(w,"Invalid location",400);return}
@@ -205,6 +213,8 @@ func masterWireGuardStatusHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
+	openVPNPortLocationsMutex.Lock()
+	defer openVPNPortLocationsMutex.Unlock()
 	if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
 		sendError(w, "Root administrator required", http.StatusForbidden)
 		return

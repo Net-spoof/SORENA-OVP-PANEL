@@ -24,6 +24,8 @@ STATE = Path("/etc/irangate/wireguard-master.json")
 LOCK = Path("/run/lock/irangate-wireguard.lock")
 STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
+OVPN_LOCATIONS = Path("/opt/irangate/routing/openvpn-port-locations.json")
+OVPN_CONFIG = Path("/etc/openvpn/server.conf")
 IFACE = "surena-wg"
 PRIMARY_IFACE = IFACE
 LOCATION = None
@@ -210,6 +212,28 @@ def public_locations(root):
     return rows
 
 
+def check_openvpn_reservations(port, address):
+    # Configured (even disabled) local OpenVPN locations reserve their ports
+    # and subnets. An absent file is valid, a malformed file is not.
+    if port in (500,4500,12345,12346) or port in range(12401,12609):
+        raise SettingsError("UDP port reserved for VPN or routing infrastructure")
+    for network in ("10.8.0.0/24","10.10.0.0/24"):
+        if address.network.overlaps(ipaddress.ip_network(network)):
+            raise SettingsError("Subnet overlaps OpenVPN or IKEv2")
+    if OVPN_CONFIG.exists():
+        for line in OVPN_CONFIG.read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == "port" and int(fields[1]) == port:
+                raise SettingsError("UDP port reserved by primary OpenVPN")
+    if OVPN_LOCATIONS.exists():
+        data = json.loads(OVPN_LOCATIONS.read_text())
+        for loc in data["locations"]:
+            if port in (loc["port"],loc.get("tproxy_port")):
+                raise SettingsError("UDP port reserved by an OpenVPN location")
+            if address.network.overlaps(ipaddress.IPv4Network(loc["subnet"])):
+                raise SettingsError("Subnet reserved by an OpenVPN location")
+
+
 def add_location(root, request):
     ident = request.get("id")
     name = request.get("name")
@@ -233,6 +257,7 @@ def add_location(root, request):
         raise SettingsError("UDP port already occupied")
     host = validate_host(request.get("host") or root["host"])
     address = validate_address(request.get("address"))
+    check_openvpn_reservations(port,address)
     dns = validate_dns(request.get("dns", root.get("dns", DEFAULT_DNS)))
     mtu = validate_mtu(request.get("mtu", root.get("mtu", DEFAULT_MTU)))
     if any(address.network.overlaps(server_address(x).network) for x in existing):
@@ -286,6 +311,7 @@ def edit_location(root, ident, request):
     if type(port) is not int or not 1 <= port <= 65535 or port in (500,4500,12345,12346) or port in range(12601,12609):
         raise SettingsError("Invalid or reserved UDP port")
     address = validate_address(request.get("address", str(server_address(state))))
+    check_openvpn_reservations(port,address)
     dns = validate_dns(request.get("dns", state.get("dns", DEFAULT_DNS)))
     mtu = validate_mtu(request.get("mtu", state.get("mtu", DEFAULT_MTU)))
     others = [root] + [v for k,v in root["locations"].items() if k != ident and not v.get("retired", False)]
@@ -390,6 +416,7 @@ def start(state):
     if run("ss", "-H", "-lun", "sport", "=", ":" + str(state["port"])).stdout.strip():
         raise RuntimeError("WireGuard UDP port already in use")
     address = server_address(state)
+    check_openvpn_reservations(state["port"],address)
     validate_route_overlap(address)
     routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "main").stdout)
     defaults = [x for x in routes if x.get("dst") == "default" and x.get("dev")]
@@ -701,6 +728,7 @@ def update_settings(state, request):
     assignments = {}
     running = bool(iface_identity())
     if changed:
+        check_openvpn_reservations(state["port"],address)
         if any(address.network.overlaps(server_address(x).network) for x in state.get("locations", {}).values() if not x.get("retired", False)):
             raise SettingsError("Address overlaps an additional WireGuard location")
         if state["peers"] and request.get("confirm_readdress") is not True:
@@ -795,6 +823,7 @@ def main():
                 if existing["host"] == host and existing["port"] == port:
                     return
                 raise ValueError("Already configured; use host command for endpoint changes")
+            check_openvpn_reservations(port,validate_address(DEFAULT_ADDRESS))
             private, public = keypair()
             save(dict(host=host, port=port, private=private, public=public, peers={}, address=DEFAULT_ADDRESS, dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
             return

@@ -360,6 +360,16 @@ def load_locations() -> list[dict[str, Any]]:
         for item in raw_locations
         if isinstance(item, dict)
     ]
+    wg_path = rooted("/etc/irangate/wireguard-master.json")
+    if wg_path.exists():
+        wg = json.loads(wg_path.read_text())
+        listeners = [wg] + [x for x in wg.get("locations",{}).values() if not x.get("retired",False)]
+        for item in locations:
+            for listener in listeners:
+                if item["port"] == listener["port"] or item.get("tproxy_port") == listener["port"]:
+                    raise ValueError("OpenVPN port conflicts with WireGuard reservation")
+                if ipaddress.ip_network(item["subnet"]).overlaps(ipaddress.IPv4Interface(listener.get("address","10.77.0.1/16")).network):
+                    raise ValueError("OpenVPN subnet conflicts with WireGuard reservation")
 
     ids: set[str] = set()
     ports: set[int] = set()

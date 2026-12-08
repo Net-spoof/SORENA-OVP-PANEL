@@ -229,6 +229,27 @@ func openVPNPortLocationSelected(
 	return false
 }
 
+func reservedWireGuardListeners() ([]wireGuardLocation, error) {
+	data, err := os.ReadFile("/etc/irangate/wireguard-master.json")
+	if os.IsNotExist(err) { return nil, nil }
+	if err != nil { return nil, err }
+	var state struct {
+		Port int `json:"port"`
+		Address string `json:"address"`
+		Locations map[string]struct {
+			Port int `json:"port"`
+			Address string `json:"address"`
+			Retired bool `json:"retired"`
+		} `json:"locations"`
+	}
+	if err := json.Unmarshal(data,&state); err != nil { return nil,err }
+	if state.Address == "" { state.Address = "10.77.0.1/16" }
+	rows := []wireGuardLocation{{Port:state.Port,Address:state.Address}}
+	for _, loc := range state.Locations { if !loc.Retired { rows = append(rows,wireGuardLocation{Port:loc.Port,Address:loc.Address}) } }
+	for _, loc := range rows { if loc.Port < 1 || loc.Port > 65535 { return nil,fmt.Errorf("invalid WireGuard reservation") }; if _,_,err:=net.ParseCIDR(loc.Address);err!=nil{return nil,err} }
+	return rows,nil
+}
+
 func nextOpenVPNPortLocationSlot(
 	data OpenVPNPortLocationsFile,
 ) (int, error) {
@@ -247,10 +268,13 @@ func nextOpenVPNPortLocationSlot(
 		}
 	}
 
+	wg, err := reservedWireGuardListeners()
+	if err != nil { return 0, fmt.Errorf("cannot validate WireGuard reservations: %w",err) }
 	for slot := 1; slot <= 200; slot++ {
-		if !used[slot] {
-			return slot, nil
-		}
+		if used[slot] { continue }
+		conflict := false
+		for _, loc := range wg { if subnetOverlaps(fmt.Sprintf("10.20.%d.0/24",slot),loc.Address) || loc.Port == 12400+slot { conflict=true;break } }
+		if !conflict { return slot,nil }
 	}
 
 	return 0, fmt.Errorf(
@@ -340,6 +364,13 @@ func validateOpenVPNPortLocation(
 		)
 	}
 
+	if location.Port == 12345 || location.Port == 12346 || (location.Port >= 12401 && location.Port <= 12608) { return fmt.Errorf("UDP port reserved for routing infrastructure") }
+	wg, err := reservedWireGuardListeners()
+	if err != nil { return fmt.Errorf("cannot validate WireGuard reservations: %w",err) }
+	for _, loc := range wg {
+		if location.Port == loc.Port || location.TProxyPort == loc.Port { return fmt.Errorf("port reserved by WireGuard") }
+		if subnetOverlaps(location.Subnet,loc.Address) { return fmt.Errorf("subnet reserved by WireGuard") }
+	}
 	if strings.ToLower(
 		strings.TrimSpace(
 			location.Protocol,
