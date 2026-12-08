@@ -92,6 +92,34 @@ with tempfile.TemporaryDirectory() as tmp:
         scope["align_destination_listener"](staged)
     assert conf.read_text()=="port 2443\nproto udp\n"
     print("NODE_RESTORE_DESTINATION_LISTENER_PASS")
+    # Real encrypted Backup V1 archive, produced using the exact node backup
+    # helper. Only paths are isolated; the old incompatible config is included.
+    backup_code=source.split("<<'NODE_BACKUP_HELPER_EOF'\n",1)[1].split("\nNODE_BACKUP_HELPER_EOF\n",1)[0]
+    backup={"__name__":"backup_test"};exec(compile(backup_code,"backup","exec"),backup)
+    old_pki=work/"archive-source-pki";shutil.copytree(pki,old_pki)
+    (old_pki/compat.CONFIG).write_bytes(original)
+    (old_pki/compat.SAFE).unlink(missing_ok=True)
+    (server/"server.conf").write_text("port 1194\nproto udp\nca /etc/openvpn/server/ca.crt\ntls-crypt /etc/openvpn/server/ta.key\n")
+    backup["SOURCES"]=((old_pki,Path("payload/etc/openvpn/easy-rsa/pki")),(server,Path("payload/etc/openvpn/server")),(agent/"clients",Path("payload/opt/irangate-node-agent/clients")))
+    backup["LOCK_PATH"]=work/"backup.lock";backup["OUTPUT_DIR"]=work/"archives"
+    passphrase="test-only-node-snapshot-secret"
+    with patch.dict(os.environ,{"IRANGATE_BACKUP_PASSPHRASE":passphrase}):
+        assert backup["main"]()==0
+    archive=next((work/"archives").glob("*.enc"))
+    archive_hash=hashlib.sha256(archive.read_bytes()).hexdigest()
+    unpacked,manifest,checksums=scope["validate_snapshot"](archive,passphrase,work/"unpacked")
+    assert checksums>0 and manifest["snapshot_version"]==1
+    incoming=unpacked/"payload/etc/openvpn/easy-rsa/pki"
+    assert (incoming/compat.CONFIG).read_bytes()==original
+    with patch.dict(os.environ,{"NODE_OPENVPN_LISTEN_PORT":"2443"}):
+        scope["align_destination_listener"](unpacked)
+    compat.repair(root,incoming,work/"backups",full=True,require_ca=True)
+    scope["replace_path"](incoming,pki,True)
+    assert hashes(pki)==hashes(old_pki)
+    assert hashlib.sha256(archive.read_bytes()).hexdigest()==archive_hash
+    create("archive-restored")
+    assert (pki/"private/existing.key").read_bytes()==(old_pki/"private/existing.key").read_bytes()
+    print("NODE_ENCRYPTED_BACKUP_RESTORE_PASS real archive, checksum, normalization, preserved PKI and new profile")
     try:
         compat.validate_probe_config(b"[ CA_default ]\ndir = /etc/openvpn/easy-rsa/pki\n")
         raise AssertionError("unsafe CA directory accepted")

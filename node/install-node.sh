@@ -2280,6 +2280,20 @@ repair_existing_node() (
   changed=1
   install_pki_compat
   /usr/local/sbin/irangate-node-pki-compat --locked --check --require-ca
+  # A repeat run with identical installed helpers should not restart the Agent.
+  if python3 - "$IRANGATE_NODE_SCRIPT_DIR/install-node.sh" <<'PY_UNCHANGED'
+import sys
+from pathlib import Path
+s=Path(sys.argv[1]).read_text()
+for marker,path in (("CLIENT_TOOL_EOF","/usr/local/bin/irangate-node-client"),("NODE_RESTORE_HELPER_EOF","/usr/local/sbin/irangate-node-restore-v1"),("AGENT_PY_EOF","/opt/irangate-node-agent/agent.py")):
+    code=s.split("<<\'"+marker+"\'\n",1)[1].split("\n"+marker+"\n",1)[0]+"\n"
+    if not Path(path).is_file() or Path(path).read_text()!=code:
+        sys.exit(1)
+PY_UNCHANGED
+  then
+    echo "Node helpers already current; OpenVPN and Agent unchanged"
+    return 0
+  fi
   systemctl is-active --quiet irangate-node-agent.service
   agent_stopped=1
   systemctl stop irangate-node-agent.service
