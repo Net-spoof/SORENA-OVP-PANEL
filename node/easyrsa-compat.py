@@ -152,8 +152,15 @@ def prepare(base,pki,validate_only=False,force=False,safety=SAFETY):
             raise RuntimeError("PKI existing CA incomplete; refusing repair")
         cert_pub=run(["openssl","x509","-in",ca,"-noout","-pubkey"],"existing-ca-cert")
         key_pub=run(["openssl","pkey","-in",ca_key,"-passin","pass:","-pubout"],"existing-ca-key")
-        if cert_pub.strip()!=key_pub.strip():
+        if not cert_pub.strip() or cert_pub.strip()!=key_pub.strip():
             raise RuntimeError("PKI existing CA certificate/key mismatch")
+        server=pki/"issued/server.crt";server_key=pki/"private/server.key"
+        if server.exists() or server_key.exists():
+            if not server.is_file() or not server_key.is_file(): raise RuntimeError("PKI existing server certificate/key incomplete")
+            server_pub=run(["openssl","x509","-in",server,"-noout","-pubkey"],"existing-server-cert")
+            private_pub=run(["openssl","pkey","-in",server_key,"-passin","pass:","-pubout"],"existing-server-key")
+            if not server_pub.strip() or server_pub.strip()!=private_pub.strip(): raise RuntimeError("PKI existing server certificate/key mismatch")
+            run(["openssl","verify","-no_check_time","-CAfile",ca,server],"existing-server-verify")
     safe_text,probe_pki=probe(base,candidate,script)
     updates={}
     if not conf.is_file() or conf.read_text()!=candidate: updates[conf]=candidate.encode()
@@ -177,7 +184,8 @@ def prepare(base,pki,validate_only=False,force=False,safety=SAFETY):
                 if original.is_file(): atomic(path,original.read_bytes())
                 else: path.unlink(missing_ok=True)
             raise
-    atomic(stamp,fingerprint().encode())
+    digest=fingerprint().encode()
+    if not stamp.is_file() or stamp.read_bytes()!=digest: atomic(stamp,digest)
     return bool(updates)
 
 def main():
