@@ -346,7 +346,9 @@ PY_PROFILE
     return
   fi
 
-  cat >"$OVPN_FILE" <<OVPN
+  local pending
+  pending="$(mktemp "$OUT_DIR/.profile-XXXXXX")"
+  cat >"$pending" <<OVPN
 client
 dev tun
 proto ${NODE_OVPN_PROTO}
@@ -373,11 +375,13 @@ $(cat "$PKI_DIR/private/$SAFE_NAME.key")
 $(cat /etc/openvpn/server/ta.key)
 </tls-crypt>
 OVPN
-  chmod 0600 "$OVPN_FILE"
+  chmod 0600 "$pending"
+  mv -f -- "$pending" "$OVPN_FILE"
 }
 
 create_client() {
   if [ ! -f "$PKI_DIR/issued/$SAFE_NAME.crt" ]; then
+    [ ! -e "$OVPN_FILE" ] || { echo "Existing profile has no matching certificate; restore original PKI first" >&2; return 1; }
     if [ -e "$PKI_DIR/private/$SAFE_NAME.key" ] || [ -e "$PKI_DIR/reqs/$SAFE_NAME.req" ]; then
       [ -f "$PKI_DIR/private/$SAFE_NAME.key" ] && [ -f "$PKI_DIR/reqs/$SAFE_NAME.req" ] || { echo "Incomplete existing key/request; refusing overwrite" >&2; return 1; }
       local key_pub req_pub
@@ -390,7 +394,7 @@ create_client() {
     run_easyrsa sign-req sign-req client "$SAFE_NAME"
   fi
   [ -s "$PKI_DIR/private/$SAFE_NAME.key" ] || { echo "Existing certificate has no private key" >&2; return 1; }
-  openssl verify -CAfile "$PKI_DIR/ca.crt" "$PKI_DIR/issued/$SAFE_NAME.crt" >/dev/null || return 1
+  openssl verify -no_check_time -CAfile "$PKI_DIR/ca.crt" "$PKI_DIR/issued/$SAFE_NAME.crt" >/dev/null || return 1
   local cert_pub key_pub
   cert_pub="$(openssl x509 -in "$PKI_DIR/issued/$SAFE_NAME.crt" -pubkey -noout)" || return 1
   key_pub="$(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout)" || return 1
@@ -1053,6 +1057,23 @@ def replace_path(source: Path, destination: Path, is_directory: bool) -> None:
     os.replace(staged, destination)
 
 
+def align_destination_listener(extracted: Path) -> None:
+    port=os.environ.get("NODE_OPENVPN_LISTEN_PORT","").strip()
+    if not port:
+        return
+    if not port.isdecimal() or not 1<=int(port)<=65535:
+        raise RuntimeError("Invalid destination OpenVPN listener port")
+    path=extracted/"payload/etc/openvpn/server/server.conf"
+    lines=path.read_text().splitlines(keepends=True)
+    positions=[i for i,line in enumerate(lines) if line.strip().split()[:1]==["port"]]
+    if len(positions)!=1:
+        raise RuntimeError("Expected exactly one OpenVPN port directive in restored server config")
+    i=positions[0]
+    if lines[i].split()[1]!=port:
+        lines[i]="port "+port+"\n"
+        path.write_text("".join(lines))
+
+
 def apply_payload(extracted: Path) -> None:
     for relative, destination in DIRECTORY_MAPPINGS:
         replace_path(
@@ -1177,6 +1198,9 @@ def main() -> int:
             work / "incoming",
         )
 
+        # Node environment is intentionally not restored. Align the restored
+        # listener with the destination settings (if explicitly configured).
+        align_destination_listener(extracted)
         # The original archive is verified first. Normalize only the extracted
         # PKI using the destination runtime, before stopping OpenVPN or replacing files.
         subprocess.run(["/usr/local/sbin/irangate-node-pki-compat","--locked","--check","--require-ca","--pki",str(extracted/"payload/etc/openvpn/easy-rsa/pki"),"--backup-dir",str(work/"compat-safety")],check=True,stdout=sys.stderr)
@@ -2222,32 +2246,53 @@ install_pki_compat() {
   install -m 0755 "$helper" /usr/local/sbin/irangate-node-pki-compat
 }
 
-repair_existing_node() {
+repair_existing_node() (
   need_root
   [ -s "$ENV_FILE" ] && [ -s "$EASYRSA_DIR/pki/ca.crt" ] && [ -s "$AGENT_DIR/agent.py" ] || { echo "Existing node required" >&2; return 1; }
-  local safety
   umask 077
+  exec 8>/run/irangate-node-pki-upgrade.lock
+  flock -n 8 || { echo "Another node upgrade running" >&2; return 1; }
+  local safety file
   safety="$(mktemp -d /root/surena-node-pki-upgrade-XXXXXX)"
-  for file in /usr/local/sbin/irangate-node-pki-compat /usr/local/bin/irangate-node-client /usr/local/sbin/irangate-node-restore-v1 "$AGENT_DIR/agent.py"; do
+  local files=(/usr/local/sbin/irangate-node-pki-compat /usr/local/bin/irangate-node-client /usr/local/sbin/irangate-node-restore-v1 "$AGENT_DIR/agent.py")
+  for file in "${files[@]}"; do
+    [ ! -L "$file" ] || { echo "Unexpected installed helper symlink: $file" >&2; return 1; }
     [ ! -f "$file" ] || cp -a "$file" "$safety/"
   done
+  local changed=0 agent_stopped=0
+  upgrade_cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ "$rc" != 0 && "$changed" == 1 ]]; then
+      for file in "${files[@]}"; do
+        if [ -f "$safety/$(basename "$file")" ]; then cp -a "$safety/$(basename "$file")" "$file"; else rm -f "$file"; fi
+      done
+      echo "Node helpers rolled back: $safety" >&2
+    fi
+    if [[ "$rc" != 0 && "$agent_stopped" == 1 ]]; then
+      systemctl restart irangate-node-agent.service || echo "Agent restart failed; inspect journal" >&2
+    fi
+    exit "$rc"
+  }
+  trap upgrade_cleanup EXIT
+  exec 9>/run/irangate-node-pki.lock
+  flock -w 150 9
+  changed=1
   install_pki_compat
-  /usr/local/sbin/irangate-node-pki-compat --check --require-ca
+  /usr/local/sbin/irangate-node-pki-compat --locked --check --require-ca
+  systemctl is-active --quiet irangate-node-agent.service
+  agent_stopped=1
+  systemctl stop irangate-node-agent.service
   write_client_tool
   write_restore_helper
   write_agent
   python3 -m py_compile "$AGENT_DIR/agent.py" /usr/local/sbin/irangate-node-restore-v1
   bash -n /usr/local/bin/irangate-node-client
-  if ! systemctl restart irangate-node-agent.service || ! systemctl is-active --quiet irangate-node-agent.service; then
-    for file in /usr/local/sbin/irangate-node-pki-compat /usr/local/bin/irangate-node-client /usr/local/sbin/irangate-node-restore-v1 "$AGENT_DIR/agent.py"; do
-      if [ -f "$safety/$(basename "$file")" ]; then cp -a "$safety/$(basename "$file")" "$file"; else rm -f "$file"; fi
-    done
-    systemctl restart irangate-node-agent.service
-    echo "Agent upgrade failed; helpers rolled back: $safety" >&2
-    return 1
-  fi
+  systemctl start irangate-node-agent.service
+  systemctl is-active --quiet irangate-node-agent.service
+  agent_stopped=0
   echo "Node PKI compatibility upgrade complete; OpenVPN not restarted; helper backup: $safety"
-}
+)
 
 main() {
   need_root

@@ -160,6 +160,13 @@ def verify_ca(pki):
         raise RuntimeError("Existing CA/PKI incomplete; refusing to initialize or replace it")
     if checked(["openssl","x509","-in",cert,"-pubkey","-noout"])!=checked(["openssl","pkey","-in",key,"-passin","pass:","-pubout"]):
         raise RuntimeError("Existing CA certificate/private key mismatch")
+    server_cert=pki/"issued/server.crt";server_key=pki/"private/server.key"
+    if server_cert.exists() or server_key.exists():
+        if not server_cert.is_file() or not server_key.is_file():
+            raise RuntimeError("Incomplete existing server certificate/key")
+        if checked(["openssl","x509","-in",server_cert,"-pubkey","-noout"])!=checked(["openssl","pkey","-in",server_key,"-passin","pass:","-pubout"]):
+            raise RuntimeError("Existing server certificate/private key mismatch")
+        checked(["openssl","verify","-no_check_time","-CAfile",cert,server_cert])
 
 def runtime_version(root):
     with tempfile.TemporaryDirectory(prefix="surena-easyrsa-version-") as tmp:

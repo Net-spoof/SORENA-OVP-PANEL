@@ -47,6 +47,51 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("ca.crt","private/ca.key","private/existing.key","issued/existing.crt"):
         assert (pki/name).read_bytes()==(restore/name).read_bytes()
     print("NODE_PKI_RESTORE_PASS preserved old CA and user credentials, issued new certificate")
+    # Run the real generated client tool against the restored CA, with only
+    # filesystem paths redirected. No production service or test CA is used.
+    source=Path(__file__).with_name("install-node.sh").read_text()
+    tool=source.split("<<'CLIENT_TOOL_EOF'\n",1)[1].split("\nCLIENT_TOOL_EOF\n",1)[0]
+    agent=work/"agent";agent.mkdir()
+    server=work/"server";server.mkdir()
+    shutil.copy2(pki/"ca.crt",server/"ca.crt")
+    subprocess.run(["openvpn","--genkey","secret",str(server/"ta.key")],check=True)
+    envfile=work/"node.env"
+    envfile.write_text("NODE_PUBLIC_HOST=new-node.example\nNODE_OVPN_PORT=443\nNODE_OVPN_PROTO=udp\n")
+    helper=work/"compat-wrapper"
+    helper.write_text("#!/bin/sh\nexec python3 '"+str(Path(__file__).with_name("easyrsa-compat.py").resolve())+"' --root '"+str(root)+"' --backup-dir '"+str(work/"backups")+"' \"$@\"\n")
+    helper.chmod(0o700)
+    tool=tool.replace("/etc/openvpn/easy-rsa",str(root)).replace("/etc/openvpn/server",str(server)).replace("/opt/irangate-node-agent",str(agent)).replace("/etc/irangate-node-agent.env",str(envfile)).replace("/run/irangate-node-pki.lock",str(work/"pki.lock")).replace("/usr/local/sbin/irangate-node-pki-compat",str(helper))
+    tool_path=work/"client.sh";tool_path.write_text(tool)
+    def create(name):
+        result=subprocess.run(["bash",str(tool_path),"create",name],capture_output=True,text=True)
+        assert result.returncode==0,result.stderr
+        profile=Path(result.stdout.strip().splitlines()[-1])
+        assert profile.is_file() and "remote new-node.example 443" in profile.read_text()
+        return profile.read_text()
+    existing_before=hashes(pki)
+    existing=create("existing")
+    assert hashes(pki)==existing_before
+    assert (pki/"private/existing.key").read_text().strip() in existing
+    profile=create("new-client")
+    assert "<ca>" in profile and "<tls-crypt>" in profile and "<cert>" in profile and "<key>" in profile
+    subprocess.run(["openssl","verify","-CAfile",str(pki/"ca.crt"),str(pki/"issued/new-client.crt")],check=True)
+    assert create("new-client")==profile
+    # A partial request can be resumed without replacing its private key.
+    run(root,"gen-req","partial","nopass",cn="partial")
+    partial_key=(pki/"private/partial.key").read_bytes()
+    create("partial")
+    assert (pki/"private/partial.key").read_bytes()==partial_key
+    print("NODE_CLIENT_PROFILE_PASS existing and new profiles, new endpoint, partial CSR recovery")
+    # Execute the actual staged restore port normalization in isolation.
+    restore_code=source.split("<<'NODE_RESTORE_HELPER_EOF'\n",1)[1].split("\nNODE_RESTORE_HELPER_EOF\n",1)[0]
+    scope={"__name__":"restore_test"};exec(compile(restore_code,"restore","exec"),scope)
+    staged=work/"staged";conf=staged/"payload/etc/openvpn/server/server.conf";conf.parent.mkdir(parents=True)
+    conf.write_text("port 1194\nproto udp\n")
+    from unittest.mock import patch
+    with patch.dict(os.environ,{"NODE_OPENVPN_LISTEN_PORT":"2443"}):
+        scope["align_destination_listener"](staged)
+    assert conf.read_text()=="port 2443\nproto udp\n"
+    print("NODE_RESTORE_DESTINATION_LISTENER_PASS")
     try:
         compat.validate_probe_config(b"[ CA_default ]\ndir = /etc/openvpn/easy-rsa/pki\n")
         raise AssertionError("unsafe CA directory accepted")
