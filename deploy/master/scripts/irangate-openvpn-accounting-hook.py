@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """OpenVPN connect/disconnect hook. No database/network operations in daemon."""
 import hashlib
+import fcntl
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -47,13 +49,53 @@ def identity(listener,env):
     alias=hashlib.sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
     return value,alias
 
+@contextmanager
+def journal_lock():
+    # A directory inode is stable and does not create one lock file per user.
+    fd=os.open(SPOOL/"starts",os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def record_connect(listener,env):
+    with journal_lock():
+        return _record_connect(listener,env)
+
+
+def _record_connect(listener,env):
     value,alias=identity(listener,env)
-    record={"identity":value,"alias":alias,"token":uuid.uuid4().hex}
-    atomic_file(SPOOL/"starts"/(alias+".json"),record,exclusive=True)
+    index=SPOOL/"starts"/(alias+".json")
+    previous=None
+    try:
+        previous=json.loads(index.read_text())
+    except FileNotFoundError:
+        pass
+    if previous:
+        old_token=previous["token"]
+        if previous.get("identity")!=value or not re.fullmatch(r"[0-9a-f]{32}",old_token):
+            raise ValueError("invalid existing session index")
+        # A previous v7 final or acknowledged legacy session proves closure.
+        # An actually overlapping indistinguishable session remains unsafe.
+        if not (previous.get("closed") or (SPOOL/"finals"/(old_token+".json")).is_file() or (SPOOL/"done"/old_token).is_file()):
+            raise FileExistsError("indistinguishable active session")
+        old_path=SPOOL/"starts"/("token-"+old_token+".json")
+        if not old_path.exists():
+            atomic_file(old_path,previous,exclusive=True)
+    record={"identity":value,"alias":alias,"token":uuid.uuid4().hex,"opened_ns":time.time_ns(),"reused":bool(previous)}
+    atomic_file(SPOOL/"starts"/("token-"+record["token"]+".json"),record,exclusive=True)
+    atomic_file(index,record)
     return record
 
+
 def record_disconnect(listener,env):
+    with journal_lock():
+        return _record_disconnect(listener,env)
+
+
+def _record_disconnect(listener,env):
     value,alias=identity(listener,env)
     start=SPOOL/"starts"/(alias+".json")
     record=json.loads(start.read_text())
@@ -79,6 +121,10 @@ def record_disconnect(listener,env):
     except FileNotFoundError:
         pass
     atomic_file(target,row)
+    # The final is durable before closing the live index, so a reconnect
+    # can safely allocate a different UUID even in the same second.
+    record["closed"]=True
+    atomic_file(start,record)
     return row
 
 def main():

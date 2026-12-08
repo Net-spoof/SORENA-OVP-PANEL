@@ -12,7 +12,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND, tracked_session_id
+from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND, tracked_live_sample
 
 OUT = SESSION_FILE
 STATUS_PATHS = [
@@ -141,6 +141,7 @@ def read_status_files():
                 # A dead listener can leave a believable but stale status
                 # file. Never charge it as a newly active session.
                 continue
+            sampled_ns=p.stat().st_mtime_ns
             text = p.read_text(errors="replace")
         except OSError:
             continue
@@ -154,6 +155,7 @@ def read_status_files():
             )
             if key not in seen_sessions:
                 client["status_file"] = canonical
+                client.setdefault("sampled_ns",sampled_ns)
                 result.append(client)
                 seen_sessions.add(key)
     return result
@@ -165,6 +167,7 @@ def read_management(port=7505):
     if type(port) is not int or not 1 <= port <= 65535:
         return []
     cmd = "{ sleep 0.2; echo 'status 3'; sleep 0.2; echo quit; } | nc -w 3 127.0.0.1 " + str(port)
+    sampled_ns=time.time_ns()
     try:
         result = subprocess.run(
             ["bash", "-lc", cmd], capture_output=True, text=True, timeout=5
@@ -175,6 +178,7 @@ def read_management(port=7505):
     rows = parse_status_text(result.stdout or "")
     for row in rows:
         row["status_file"] = "management:" + str(port)
+        row["sampled_ns"] = sampled_ns
     return rows
 
 
@@ -323,10 +327,15 @@ END
 
 def main():
     payload, quarantined, origin = choose_snapshot(read_status_files())
+    accepted=[]
     for row in payload["sessions"]:
-        token=tracked_session_id(row)
+        token,stale=tracked_live_sample(row)
+        if stale:
+            continue
         if token:
             row["final_accounting_id"]=token
+        accepted.append(row)
+    payload["sessions"]=accepted
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2))

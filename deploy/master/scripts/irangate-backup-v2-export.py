@@ -374,16 +374,19 @@ def copy_final_accounting_spool(stage):
         (target/name).mkdir(mode=0o700)
     shutil.copy2(source/"enabled",target/"enabled")
     shutil.copy2(source/"listener-map.json",target/"listener-map.json")
-    pending=sorted((source/"finals").glob("*.json"))
-    events=journal.final_events(paths=pending)
-    if len(events)!=len(pending):
-        raise RuntimeError("Pending OpenVPN accounting events could not be validated")
-    for path,row in events:
-        start=journal.tracked_start_path(row)
-        if start is None:
-            raise RuntimeError("OpenVPN final event has no matching start")
-        shutil.copy2(start,target/"starts"/start.name)
-        shutil.copy2(path,target/"finals"/path.name)
+    with journal.journal_lock():
+        pending=sorted((source/"finals").glob("*.json"))
+        if len(pending)>10000:
+            raise RuntimeError("OpenVPN final journal backlog too large for online backup")
+        events=journal.final_events(paths=pending)
+        if len(events)!=len(pending):
+            raise RuntimeError("Pending OpenVPN accounting events could not be validated")
+        for path,row in events:
+            start=journal.tracked_start_path(row)
+            if start is None:
+                raise RuntimeError("OpenVPN final event has no matching start")
+            shutil.copy2(start,target/"starts"/start.name)
+            shutil.copy2(path,target/"finals"/path.name)
     return True
 
 

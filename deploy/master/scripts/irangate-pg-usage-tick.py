@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from irangate_local_snapshot import read_snapshot, session_key, valid_session, SCHEMA_VERSION, COUNTER_KIND, final_events, acknowledge_final
+from irangate_local_snapshot import read_snapshot, session_key, valid_session, SCHEMA_VERSION, COUNTER_KIND, final_events, acknowledge_final, prune_acknowledged
 
 ENV = Path("/etc/irangate-db.env")
 LOCAL = Path("/opt/irangate/traffic/openvpn_session_stats.json")
@@ -910,6 +910,11 @@ if args.apply:
             acknowledge_final(path,row)
         except OSError as exc:
             print("OPENVPN_FINAL_ACK_PENDING",path.name,exc)
+
+    try:
+        prune_acknowledged()
+    except (OSError,ValueError) as exc:
+        print("OPENVPN_JOURNAL_CLEANUP_DEFERRED",type(exc).__name__)
 
     if migration_mode:
         write_accounting_v2_marker()

@@ -30,4 +30,25 @@ with tempfile.TemporaryDirectory() as tmp:
     batch=snapshots.final_events()
     assert len(batch)==1 and batch[0][1]["current_total"]==1200100
     assert not batch[0][1]["connected"]
+    # Reconnect within the same second after durable final. The previous
+    # unacknowledged event must still retain its original billing identity.
+    second=hook.record_connect(listener,env)
+    assert second["token"]!=start["token"]
+    live=dict(row,connected=True)
+    live.pop("final_accounting_id")
+    assert snapshots.tracked_live_sample(live)==(second["token"],True)
+    live["sampled_ns"]=time.time_ns()
+    assert snapshots.tracked_live_sample(live)==(second["token"],False)
+    newer=hook.record_disconnect(listener,env)
+    assert newer["final_accounting_id"]==second["token"]
+    batch=snapshots.final_events()
+    assert len(batch)==2
+    for path,event in batch:
+        snapshots.acknowledge_final(path,event)
+        import os
+        marker=hook.SPOOL/"done"/event["final_accounting_id"]
+        os.utime(marker,(time.time()-90000,)*2)
+    assert snapshots.prune_acknowledged()==2
+    assert not list((hook.SPOOL/"starts").glob("*.json"))
+    assert not list((hook.SPOOL/"done").iterdir())
 print("OpenVPN durable connect/final counter regression PASS")
