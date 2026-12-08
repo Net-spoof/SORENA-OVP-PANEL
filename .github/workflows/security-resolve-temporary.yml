@@ -25,7 +25,7 @@ jobs:
           (
             cd webpanel/backend
             go mod edit -go=1.26.11
-            go get github.com/golang-jwt/jwt/v5@v5.3.1 golang.org/x/net@latest golang.org/x/crypto@latest golang.org/x/sys@latest github.com/gorilla/websocket@latest
+            go get github.com/golang-jwt/jwt/v5@v5.3.1 golang.org/x/net@latest golang.org/x/crypto@latest golang.org/x/sys@latest github.com/gorilla/websocket@v1.5.4-0.20240701034025-d67f41855da4
             go mod tidy
           )
           for f in go.mod go.sum webpanel/backend/go.mod webpanel/backend/go.sum; do
