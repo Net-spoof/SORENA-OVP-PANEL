@@ -4580,6 +4580,12 @@ func subscriptionNodeDownloadHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if backupCommandMode() && os.Args[1] != "--sync-admin-from-env" {
+		result, err := backupCLI(os.Args[1:])
+		if err != nil { log.Fatal(err) }
+		fmt.Println(result)
+		return
+	}
 	if len(os.Args) > 1 &&
 		os.Args[1] == "--sync-admin-from-env" {
 

@@ -1116,5 +1116,6 @@ func runTelegramBackupNowHandler(
 }
 
 func init() {
+	if backupCommandMode() { return }
 	go telegramBackupSchedulerLoop()
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -31,4 +33,21 @@ func TestEncryptedBackupRoundTripAndTamper(t *testing.T) {
 	if err := encryptBackup(&second, bytes.NewReader(data), pass); err != nil || bytes.Equal(raw, second.Bytes()) {
 		t.Fatal("encryption must use a fresh random salt/nonce")
 	}
+}
+
+
+func TestAtomicEncryptedBackupPublication(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir,"old.tar.gz")
+	target := source+".enc"
+	payload := []byte("private backup payload")
+	if err := os.WriteFile(source,payload,0600); err != nil { t.Fatal(err) }
+	if err := publishEncryptedBackup(source,target,"too-short"); err == nil { t.Fatal("invalid passphrase accepted") }
+	if _, err := os.Stat(target); !os.IsNotExist(err) { t.Fatal("partial output published") }
+	if err := publishEncryptedBackup(source,target,"strong-test-backup-password"); err != nil { t.Fatal(err) }
+	ciphertext,err := os.ReadFile(target); if err != nil { t.Fatal(err) }
+	var recovered bytes.Buffer
+	if err := decryptBackup(&recovered,bytes.NewReader(ciphertext),"strong-test-backup-password"); err != nil || !bytes.Equal(recovered.Bytes(),payload) { t.Fatal("readback failed",err) }
+	if err := publishEncryptedBackup(source,target,"another-test-password"); err == nil { t.Fatal("existing backup overwritten") }
+	if _,err := os.Stat(source);err!=nil { t.Fatal("source lost before migration confirmation",err) }
 }

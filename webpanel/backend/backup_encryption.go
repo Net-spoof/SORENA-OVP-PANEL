@@ -28,7 +28,11 @@ const backupPassphrasePath = "/etc/irangate/backup-encryption.passphrase"
 var backupCryptoSlots = make(chan struct{}, 2)
 
 func readBackupPassphrase() (string, error) {
-	info, err := os.Lstat(backupPassphrasePath)
+	return readBackupPassphraseFile(backupPassphrasePath)
+}
+
+func readBackupPassphraseFile(path string) (string, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +40,7 @@ func readBackupPassphrase() (string, error) {
 	if !ok || stat.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
 		return "", errors.New("backup encryption passphrase file must be a root-owned regular file with mode 0600")
 	}
-	raw, err := os.ReadFile(backupPassphrasePath)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
@@ -247,13 +251,68 @@ func createProtectedBackup(destination string, pass string) (result string, err 
 	raw, err := runBackupV2Export()
 	if err != nil { return "", err }
 	defer func() {
-		if removeErr := os.Remove(raw); removeErr != nil && !os.IsNotExist(removeErr) {
+		if removeErr := os.RemoveAll(filepath.Dir(raw)); removeErr != nil {
 			result = ""
 			err = errors.Join(err, fmt.Errorf("remove temporary raw backup: %w", removeErr))
 		}
 	}()
 	if err := validateBackupV2(raw); err != nil { return "", fmt.Errorf("backup validation failed: %w", err) }
-	if destination == "" { destination = raw + ".enc" }
+	if destination == "" { destination = filepath.Join(backupV2Root, filepath.Base(raw)+".enc") }
 	if err := publishEncryptedBackup(raw, destination, pass); err != nil { return "", err }
 	return destination, nil
+}
+
+
+// These root-only commands reuse the exact panel format without starting
+// the HTTP server or scheduled jobs. Passwords never travel in argv.
+func backupCommandMode() bool {
+	if len(os.Args) < 2 { return false }
+	switch os.Args[1] {
+	case "--export-encrypted-backup", "--decrypt-backup-to", "--encrypt-legacy-backup", "--sync-admin-from-env":
+		return true
+	}
+	return false
+}
+
+func backupCLI(args []string) (string, error) {
+	if os.Geteuid() != 0 { return "", errors.New("backup commands require root") }
+	switch args[0] {
+	case "--export-encrypted-backup":
+		if len(args)!=1 { return "", errors.New("unexpected export arguments") }
+		pass, err := readBackupPassphrase()
+		if err != nil { return "", err }
+		return createProtectedBackup("", pass)
+	case "--encrypt-legacy-backup":
+		if len(args)!=2 || !strings.HasSuffix(args[1], ".tar.gz") { return "", errors.New("select a legacy .tar.gz file") }
+		source := args[1]
+		info, err := os.Lstat(source)
+		if err != nil || !info.Mode().IsRegular() { return "", errors.New("legacy backup must be a regular file") }
+		pass, err := readBackupPassphrase()
+		if err != nil { return "", err }
+		if err := validateBackupV2(source); err != nil { return "", err }
+		target := source+".enc"
+		if err := publishEncryptedBackup(source,target,pass); err != nil { return "", err }
+		if err := os.Remove(source); err != nil { return "", err }
+		return target,nil
+	case "--decrypt-backup-to":
+		if len(args)!=3 || !strings.HasSuffix(args[1], ".tar.gz.enc") { return "", errors.New("encrypted source and private temporary destination required") }
+		keyFile := os.Getenv("SURENA_BACKUP_PASSWORD_FILE")
+		if keyFile == "" { keyFile = backupPassphrasePath }
+		pass, err := readBackupPassphraseFile(keyFile)
+		if err != nil { return "", err }
+		source, err := os.Open(args[1])
+		if err != nil { return "", err }
+		defer source.Close()
+		target, err := os.OpenFile(args[2],os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600)
+		if err != nil { return "", err }
+		ok := false
+		defer func(){ target.Close(); if !ok { os.Remove(args[2]) } }()
+		if err := decryptBackup(target,source,pass); err != nil { return "", err }
+		if err := target.Sync(); err != nil { return "", err }
+		if err := target.Close(); err != nil { return "", err }
+		ok = true
+		return args[2],nil
+	default:
+		return "", errors.New("unknown backup command")
+	}
 }

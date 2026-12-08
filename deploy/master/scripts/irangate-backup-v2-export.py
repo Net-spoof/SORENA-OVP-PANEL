@@ -1328,10 +1328,14 @@ def main() -> int:
         .strftime("%Y%m%dT%H%M%S%fZ")
     )
 
-    archive_path = (
-        BACKUP_ROOT
-        / f"irangate-backup-v2-{timestamp}.tar.gz"
-    )
+    # Only the encrypted coordinator may request a raw export. Its unique
+    # root-only temporary directory is removed on every normal exit/error.
+    raw_dir = Path(os.environ.get("SURENA_RAW_EXPORT_DIR", ""))
+    if (raw_dir.parent != BACKUP_ROOT or not raw_dir.name.startswith(".raw-export-")
+            or raw_dir.is_symlink() or not raw_dir.is_dir()
+            or raw_dir.stat().st_uid != 0 or raw_dir.stat().st_mode & 0o077):
+        raise RuntimeError("Use the encrypted irangate-backup-v2-export command")
+    archive_path = raw_dir / f"irangate-backup-v2-{timestamp}.tar.gz"
 
     components: list[str] = []
 

@@ -3141,7 +3141,7 @@ restore_backup() {
         find \
             /opt/irangate/backups \
             -type f \
-            -name '*.tar.gz' \
+            \( -name '*.tar.gz.enc' -o -name '*.tar.gz' \) \
             -printf '%T@|%p\n' \
             2>/dev/null \
         | sort \
@@ -3197,6 +3197,10 @@ restore_backup() {
     fi
 
     archive="${backups[$((choice - 1))]}"
+    if [[ "$archive" != *.enc ]]; then
+        read -r -p "Legacy unencrypted backup. Type LEGACY to explicitly authorize: " confirm
+        [[ "$confirm" == LEGACY ]] || return 1
+    fi
 
     echo
     echo -e "${CYAN}Selected Backup${NC}"

@@ -2907,10 +2907,19 @@ def perform_restore(
             )
 
             try:
-                extract_and_validate(
-                    safety_archive,
-                    rollback_root,
-                )
+                # Keep the safety backup encrypted on disk. Decrypt only into
+                # the private rollback workspace, then remove the raw copy.
+                raw_safety = rollback_root / ".safety.tar.gz"
+                safety_env = os.environ.copy()
+                safety_env.pop("SURENA_BACKUP_PASSWORD_FILE", None)
+                try:
+                    subprocess.run(["/usr/local/bin/irangate-webpanel",
+                                    "--decrypt-backup-to", str(safety_archive),
+                                    str(raw_safety)], env=safety_env, check=True,
+                                   stdout=subprocess.DEVNULL)
+                    extract_and_validate(raw_safety, rollback_root)
+                finally:
+                    raw_safety.unlink(missing_ok=True)
             except Exception as safety_validation_error:
                 fail("Pre-restore safety backup invalid; no restore attempted: "+str(safety_validation_error))
 

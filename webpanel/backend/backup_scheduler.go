@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -92,6 +93,7 @@ var (
 )
 
 func init() {
+	if backupCommandMode() { return }
 	schedules, err := loadAllBackupSchedules()
 	if err != nil {
 		fmt.Printf(
@@ -799,82 +801,27 @@ func executeBackup(
 	cleanupOldBackups(schedule)
 }
 
-func runBackupV2Export() (
-	string,
-	error,
-) {
-	cmd := exec.Command(
-		scheduledBackupExporter,
-	)
-
+func runBackupV2Export() (result string, err error) {
+	if err := os.MkdirAll(backupV2Root, 0700); err != nil { return "", err }
+	rawDir, err := os.MkdirTemp(backupV2Root, ".raw-export-")
+	if err != nil { return "", err }
+	defer func() {
+		if result == "" { err = errors.Join(err, os.RemoveAll(rawDir)) }
+	}()
+	cmd := exec.Command(scheduledBackupExporter, "--internal-raw")
+	cmd.Env = append(os.Environ(), "SURENA_RAW_EXPORT_DIR="+rawDir)
 	var stderr bytes.Buffer
-
 	cmd.Stderr = &stderr
-
 	output, err := cmd.Output()
-
-	if err != nil {
-		message := strings.TrimSpace(
-			stderr.String(),
-		)
-
-		if message == "" {
-			message = err.Error()
-		}
-
-		return "", fmt.Errorf(
-			"%s",
-			message,
-		)
+	if err != nil { return "", fmt.Errorf("backup exporter: %w: %s", err, strings.TrimSpace(stderr.String())) }
+	source := filepath.Clean(strings.TrimSpace(string(output)))
+	if filepath.Dir(source) != rawDir || !strings.HasSuffix(source, ".tar.gz") {
+		return "", fmt.Errorf("exporter returned unsafe raw archive path")
 	}
-
-	source := filepath.Clean(
-		strings.TrimSpace(
-			string(output),
-		),
-	)
-
-	if source == "" {
-		return "", fmt.Errorf(
-			"exporter returned empty path",
-		)
+	info, err := os.Lstat(source)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("exported archive missing or empty")
 	}
-
-	root := filepath.Clean(
-		backupV2Root,
-	)
-
-	rel, err := filepath.Rel(
-		root,
-		source,
-	)
-
-	if err != nil ||
-		rel == "." ||
-		rel == ".." ||
-		filepath.IsAbs(rel) ||
-		strings.HasPrefix(
-			rel,
-			".."+string(os.PathSeparator),
-		) {
-
-		return "", fmt.Errorf(
-			"exporter returned unsafe path: %s",
-			source,
-		)
-	}
-
-	info, err := os.Stat(source)
-
-	if err != nil ||
-		!info.Mode().IsRegular() ||
-		info.Size() == 0 {
-
-		return "", fmt.Errorf(
-			"exported archive missing or empty",
-		)
-	}
-
 	return source, nil
 }
 

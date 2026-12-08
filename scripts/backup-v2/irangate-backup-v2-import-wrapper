@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
 
 BASE="/usr/local/bin/irangate-backup-v2-import.py"
 
@@ -7,9 +8,11 @@ ARCHIVE=""
 VALIDATE_ONLY=0
 CORE_LOG="$(mktemp)"
 TMP=""
+DECRYPT_DIR=""
 
 cleanup() {
     rm -f "$CORE_LOG" 2>/dev/null || true
+    [[ -z "$DECRYPT_DIR" ]] || rm -rf -- "$DECRYPT_DIR"
 
     if [[ -n "$TMP" ]]; then
         rm -rf "$TMP" 2>/dev/null || true
@@ -54,6 +57,21 @@ verify_runtime_integrity() {
         "[backup-extras] runtime extras integrity verified ✅" \
         >&2
 }
+
+# Encrypted CLI backups use the local passphrase, or an explicitly supplied
+# root-only SURENA_BACKUP_PASSWORD_FILE. Plaintext is scoped to this process.
+ARGS=()
+for arg in "$@"; do
+    if [[ "$arg" == *.tar.gz.enc ]]; then
+        [[ -z "$DECRYPT_DIR" ]] || { echo "Select exactly one encrypted backup" >&2; exit 1; }
+        DECRYPT_DIR="$(mktemp -d)"
+        /usr/local/bin/irangate-webpanel --decrypt-backup-to "$arg" "$DECRYPT_DIR/archive.tar.gz" >/dev/null
+        ARGS+=("$DECRYPT_DIR/archive.tar.gz")
+    else
+        ARGS+=("$arg")
+    fi
+done
+set -- "${ARGS[@]}"
 
 for arg in "$@"; do
     case "$arg" in
