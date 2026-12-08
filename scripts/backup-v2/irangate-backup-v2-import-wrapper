@@ -291,9 +291,7 @@ if [[ ! -f /etc/irangate/wireguard-master.json ]]; then
     restore_item /etc/sing-box/irangate-routing.json
 fi
 ## Keep installed routing and port-location executables; archive data is not an upgrade.
-restore_item /etc/systemd/system/irangate-routing.service
-restore_item /etc/systemd/system/irangate-routing-rules.service
-restore_item /etc/systemd/system/irangate-openvpn-port-locations.service
+## Keep installed systemd units rather than downgrading runtime code.
 
 # Proxy
 restore_item /opt/irangate/panel-proxy.env

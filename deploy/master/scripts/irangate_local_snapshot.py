@@ -90,7 +90,7 @@ def read_spool_json(path):
         return data
 
 
-def tracked_session_id(row):
+def tracked_start_path(row):
     try:
         date=datetime.fromisoformat(str(row["connected_since"]).replace("Z","+00:00"))
         if date.tzinfo is None:
@@ -102,15 +102,25 @@ def tracked_session_id(row):
             mapping=read_spool_json(FINAL_SPOOL/"listener-map.json")
             status_file=mapping.get(status_file,status_file)
         listener=str(Path(status_file).resolve())
-        name=row["client_name"]
-        value=[listener,name,epoch,ip]
+        value=[listener,row["client_name"],epoch,ip]
         alias=hashlib.sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
-        record=read_spool_json(FINAL_SPOOL/"starts"/(alias+".json"))
-        if record.get("alias")!=alias or record.get("identity")!=value:
-            return None
-        token=record.get("token","")
-        return token if re.fullmatch(r"[0-9a-f]{32}",token) else None
+        path=FINAL_SPOOL/"starts"/(alias+".json")
+        record=read_spool_json(path)
+        if record.get("alias")==alias and record.get("identity")==value:
+            return path
     except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        pass
+    return None
+
+
+def tracked_session_id(row):
+    path=tracked_start_path(row)
+    if path is None:
+        return None
+    try:
+        token=read_spool_json(path).get("token","")
+        return token if isinstance(token,str) and re.fullmatch(r"[0-9a-f]{32}",token) else None
+    except (OSError,ValueError,TypeError):
         return None
 
 

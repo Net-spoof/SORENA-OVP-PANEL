@@ -1822,6 +1822,7 @@ def validate_extracted(
     )
 
     validate_wireguard_archive(root)
+    validate_final_accounting_archive(root)
 
     pg_objects = validate_pg_dump(
         root
@@ -2306,8 +2307,9 @@ def restore_filesystem(
     ):
         path.unlink()
     # A destination marker must not override a source accounting epoch.
-    for marker in traffic_destination.glob("pg_usage_accounting_v*.marker"):
-        marker.unlink()
+    if (traffic_source/"accounting-markers-present.json").is_file():
+        for marker in traffic_destination.glob("pg_usage_accounting_v*.marker"):
+            marker.unlink()
 
     for source in sorted(
         traffic_source.iterdir()
@@ -2374,6 +2376,7 @@ def restore_filesystem(
         ),
     )
 
+    restore_final_accounting_spool(root)
     normalize_restored_openvpn_runtime()
 
 
@@ -2478,9 +2481,10 @@ def normalize_restored_openvpn_runtime() -> None:
             "script-security 2"
         )
 
-    normalized.append(
-        current_directive
-    )
+    # A tracked connect command wraps the quota/ACL guard; do not append a
+    # second client-connect directive or silently remove final accounting.
+    if not any(line.strip().startswith('client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect ') for line in normalized):
+        normalized.append(current_directive)
 
     config.write_text(
         "\n".join(normalized)
@@ -2707,6 +2711,59 @@ def rebuild_restored_web_access() -> None:
         )
 
 
+def validate_final_accounting_archive(root):
+    import irangate_local_snapshot as journal
+    source=root/"config/openvpn-final-accounting"
+    conf=root/"openvpn/server.conf"
+    tracked=conf.is_file() and "irangate-openvpn-accounting-hook.py" in conf.read_text()
+    if not source.is_dir():
+        if tracked:
+            fail("OpenVPN final accounting backup lacks journal configuration")
+        return
+    for entry in source.rglob("*"):
+        if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+            fail("Invalid OpenVPN journal archive entry")
+    for name in ("enabled","listener-map.json"):
+        if not (source/name).is_file():
+            fail("OpenVPN journal configuration incomplete")
+    if not (source/"starts").is_dir() or not (source/"finals").is_dir():
+        fail("OpenVPN journal directories missing")
+    prior=journal.FINAL_SPOOL
+    try:
+        journal.FINAL_SPOOL=source
+        events=journal.final_events(limit=1000000)
+        if len(events)!=len(list((source/"finals").glob("*.json"))):
+            fail("OpenVPN journal validation failed")
+    finally:
+        journal.FINAL_SPOOL=prior
+
+
+def restore_final_accounting_spool(root):
+    import grp,pwd
+    source=root/"config/openvpn-final-accounting"
+    target=Path("/var/lib/surena-openvpn-accounting")
+    if not source.is_dir():
+        # The safety archive retains the previous journal; never let the
+        # destination's post-backup events contaminate the restored database.
+        remove_path(target)
+        return
+    if not Path("/usr/local/bin/irangate-openvpn-accounting-hook.py").is_file():
+        fail("Install the current OpenVPN accounting runtime before restore")
+    atomic_restore_tree(source,target)
+    uid=pwd.getpwnam("nobody").pw_uid
+    gid=grp.getgrnam("nogroup").gr_gid
+    os.chown(target,0,gid);target.chmod(0o750)
+    for name in ("starts","finals"):
+        directory=target/name
+        os.chown(directory,0,gid);directory.chmod(0o770)
+        for path in directory.glob("*.json"):
+            os.chown(path,uid,gid);path.chmod(0o600)
+    for name in ("enabled","listener-map.json"):
+        path=target/name
+        os.chown(path,0,0);path.chmod(0o600)
+    (target/"done").mkdir(mode=0o700,exist_ok=True)
+
+
 def restore_wireguard_routing_data(root):
     # Routing configuration belongs to the restored listener identities.
     # Never replace installed executable code with older backup binaries.
@@ -2928,7 +2985,8 @@ def perform_restore(
                     )
 
                     try:
-                        subprocess.run(["systemctl","stop",wg_unit],check=True)
+                        if is_active(wg_unit):
+                            subprocess.run(["systemctl","stop",wg_unit],check=True)
                         restore_from_archive_root(
                             rollback_root
                         )

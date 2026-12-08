@@ -155,7 +155,8 @@ def paused_sync_pipeline():
                 check=False,
             )
 
-        if wg_active:
+        if wg_active or Path("/var/lib/surena-openvpn-accounting/enabled").is_file():
+            subprocess.run(["/usr/local/bin/irangate-local-status-snapshot.py"], check=True)
             subprocess.run(["/usr/local/bin/irangate-pg-usage-tick.py", "--apply"], check=True)
         yield
 
@@ -297,6 +298,7 @@ def copy_traffic_state(stage: Path) -> bool:
     }
     # These files describe completed accounting migrations, not live counters.
     # Preserve only markers that genuinely exist in the source installation.
+    (dst/"accounting-markers-present.json").write_text("{}")
     for version in range(2,7):
         name = f"pg_usage_accounting_v{version}.marker"
         if (src/name).is_file() and not (src/name).is_symlink():
@@ -367,6 +369,31 @@ def write_extras_checksums(root: Path) -> None:
             )
 
     checksum_file.chmod(0o600)
+
+
+def copy_final_accounting_spool(stage):
+    # Only unacknowledged finals are needed on a restored server. All live
+    # OpenVPN sessions are terminated during restore and get new start IDs.
+    import irangate_local_snapshot as journal
+    source = journal.FINAL_SPOOL
+    if not (source/"enabled").is_file():
+        return False
+    target = stage/"config/openvpn-final-accounting"
+    target.mkdir(parents=True,mode=0o700)
+    for name in ("starts","finals"):
+        (target/name).mkdir(mode=0o700)
+    shutil.copy2(source/"enabled",target/"enabled")
+    shutil.copy2(source/"listener-map.json",target/"listener-map.json")
+    events=journal.final_events(limit=1000000)
+    if len(events)!=len(list((source/"finals").glob("*.json"))):
+        raise RuntimeError("Pending OpenVPN accounting events could not be validated")
+    for path,row in events:
+        start=journal.tracked_start_path(row)
+        if start is None:
+            raise RuntimeError("OpenVPN final event has no matching start")
+        shutil.copy2(start,target/"starts"/start.name)
+        shutil.copy2(path,target/"finals"/path.name)
+    return True
 
 
 def copy_runtime_extras(stage: Path) -> int:
@@ -1503,6 +1530,8 @@ def main() -> int:
                             if not stores or any(store.get("peers", {}).get(client_path.stem, {}).get("id") != client.get("wireguard_credential_id") for store in stores):
                                 raise RuntimeError("WireGuard credential/metadata mismatch; refusing inconsistent backup")
                 components.append("master-wireguard")
+            if copy_final_accounting_spool(stage):
+                components.append("openvpn-final-accounting")
             copy_runtime_extras(stage)
             components.append(
                 "runtime-extras"
