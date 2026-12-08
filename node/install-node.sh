@@ -46,6 +46,10 @@ NODE_OPENVPN_LISTEN_PORT=$NODE_OPENVPN_LISTEN_PORT
 EOF
 }
 
+write_pki_compat() {
+  install -m 0755 "$IRANGATE_NODE_SCRIPT_DIR/easyrsa-compat.py" /usr/local/sbin/irangate-node-pki-compat
+}
+
 setup_openvpn() {
   mkdir -p "$SERVER_DIR" "$CLIENT_DIR" "$AGENT_DIR/logs"
 
@@ -60,11 +64,15 @@ setup_openvpn() {
     ./easyrsa --batch init-pki
   fi
 
+  /usr/local/sbin/irangate-node-pki-compat --force
+
   if [ ! -f pki/ca.crt ]; then
+    [ ! -e pki/private/ca.key ] && [ ! -e pki/index.txt ] || { echo "Incomplete existing CA; refusing regeneration" >&2; return 1; }
     EASYRSA_REQ_CN="IranGate-Node-CA" ./easyrsa --batch build-ca nopass
   fi
 
   if [ ! -f pki/issued/server.crt ]; then
+    [ ! -e pki/private/server.key ] && [ ! -e pki/reqs/server.req ] || { echo "Existing server key/request; refusing regeneration" >&2; return 1; }
     ./easyrsa --batch gen-req server nopass
     ./easyrsa --batch sign-req server server
   fi
@@ -246,6 +254,24 @@ CRL_WAS_PRESENT=0
 mkdir -p "$OUT_DIR" "$SAFETY_ROOT"
 cd "$EASYRSA_DIR"
 
+/usr/local/sbin/irangate-node-pki-compat
+# stdout remains the profile path, diagnostics are deliberately redacted.
+run_easyrsa() {
+  local stage="$1" rc=0 log
+  shift
+  log="$(mktemp)"
+  if ./easyrsa --batch "$@" >"$log" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ] || grep -qi 'safessl-easyrsa.cnf' "$log"; then
+    /usr/local/sbin/irangate-node-pki-compat --diagnose "$stage" "$rc" <"$log"
+  fi
+  rm -f "$log"
+  return "$rc"
+}
+
 reload_openvpn() {
   systemctl is-active --quiet "$SERVICE" || {
     echo "OpenVPN node service is not active" >&2
@@ -345,9 +371,18 @@ OVPN
 
 create_client() {
   if [ ! -f "$PKI_DIR/issued/$SAFE_NAME.crt" ]; then
-    EASYRSA_REQ_CN="$SAFE_NAME" ./easyrsa --batch gen-req "$SAFE_NAME" nopass >/dev/null 2>&1
-    ./easyrsa --batch sign-req client "$SAFE_NAME" >/dev/null 2>&1
+    if [ -e "$PKI_DIR/private/$SAFE_NAME.key" ] || [ -e "$PKI_DIR/reqs/$SAFE_NAME.req" ]; then
+      [ -s "$PKI_DIR/private/$SAFE_NAME.key" ] && [ -s "$PKI_DIR/reqs/$SAFE_NAME.req" ] || { echo "PKI incomplete existing request; refusing key replacement" >&2; return 1; }
+      req_pub="$(openssl req -in "$PKI_DIR/reqs/$SAFE_NAME.req" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum)"
+      key_pub="$(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout -outform DER | sha256sum)"
+      [ "$req_pub" = "$key_pub" ] || { echo "PKI request/key mismatch" >&2; return 1; }
+      run_easyrsa sign-req sign-req client "$SAFE_NAME"
+    else
+    EASYRSA_REQ_CN="$SAFE_NAME" run_easyrsa gen-req gen-req "$SAFE_NAME" nopass
+    run_easyrsa sign-req sign-req client "$SAFE_NAME"
+    fi
   fi
+  [ -s "$PKI_DIR/private/$SAFE_NAME.key" ] || { echo "PKI existing certificate has no private key" >&2; return 1; }
   write_profile ""
   printf '%s\n' "$OVPN_FILE"
 }
@@ -373,11 +408,11 @@ rotate_client() {
   if ! revoke_output="$(EASYRSA_BATCH=1 ./easyrsa --batch revoke "$SAFE_NAME" 2>&1)"; then
     case "${revoke_output,,}" in
       *"already revoked"*|*"not found"*) ;;
-      *) echo "$revoke_output" >&2; return 1 ;;
+      *) printf "%s" "$revoke_output" | /usr/local/sbin/irangate-node-pki-compat --diagnose revoke 1; return 1 ;;
     esac
   fi
 
-  EASYRSA_BATCH=1 ./easyrsa --batch gen-crl >/dev/null 2>&1
+  EASYRSA_BATCH=1 run_easyrsa gen-crl gen-crl
   cp -a "$PKI_DIR/crl.pem" "$CRL_RUNTIME"
   chmod 0644 "$CRL_RUNTIME"
 
@@ -393,8 +428,8 @@ rotate_client() {
     "$PKI_DIR/private/$SAFE_NAME.key" \
     "$PKI_DIR/reqs/$SAFE_NAME.req"
 
-  EASYRSA_REQ_CN="$SAFE_NAME" ./easyrsa --batch gen-req "$SAFE_NAME" nopass >/dev/null 2>&1
-  ./easyrsa --batch sign-req client "$SAFE_NAME" >/dev/null 2>&1
+  EASYRSA_REQ_CN="$SAFE_NAME" run_easyrsa gen-req gen-req "$SAFE_NAME" nopass
+  run_easyrsa sign-req sign-req client "$SAFE_NAME"
   write_profile "$SAFETY_DIR/client.ovpn"
 
   new_serial="$(openssl x509 -in "$PKI_DIR/issued/$SAFE_NAME.crt" -noout -serial | sed 's/^serial=//')"
@@ -1130,6 +1165,10 @@ def main() -> int:
             work / "incoming",
         )
 
+        compat = "/usr/local/sbin/irangate-node-pki-compat"
+        incoming_pki = extracted / "payload/etc/openvpn/easy-rsa/pki"
+        subprocess.run([compat, "--pki", str(incoming_pki), "--validate-only", "--force"], check=True, stdout=subprocess.DEVNULL)
+
         if args.validate_only:
             print(
                 json.dumps(
@@ -1164,6 +1203,7 @@ def main() -> int:
 
             try:
                 apply_payload(extracted)
+                subprocess.run([compat, "--force"], check=True, stdout=subprocess.DEVNULL)
                 restart_openvpn()
 
             except Exception as restore_error:
@@ -1174,6 +1214,7 @@ def main() -> int:
                     rollback_root,
                 )
                 apply_payload(rollback_extracted)
+                subprocess.run([compat, "--force"], check=True, stdout=subprocess.DEVNULL)
 
                 if was_active:
                     restart_openvpn()
@@ -1193,6 +1234,7 @@ def main() -> int:
                     "checksum_files": checksum_count,
                     "safety_backup": str(safety_archive),
                     "openvpn_active": service_active(),
+                    "pki_compatibility": True,
                 },
                 ensure_ascii=False,
             )
@@ -1224,7 +1266,7 @@ NODE_RESTORE_HELPER_EOF
 write_agent() {
   cat > "$AGENT_DIR/agent.py" <<'AGENT_PY_EOF'
 #!/usr/bin/env python3
-import hashlib, hmac, json, os, re, subprocess, time
+import hashlib, hmac, json, os, re, subprocess, time, sys
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -1669,6 +1711,7 @@ class Handler(BaseHTTPRequestHandler):
                 "success": True,
                 "client_rework": True,
                 "client_rework_version": 3,
+                "pki_compatibility_version": 1,
             })
 
         m = re.match(r"^/clients/([^/]+)/download$", path)
@@ -1708,6 +1751,9 @@ class Handler(BaseHTTPRequestHandler):
             )
 
             if r.returncode != 0:
+                safe_diagnostics = [line for line in r.stderr.splitlines() if re.fullmatch(r"PKI stage=[A-Za-z0-9_-]+ exit=[0-9]+ diagnostics=[A-Z0-9_,]+", line)]
+                detail = "; ".join(safe_diagnostics)[-1000:] or "PKI operation failed; inspect node compatibility and certificate state"
+                print(f"NODE_PKI_FAILURE action={path} exit={r.returncode} {detail}", file=sys.stderr, flush=True)
                 return send_json(self, 500, {
                     "success": False,
                     "message": (
@@ -1715,7 +1761,7 @@ class Handler(BaseHTTPRequestHandler):
                         if path == "/clients/rework"
                         else "Client create failed"
                     ),
-                    "stderr": r.stderr[-2000:]
+                    "stderr": detail
                 })
 
             return send_json(self, 200, {
@@ -2177,6 +2223,7 @@ main() {
   NODE_OVPN_PROTO="$(ask 'OpenVPN protocol' 'udp')"
 
   install_packages
+  write_pki_compat
   write_env
   setup_openvpn
   setup_network
