@@ -137,7 +137,8 @@ ensure_certificate() {
 
     local cert_dir="/etc/letsencrypt/live/$domain"
 
-    if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]]; then
+    if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] &&
+        openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 86400 -noout >/dev/null; then
         return 0
     fi
 
@@ -190,7 +191,7 @@ EOF
 
     nginx -t && systemctl reload nginx
 
-    return "$rc"
+    [[ "$rc" -eq 0 ]] && openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 0 -noout >/dev/null
 }
 
 render_nginx() {
@@ -209,6 +210,10 @@ render_nginx() {
     panel_port="${panel_port:-8080}"
     sub_port="${sub_port:-8081}"
     sub_scheme="${sub_scheme:-http}"
+    # A restored/local-only installation must not expose HTTP subscription secrets.
+    if [[ -z "$panel_domain" && "$sub_scheme" == http ]]; then
+        sub_host=127.0.0.1
+    fi
 
     rm -f \
         "$NGINX_CONF" \
@@ -306,6 +311,10 @@ EOF
     location / {
         proxy_pass http://127.0.0.1:${panel_port};
         proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
 
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$host;
@@ -380,10 +389,13 @@ EOF
 
         else
 
+            local sub_listen="listen ${sub_port}; listen [::]:${sub_port};"
+            if [[ -z "$panel_domain" ]]; then
+                sub_listen="listen 127.0.0.1:${sub_port};"
+            fi
             cat > "$SUB_NGINX_CONF" <<EOF
 server {
-    listen ${sub_port};
-    listen [::]:${sub_port};
+    ${sub_listen}
     server_name ${sub_host:-_};
 
     location ^~ /sub/ {
@@ -678,7 +690,6 @@ PYDOMAIN
 
     http_code="$(
         curl \
-            -k \
             -sS \
             --max-time 10 \
             --resolve "${new_domain}:443:127.0.0.1" \

@@ -131,6 +131,18 @@ def read_env_file(path: Path) -> dict[str, str]:
     return result
 
 
+def validate_destination_panel_env(path=Path("/etc/irangate/webpanel.env")):
+    # A backup contains the source deployment identity, not a license to
+    # replace the destination TLS/domain/listener settings or JWT signing key.
+    if not path.is_file():
+        fail("Install and configure the secure destination panel before restore")
+    data = read_env_file(path)
+    secret = data.get("JWT_SECRET", "")
+    if len(secret.encode()) < 32 or secret == "your-secret-key-change-this-in-production" or len(set(secret.encode())) < 8:
+        fail("Destination JWT_SECRET is missing or insecure")
+    return data
+
+
 def db_settings() -> dict[str, str]:
     data = read_env_file(
         DB_ENV_FILE
@@ -2343,26 +2355,12 @@ def restore_filesystem(root: Path) -> None:
     )
 
 
-    log(
-        "restoring webpanel.env"
-    )
-
-    restore_optional_file(
-        root
-        / "config"
-        / "webpanel.env",
-        Path(
-            "/etc/irangate/webpanel.env"
-        ),
-        remove_if_missing=False,
-    )
-
-    webpanel_env = Path(
-        "/etc/irangate/webpanel.env"
-    )
-
-    if webpanel_env.is_file():
-        webpanel_env.chmod(0o600)
+    # Preserve destination deployment credentials and access settings. The
+    # archived environment is informational; never reactivate a legacy JWT
+    # secret or source host/port on an isolated replacement server.
+    validate_destination_panel_env()
+    Path("/etc/irangate/webpanel.env").chmod(0o600)
+    log("preserved destination secure webpanel.env")
 
 
     log(
@@ -2851,6 +2849,7 @@ def perform_restore(
 ) -> dict:
 
     safety_archive: Path | None = None
+    validate_destination_panel_env()
 
     current_node_targets = load_node_records(
         Path(
@@ -2909,17 +2908,15 @@ def perform_restore(
             try:
                 # Keep the safety backup encrypted on disk. Decrypt only into
                 # the private rollback workspace, then remove the raw copy.
-                raw_safety = rollback_root / ".safety.tar.gz"
                 safety_env = os.environ.copy()
                 safety_env.pop("SURENA_BACKUP_PASSWORD_FILE", None)
-                try:
+                with tempfile.TemporaryDirectory(prefix="surena-safety-plaintext-") as raw_dir:
+                    raw_safety = Path(raw_dir) / "safety.tar.gz"
                     subprocess.run(["/usr/local/bin/irangate-webpanel",
                                     "--decrypt-backup-to", str(safety_archive),
                                     str(raw_safety)], env=safety_env, check=True,
                                    stdout=subprocess.DEVNULL)
                     extract_and_validate(raw_safety, rollback_root)
-                finally:
-                    raw_safety.unlink(missing_ok=True)
             except Exception as safety_validation_error:
                 fail("Pre-restore safety backup invalid; no restore attempted: "+str(safety_validation_error))
 

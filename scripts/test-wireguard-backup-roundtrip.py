@@ -15,6 +15,15 @@ def load(name,file):
 imp=load("backup_import_test","irangate-backup-v2-import.py")
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp);archive=root/"archive"
+    env=root/"webpanel.env"
+    env.write_text("JWT_SECRET=your-secret-key-change-this-in-production\n")
+    try:
+        imp.validate_destination_panel_env(env)
+        raise AssertionError("Insecure destination secret accepted")
+    except RuntimeError:
+        pass
+    env.write_text("JWT_SECRET=93c63dfaf4ed4af3a50958c590a3cb80b61b6d62b872ba3b07b8d404f70c2fd7\nPANEL_DOMAIN=staging.example.com\n")
+    assert imp.validate_destination_panel_env(env)["PANEL_DOMAIN"]=="staging.example.com"
     (archive/"config").mkdir(parents=True)
     clients=archive/"runtime/database/clients";clients.mkdir(parents=True)
     key=lambda n:base64.b64encode(bytes([n])*32).decode()

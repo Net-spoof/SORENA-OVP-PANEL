@@ -1,0 +1,92 @@
+# Security release and staging acceptance
+
+## Upgrade prerequisite
+
+The web panel listens on IPv4 loopback only. Public access must pass a trusted
+HTTPS reverse proxy. The safe upgrader checks the configured domain over TLS
+before and after installation (without ignoring certificate errors). A server
+without a domain must explicitly opt into local-only administration using
+`SURENA_CONFIRM_LOCAL_ONLY=1` and SSH port forwarding; do not publish the raw
+backend port. Existing public HTTP subscription URLs must be migrated with
+operator planning before release, not silently rewritten on a production host.
+
+Set a unique random `JWT_SECRET` in the existing root-only webpanel.env. Do not
+rotate a working secure key unnecessarily. New installations create a backup
+passphrase file at `/etc/irangate/backup-encryption.passphrase`; preserve it
+offline in a separate secure store. For an existing installation with no file,
+create one once as root:
+
+```sh
+(umask 077; set -o noclobber; openssl rand -hex 32 > /etc/irangate/backup-encryption.passphrase)
+```
+
+Never overwrite an existing key. All new panel, CLI and restore-safety exports
+require this key. A complete read-back authenticates encrypted contents before
+publication. Successful new exports use `.tar.gz.enc`. The temporary raw
+workspace is private and deleted on normal success and failure; after an abrupt
+power loss or SIGKILL, inspect orphaned `.raw-export-*` directories under
+`/opt/irangate/backups/v2` before cleanup. Do not delete old retained archives
+indiscriminately.
+
+## Legacy archive migration
+
+Select an individual old archive and run as root:
+
+```sh
+/usr/local/bin/irangate-webpanel --encrypt-legacy-backup /absolute/path/to/backup.tar.gz
+```
+
+The archive is validated and encrypted; a complete authenticated read-back must
+succeed before the original is removed. A conflicting existing encrypted file
+causes failure and leaves the original intact. Downloading a selected legacy
+scheduled backup through the administrator panel also performs validated
+migration. Automatic retention skips legacy raw files. The browser requires an
+explicit legacy import checkbox; the CLI menu requires typing LEGACY.
+
+A different master can validate an encrypted backup with its original password
+stored temporarily in a root-owned mode-0600 file via
+`SURENA_BACKUP_PASSWORD_FILE=/path/to/private-password-file` when invoking the
+CLI importer. The UI asks for the backup password. The destination retains its
+own JWT, TLS/access and listener settings during restore. For existing
+subscription URLs, configure the correct destination domain and port before
+restore. Do not re-point production DNS to a staging machine.
+
+## OpenVPN accounting
+
+The hooks persist a UUID and correlate listener, client, start time, tunnel
+address and transport endpoint. A late disconnect matching an older known
+endpoint cannot finalize the newer UUID. Exact endpoint reuse within the same
+second or missing proof (including legacy starts) is not safely distinguishable
+through the script interface: unmatched events are retained as
+`/var/lib/surena-openvpn-accounting/starts/unmatched-*.event`, outside the
+billable journal. Review these as root; do not manually replay against the
+current session. Real OpenVPN versions and transport behavior must be tested.
+The database regression suite checks durable final accounting, duplicate/replay,
+mixed protocols and load. This is not evidence of a live tunnel test.
+
+## Release gate (must be performed on isolated staging infrastructure)
+
+1. Install the exact candidate commit on a separate Master with trusted TLS;
+   verify external 8080/backend-port access fails and HTTPS login, WebSocket,
+   subscription pages and every configured OpenVPN/IKEv2/WireGuard/node
+   download path work. Use test accounts and a real external test node.
+2. Keep continuous external probes through three independently connected
+   clients: primary WireGuard, extra WireGuard port, OpenVPN. Run manual,
+   scheduled and Telegram backup while probes are active. Record before,
+   during and after results. Any failed probe blocks release. Compare raw
+   archive inventories before/after; all new persisted backups must be
+   encrypted. Validate all three with the right password, reject the wrong
+   password, and restore one on a separate Master.
+3. On the isolated replacement Master, verify original VPN credentials,
+   certificates/keys, client and node IDs, and usage against the snapshot.
+   Verify the existing test configs reconnect and the restored nodes work.
+4. Enforce delegated-admin quotas using actual connected IKEv2 and OpenVPN
+   clients; verify the intended session is kicked and other users remain
+   connected. Verify the exact deployed remote agent supports /kick-session;
+   do not assume older agents implement it. Reconnect in the same second,
+   duplicate and reorder hook notifications and verify accounting.
+5. Record exact commit, installed agent version, timestamps, probe results,
+   restore results and CI run link. No release on missing or failed checks.
+
+The staging-only workflow requires a deliberately configured isolated runner;
+a green hosted CI run alone is not production approval.

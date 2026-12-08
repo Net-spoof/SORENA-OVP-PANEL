@@ -1,0 +1,16 @@
+name: Isolated staging backup continuity
+on:
+  workflow_dispatch:
+jobs:
+  real-vpn-probes:
+    runs-on: [self-hosted, surena-vpn-staging]
+    timeout-minutes: 90
+    env:
+      SURENA_STAGING_CONFIRM: '1'
+      SURENA_STAGING_PROBE_DIR: /opt/surena-staging/probes
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require exact deployed candidate and run live probes
+        run: |
+          test "$(cat /opt/surena-releases/CURRENT)" = "$GITHUB_SHA"
+          bash scripts/test-live-backup-continuity.sh

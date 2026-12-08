@@ -53,6 +53,10 @@ fi
 jwt_secret="$(sed -n 's/^JWT_SECRET=//p' /etc/irangate/webpanel.env | head -n1)"
 [[ "${#jwt_secret}" -ge 32 && "$jwt_secret" != "your-secret-key-change-this-in-production" ]] || die "Configure a secure JWT_SECRET before upgrading"
 unset jwt_secret
+# Do not start a version requiring encryption without a recoverable key.
+backup_key=/etc/irangate/backup-encryption.passphrase
+[[ -f "$backup_key" && ! -L "$backup_key" && "$(stat -c '%u:%a' "$backup_key")" == 0:600 ]] || die "Configure the root-owned backup passphrase file (0600) before upgrading; preserve the password offline"
+[[ "$(wc -c < "$backup_key")" -ge 16 && "$(wc -c < "$backup_key")" -le 1025 ]] || die "Invalid backup passphrase length"
 exec 9>/run/surena-code-upgrade.lock
 flock -n 9 || die "Concurrent upgrade detected"
 
