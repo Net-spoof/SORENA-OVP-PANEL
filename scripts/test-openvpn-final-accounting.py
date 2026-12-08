@@ -25,17 +25,22 @@ with tempfile.TemporaryDirectory() as tmp:
     row=hook.record_disconnect(listener,env)
     assert snapshots.tracked_session_id(row)==start["token"]
     assert snapshots.session_key(dict(row,connected=True))=="local@v7-"+start["token"]
-    env["trusted_ip"]="192.0.2.2"
     assert hook.record_disconnect(listener,env)["final_accounting_id"]==start["token"]
     batch=snapshots.final_events()
     assert len(batch)==1 and batch[0][1]["current_total"]==1200100
     assert not batch[0][1]["connected"]
     # Reconnect within the same second after durable final. The previous
     # unacknowledged event must still retain its original billing identity.
+    first_env=dict(env)
+    env["trusted_port"]="1235"
     second=hook.record_connect(listener,env)
     assert second["token"]!=start["token"]
     live=dict(row,connected=True)
     live.pop("final_accounting_id")
+    # Late old disconnect and old live snapshot must not close the new session.
+    assert hook.record_disconnect(listener,first_env)["final_accounting_id"]==start["token"]
+    assert snapshots.tracked_live_sample(live)==(second["token"],True)
+    live["real_address"]="192.0.2.1:1235"
     assert snapshots.tracked_live_sample(live)==(second["token"],True)
     live["sampled_ns"]=time.time_ns()
     assert snapshots.tracked_live_sample(live)==(second["token"],False)
@@ -59,4 +64,15 @@ with tempfile.TemporaryDirectory() as tmp:
     os.utime(marker,(time.time()-90000,)*2)
     assert snapshots.prune_acknowledged()==1
     assert not list((hook.SPOOL/"starts").glob("*.json"))
+    # Identical alias AND transport endpoint: no false attribution, evidence kept.
+    env["time_unix"]=str(int(time.time()))
+    third=hook.record_connect(listener,env)
+    assert hook.record_disconnect(listener,env)["final_accounting_id"]==third["token"]
+    fourth=hook.record_connect(listener,env)
+    assert fourth["token"]!=third["token"]
+    assert hook.record_disconnect(listener,env) is None
+    assert not (hook.SPOOL/"finals"/(fourth["token"]+".json")).exists()
+    assert list((hook.SPOOL/"starts").glob("unmatched-*.event"))
+    unknown=dict(env,common_name="out-of-order")
+    assert hook.record_disconnect(listener,unknown) is None
 print("OpenVPN durable connect/final counter regression PASS")

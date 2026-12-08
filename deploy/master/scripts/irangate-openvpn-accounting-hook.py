@@ -49,6 +49,25 @@ def identity(listener,env):
     alias=hashlib.sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
     return value,alias
 
+def endpoint(env):
+    address=str(ipaddress.ip_address(env.get("trusted_ip") or env["trusted_ip6"]))
+    port=int(env["trusted_port"])
+    if not 1<=port<=65535:
+        raise ValueError("invalid remote port")
+    return ("["+address+"]" if ":" in address else address)+":"+str(port)
+
+
+def quarantine_disconnect(listener,env,reason):
+    # Keep the evidence out of the billable *.json spool. The filename is
+    # unique, and atomic_file creates it with mode 0600.
+    event={k:env.get(k) for k in ("common_name","time_unix","ifconfig_pool_remote_ip",
+           "trusted_ip","trusted_ip6","trusted_port","bytes_received","bytes_sent")}
+    event.update(listener=str(listener),reason=reason,received_ns=time.time_ns())
+    atomic_file(SPOOL/"starts"/("unmatched-"+uuid.uuid4().hex+".event"),event,exclusive=True)
+    print("SURENA_OPENVPN_DISCONNECT_QUARANTINED",reason,file=sys.stderr)
+    return None
+
+
 @contextmanager
 def journal_lock():
     # A directory inode is stable and does not create one lock file per user.
@@ -84,7 +103,17 @@ def _record_connect(listener,env):
         old_path=SPOOL/"starts"/("token-"+old_token+".json")
         if not old_path.exists():
             atomic_file(old_path,previous,exclusive=True)
-    record={"identity":value,"alias":alias,"token":uuid.uuid4().hex,"opened_ns":time.time_ns(),"reused":bool(previous)}
+    remote=endpoint(env)
+    routes=dict(previous.get("routes",{})) if previous else {}
+    unknown_previous=bool(previous and (previous.get("unknown_previous") or not previous.get("endpoint")))
+    if previous and previous.get("endpoint") and previous["endpoint"] not in routes:
+        routes[previous["endpoint"]]=previous["token"]
+    token=uuid.uuid4().hex
+    # A reused transport endpoint in the same second is indistinguishable to
+    # the script interface. Never guess which connection a late hook belongs to.
+    routes[remote]=None if remote in routes or unknown_previous else token
+    record={"identity":value,"alias":alias,"token":token,"opened_ns":time.time_ns(),
+            "reused":bool(previous),"endpoint":remote,"routes":routes,"unknown_previous":unknown_previous}
     atomic_file(SPOOL/"starts"/("token-"+record["token"]+".json"),record,exclusive=True)
     atomic_file(index,record)
     return record
@@ -98,18 +127,32 @@ def record_disconnect(listener,env):
 def _record_disconnect(listener,env):
     value,alias=identity(listener,env)
     start=SPOOL/"starts"/(alias+".json")
-    record=json.loads(start.read_text())
-    token=record["token"]
-    if record["identity"]!=value or record["alias"]!=alias or not re.fullmatch(r"[0-9a-f]{32}",token):
-        raise ValueError("unmatched disconnect")
+    try:
+        current=json.loads(start.read_text())
+    except FileNotFoundError:
+        return quarantine_disconnect(listener,env,"missing start")
+    remote=endpoint(env)
+    if current.get("identity")!=value or current.get("alias")!=alias:
+        return quarantine_disconnect(listener,env,"unmatched identity")
+    routes=current.get("routes")
+    # Legacy records cannot prove the remote endpoint after alias reuse.
+    if not isinstance(routes,dict):
+        return quarantine_disconnect(listener,env,"legacy start without endpoint proof")
+    token=routes.get(remote)
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        return quarantine_disconnect(listener,env,"ambiguous or unknown endpoint")
+    if (SPOOL/"done"/token).is_file():
+        return None
+    token_path=SPOOL/"starts"/("token-"+token+".json")
+    try:
+        record=json.loads(token_path.read_text())
+    except FileNotFoundError:
+        return quarantine_disconnect(listener,env,"missing immutable start")
+    if record.get("identity")!=value or record.get("alias")!=alias or record.get("endpoint")!=remote or record.get("token")!=token:
+        return quarantine_disconnect(listener,env,"immutable start mismatch")
     rx,tx=int(env["bytes_received"]),int(env["bytes_sent"])
     if min(rx,tx)<0 or rx+tx>2**63-1:
         raise ValueError("invalid final counter")
-    remote=str(ipaddress.ip_address(env.get("trusted_ip") or env["trusted_ip6"]))
-    port=int(env["trusted_port"])
-    if not 1<=port<=65535:
-        raise ValueError("invalid remote port")
-    if ":" in remote: remote="["+remote+"]"
     row=dict(client_name=value[1],status_file=value[0],connected_since=datetime.fromtimestamp(value[2],timezone.utc).isoformat().replace("+00:00","Z"),virtual_ip=value[3],real_address=remote+":"+str(port),current_received=rx,current_sent=tx,current_total=rx+tx,connected=False,schema_version=6,counter_kind="openvpn_session",final_accounting_id=token)
     # Retain the greatest final counters on duplicate notification.
     target=SPOOL/"finals"/(token+".json")
@@ -124,7 +167,10 @@ def _record_disconnect(listener,env):
     # The final is durable before closing the live index, so a reconnect
     # can safely allocate a different UUID even in the same second.
     record["closed"]=True
-    atomic_file(start,record)
+    atomic_file(token_path,record)
+    if current.get("token")==token:
+        current["closed"]=True
+        atomic_file(start,current)
     return row
 
 def main():

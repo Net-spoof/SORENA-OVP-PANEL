@@ -144,6 +144,18 @@ def tracked_live_sample(row):
         token=record.get("token","")
         if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
             return None,True
+        # A stale status row from a different transport endpoint must not be
+        # assigned to the new UUID. Keep legacy non-reused live rows compatible.
+        if record.get("endpoint"):
+            raw=str(row.get("real_address") or "")
+            host,sep,port=raw.rpartition(":")
+            try:
+                address=str(ipaddress.ip_address(host.strip("[]")))
+                endpoint=("["+address+"]" if ":" in address else address)+":"+str(int(port))
+            except (ValueError,TypeError):
+                return token,True
+            if not sep or endpoint!=record["endpoint"]:
+                return token,True
         if record.get("closed") or is_finalized({"final_accounting_id":token}):
             return token,True
         if record.get("reused") and int(row.get("sampled_ns") or 0)<=int(record.get("opened_ns") or 0):
