@@ -151,5 +151,46 @@ with tempfile.TemporaryDirectory() as tmp:
                 cur.execute("INSERT INTO active_sessions(source_id,client_name,session_fingerprint,connected_since,last_seen) VALUES(%s,'rank-test',%s,now()-(%s*interval '1 second'),now())",(source,fp,50-idx*10))
             cur.execute(rank_sql,("rank-test",3,10))
             assert [(row[0],row[2]) for row in cur.fetchall()]==variants[:2]
+    # Exercise the actual online checkpoint using PostgreSQL MVCC, not a
+    # mocked database. Only the systemd checkpoint and filesystem stores are isolated.
+    from unittest.mock import patch
+    import fcntl
+    spec=importlib.util.spec_from_file_location("live_backup",SCRIPTS/"irangate-backup-v2-export.py")
+    export=importlib.util.module_from_spec(spec);spec.loader.exec_module(export)
+    stage=root/"checkpoint";stage.mkdir()
+    state=root/"wg-state.json";state.write_text(json.dumps({"peers":{}}))
+    with patch.object(export,"read_env_file",return_value={"IRANGATE_DB_DSN":dsn}), patch.object(export,"systemctl_is_active",return_value=True), patch.object(export.subprocess,"run") as systemd, patch.object(export,"copy_final_accounting_spool",return_value=True),patch.object(export,"copy_traffic_state",return_value=True):
+        with export.live_accounting_checkpoint(stage,root/"checkpoint.lock",state,root/"wg.lock") as (snapshot,final_present,traffic_present):
+            assert final_present and traffic_present
+            assert (stage/"config/wireguard-master.json").read_text()==state.read_text()
+            with (root/"checkpoint.lock").open("a") as testlock:
+                fcntl.flock(testlock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with psycopg2.connect(dsn) as writer:
+                with writer.cursor() as cur:
+                    cur.execute("UPDATE traffic_totals SET total_bytes=total_bytes+10 WHERE client_name='alive'")
+            with psycopg2.connect(dsn) as reader:
+                reader.set_session(isolation_level="REPEATABLE READ",readonly=True)
+                with reader.cursor() as cur:
+                    cur.execute("SET TRANSACTION SNAPSHOT %s",(snapshot,))
+                    cur.execute("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")
+                    assert cur.fetchone()==(250,)
+        assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(260,)]
+        assert systemd.call_count==1 and systemd.call_args.args[0]==["systemctl","start","irangate-pg-usage-tick.service"]
+    print("ONLINE_BACKUP_CHECKPOINT_PASS MVCC consistent, tick lock released, no VPN stop")
+    # Reset a test account without erasing its source ledger or block state.
+    spec=importlib.util.spec_from_file_location("reset_test",SCRIPTS/"irangate-pg-reset-client.py")
+    reset=importlib.util.module_from_spec(spec);spec.loader.exec_module(reset);reset.CLIENTS=clients
+    with psycopg2.connect(dsn) as db:
+        with db.cursor() as cur:
+            cur.execute("UPDATE clients SET is_blocked=true,block_reason='manual' WHERE client_name='long'")
+            cur.execute("SELECT count(*) FROM traffic_sources WHERE client_name='long'")
+            prior=cur.fetchone()
+            assert reset.reset_total(cur,"long")==180
+            cur.execute("SELECT is_blocked,block_reason FROM clients WHERE client_name='long'")
+            assert cur.fetchone()==(True,"manual")
+            cur.execute("SELECT count(*) FROM traffic_sources WHERE client_name='long'")
+            assert cur.fetchone()==prior
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='long'")==[(0,)]
+    print("RESET_BLOCK_PRESERVATION_PASS")
     print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
     print(f"POSTGRES_INTEGRATION_PASS 3000 accounts / 6000 node sessions: first={elapsed:.2f}s replay={replay:.2f}s")

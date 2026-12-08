@@ -119,7 +119,10 @@ def systemctl_is_active(unit: str) -> bool:
 
 
 @contextmanager
-def live_accounting_checkpoint(stage):
+def live_accounting_checkpoint(stage,
+        tick_lock_path=Path("/run/lock/irangate-pg-usage-tick.lock"),
+        wg_state=Path("/etc/irangate/wireguard-master.json"),
+        wg_lock_path=Path("/run/lock/irangate-wireguard.lock")):
     """Export a stable DB view and durable counters without stopping services.
 
     The usage tick's filesystem lock excludes concurrent counter commits
@@ -134,7 +137,7 @@ def live_accounting_checkpoint(stage):
         subprocess.run(["systemctl","start","irangate-pg-usage-tick.service"],check=True,timeout=60)
     with psycopg2.connect(db["IRANGATE_DB_DSN"],connect_timeout=5) as conn:
         conn.set_session(isolation_level="REPEATABLE READ",readonly=True)
-        with Path("/run/lock/irangate-pg-usage-tick.lock").open("a") as lock:
+        with tick_lock_path.open("a") as lock:
             deadline=time.monotonic()+15
             while True:
                 try:
@@ -149,9 +152,8 @@ def live_accounting_checkpoint(stage):
                     cur.execute("SET LOCAL statement_timeout='5s'")
                     cur.execute("SELECT pg_export_snapshot()")
                     snapshot=cur.fetchone()[0]
-                wg_state=Path("/etc/irangate/wireguard-master.json")
                 if wg_state.is_file():
-                    with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
+                    with wg_lock_path.open("a") as wg_lock:
                         # Refuse contention rather than holding the tick lock
                         # while waiting on a long configuration operation.
                         fcntl.flock(wg_lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -373,14 +375,17 @@ def copy_final_accounting_spool(stage):
         (target/name).mkdir(mode=0o700)
     shutil.copy2(source/"enabled",target/"enabled")
     shutil.copy2(source/"listener-map.json",target/"listener-map.json")
-    with journal.journal_lock():
+    with journal.journal_lock(blocking=False):
+        deadline=time.monotonic()+4
         pending=sorted((source/"finals").glob("*.json"))
-        if len(pending)>10000:
+        if len(pending)>2048:
             raise RuntimeError("OpenVPN final journal backlog too large for online backup")
         events=journal.final_events(paths=pending)
         if len(events)!=len(pending):
             raise RuntimeError("Pending OpenVPN accounting events could not be validated")
         for path,row in events:
+            if time.monotonic()>deadline:
+                raise RuntimeError("OpenVPN journal checkpoint exceeded 4 seconds; retry backup")
             start=journal.tracked_start_path(row)
             if start is None:
                 raise RuntimeError("OpenVPN final event has no matching start")

@@ -51,4 +51,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert snapshots.prune_acknowledged()==2
     assert not list((hook.SPOOL/"starts").glob("*.json"))
     assert not list((hook.SPOOL/"done").iterdir())
+    # Previous versions left an empty marker and an alias-only start.
+    legacy={"alias":"a"*64,"token":"b"*32}
+    import json
+    (hook.SPOOL/"starts"/("a"*64+".json")).write_text(json.dumps(legacy))
+    marker=hook.SPOOL/"done"/("b"*32);marker.touch()
+    os.utime(marker,(time.time()-90000,)*2)
+    assert snapshots.prune_acknowledged()==1
+    assert not list((hook.SPOOL/"starts").glob("*.json"))
 print("OpenVPN durable connect/final counter regression PASS")

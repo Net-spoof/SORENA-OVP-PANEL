@@ -154,10 +154,10 @@ def tracked_live_sample(row):
 
 
 @contextmanager
-def journal_lock():
+def journal_lock(blocking=True):
     fd=os.open(FINAL_SPOOL/"starts",os.O_RDONLY|os.O_DIRECTORY)
     try:
-        fcntl.flock(fd,fcntl.LOCK_EX)
+        fcntl.flock(fd,fcntl.LOCK_EX if blocking else fcntl.LOCK_EX|fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
@@ -171,7 +171,7 @@ def is_finalized(row):
 def acknowledge_final(path,row):
     token=row["final_accounting_id"]
     done=FINAL_SPOOL/"done"
-    done.mkdir(mode=0o700,exist_ok=True)
+    done.mkdir(mode=0o711,exist_ok=True)
     # Acknowledge and cleanup are serialized with the hook. Do not remove a
     # replacement final that arrived after the batch was read.
     with journal_lock():
@@ -189,38 +189,62 @@ def acknowledge_final(path,row):
         path.unlink(missing_ok=True)
 
 
-def prune_acknowledged(retention=86400,budget=512):
-    """Only acknowledged, closed epochs older than all status snapshots.
-    Keep the PostgreSQL ledger; never remove a pending or active start.
-    """
+def prune_acknowledged(retention=86400,budget=1024):
+    """Bounded cleanup of confirmed final events, including legacy v7 starts."""
     done=FINAL_SPOOL/"done"
     if not done.is_dir():
         return 0
     cutoff=time.time()-max(600,retention)
+    candidates={}
+    # Scan outside the journal lock; new connects/disconnects keep working.
+    with os.scandir(done) as entries:
+        for entry in entries:
+            if len(candidates)>=budget:
+                break
+            try:
+                if re.fullmatch(r"[0-9a-f]{32}",entry.name) and entry.is_file(follow_symlinks=False) and entry.stat().st_mtime<=cutoff:
+                    candidates[entry.name]=Path(entry.path)
+            except FileNotFoundError:
+                continue
+    aliases={}
+    legacy=set()
+    for token,marker in candidates.items():
+        immutable=FINAL_SPOOL/"starts"/("token-"+token+".json")
+        try:
+            aliases[token]=read_spool_json(immutable).get("alias")
+        except (OSError,ValueError):
+            try:
+                aliases[token]=read_spool_json(marker).get("alias")
+            except (OSError,ValueError):
+                legacy.add(token)
+    if legacy:
+        # Old versions used an empty done marker and only an alias index.
+        # Recover those mappings once outside the daemon lock.
+        for path in (FINAL_SPOOL/"starts").glob("*.json"):
+            if not re.fullmatch(r"[0-9a-f]{64}\.json",path.name):
+                continue
+            try:
+                record=read_spool_json(path)
+                token=record.get("token")
+                if token in legacy and record.get("alias")==path.stem:
+                    aliases[token]=path.stem
+                    legacy.remove(token)
+                    if not legacy:
+                        break
+            except (OSError,ValueError,TypeError):
+                continue
     count=0
-    with journal_lock():
-        with os.scandir(done) as entries:
-            for entry in entries:
-                if count>=budget:
-                    break
-                token=entry.name
-                if not re.fullmatch(r"[0-9a-f]{32}",token) or not entry.is_file(follow_symlinks=False) or entry.stat().st_mtime>cutoff:
-                    continue
-                if (FINAL_SPOOL/"finals"/(token+".json")).exists():
-                    continue
-                immutable=FINAL_SPOOL/"starts"/("token-"+token+".json")
-                try:
-                    record=read_spool_json(immutable)
-                except (OSError,ValueError):
-                    # Legacy empty done files lack an index. Handle below.
-                    try:
-                        record=read_spool_json(Path(entry.path))
-                    except (OSError,ValueError):
-                        continue
-                alias=record.get("alias","")
-                if not isinstance(alias,str) or not re.fullmatch(r"[0-9a-f]{64}",alias):
+    for token,alias in aliases.items():
+        if not isinstance(alias,str) or not re.fullmatch(r"[0-9a-f]{64}",alias):
+            continue
+        marker=candidates[token]
+        # Hold the lock only for one verified deletion, never a full scan.
+        with journal_lock():
+            try:
+                if marker.stat().st_mtime>cutoff or (FINAL_SPOOL/"finals"/(token+".json")).exists():
                     continue
                 index=FINAL_SPOOL/"starts"/(alias+".json")
+                immutable=FINAL_SPOOL/"starts"/("token-"+token+".json")
                 try:
                     current=read_spool_json(index)
                 except FileNotFoundError:
@@ -228,8 +252,24 @@ def prune_acknowledged(retention=86400,budget=512):
                 if current.get("token")==token:
                     index.unlink(missing_ok=True)
                 immutable.unlink(missing_ok=True)
-                Path(entry.path).unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
                 count+=1
+            except FileNotFoundError:
+                continue
+    return count
+
+
+def prune_acknowledged_if_due():
+    if not (FINAL_SPOOL/"done").is_dir():
+        return 0
+    marker=FINAL_SPOOL/".last-cleanup"
+    try:
+        if time.time()-marker.stat().st_mtime<300:
+            return 0
+    except FileNotFoundError:
+        pass
+    count=prune_acknowledged()
+    marker.touch(mode=0o600,exist_ok=True)
     return count
 
 
