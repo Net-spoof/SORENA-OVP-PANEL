@@ -161,6 +161,17 @@ def verify_ca(pki):
     if checked(["openssl","x509","-in",cert,"-pubkey","-noout"])!=checked(["openssl","pkey","-in",key,"-passin","pass:","-pubout"]):
         raise RuntimeError("Existing CA certificate/private key mismatch")
 
+def runtime_version(root):
+    with tempfile.TemporaryDirectory(prefix="surena-easyrsa-version-") as tmp:
+        env={k:v for k,v in os.environ.items() if not k.startswith("EASYRSA") and k not in ("OPENSSL_CONF","RANDFILE")}
+        env.update(EASYRSA=str(root),EASYRSA_PKI=str(Path(tmp)/"pki"))
+        result=invoke([root/"easyrsa","--version"],Path(tmp),env)
+        match=re.search(rb"(?m)^\s*Version:\s*(\d+)\.(\d+)\.(\d+)",result.stdout+result.stderr)
+        if result.returncode or not match:
+            raise RuntimeError("Unable to identify destination EasyRSA version")
+        return tuple(map(int,match.groups()))
+
+
 def repair(root,pki,backups,full=False,require_ca=False):
     if not (root/"easyrsa").is_file() or not pki.is_dir() or pki.is_symlink():
         raise RuntimeError("Destination EasyRSA runtime or PKI directory missing/unsafe")
@@ -175,7 +186,9 @@ def repair(root,pki,backups,full=False,require_ca=False):
         candidate=read_regular(root/CONFIG) if not (root/CONFIG).is_symlink() else (root/CONFIG).read_bytes()
     # Newer EasyRSA versions may manage their own generated config.
     # Legacy versions must have a destination runtime template.
-    legacy_safe=b"EASYRSA_SAFE_CONF" in script and b"makesafeconf" in script
+    version=runtime_version(root)
+    # 3.1.x retains legacy helper names but no longer requires a persistent SafeSSL file.
+    legacy_safe=version < (3,1,0) and b"EASYRSA_SAFE_CONF" in script and b"makesafeconf" in script
     if candidate is None and legacy_safe:
         raise RuntimeError("Destination EasyRSA configuration template missing")
     unsupported=bool(candidate and b"$ENV::EASYRSA_REQ_SERIAL" in candidate and b"EASYRSA_REQ_SERIAL" not in script)
@@ -222,7 +235,7 @@ def repair(root,pki,backups,full=False,require_ca=False):
                 else: path.unlink(missing_ok=True)
             raise
         print("EasyRSA configuration repaired; original configuration saved in "+str(safety))
-    if full: print("EasyRSA isolated request/sign/verify PASS; live CA unchanged")
+    if full: print("EasyRSA "+".".join(map(str,version))+" isolated request/sign/verify PASS; live CA unchanged")
     return len(changes)
 
 def main():

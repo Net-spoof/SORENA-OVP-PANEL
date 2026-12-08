@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (restore/compat.SAFE).unlink(missing_ok=True)
     compat.repair(root,restore,work/"backups",full=True,require_ca=True)
     assert hashes(restore)==before, "CA/issued/private/index/serial modified"
-    if b"EASYRSA_REQ_SERIAL" not in old:
+    if compat.runtime_version(root) < (3,1,0):
         assert b"EASYRSA_REQ_SERIAL" not in config.read_bytes()
         assert (restore/compat.SAFE).is_file()
         assert any(x.read_bytes()==original for x in (work/"backups").rglob(compat.CONFIG))

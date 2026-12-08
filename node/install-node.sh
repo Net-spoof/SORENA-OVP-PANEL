@@ -2202,6 +2202,9 @@ install_vpn_direct_bypass() {
   local_installer="$repo_root/scripts/install-vpn-direct-bypass.sh"
 
   if [ -f "$local_installer" ]; then
+    if [[ "${NODE_OFFLINE:-0}" == 1 ]]; then
+      [ -f "$repo_root/deploy/common/usr/local/sbin/irangate-vpn-direct-bypass" ] && [ -f "$repo_root/deploy/common/etc/systemd/system/irangate-vpn-direct-bypass.service" ] || { echo "Offline bypass assets missing" >&2; return 1; }
+    fi
     bash -n "$local_installer"
     bash "$local_installer" node
     return 0
@@ -2252,6 +2255,9 @@ main() {
   NODE_OFFLINE=0
   if [[ "${1:-}" == "--offline" ]]; then NODE_OFFLINE=1; shift; fi
   [ "$#" -eq 0 ] || { echo "Usage: install-node.sh [--offline|--repair-pki]" >&2; return 1; }
+  if [ -e "$ENV_FILE" ] || [ -e "$SERVER_DIR/server.conf" ] || [ -e "$EASYRSA_DIR/pki/ca.crt" ]; then
+    echo "Existing node detected. Use --repair-pki; fresh install will not overwrite it." >&2; return 1
+  fi
   if [[ "$NODE_OFFLINE" == 1 ]]; then PUBLIC_IP="$(hostname -I | awk '{print $1}')"; else PUBLIC_IP="$(detect_ip)"; fi
   echo "SURENA OpenVPN Node Installer"
   echo

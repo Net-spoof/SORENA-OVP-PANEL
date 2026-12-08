@@ -2307,6 +2307,39 @@ func createNodeHandler(w http.ResponseWriter, r *http.Request) {
 	sendSuccess(w, "Node created successfully", node)
 }
 
+func mergeNodeEdit(old, patch NodeConfig) NodeConfig {
+	if old.IsLocal {
+		patch.IsLocal = true
+		patch.AgentURL = "local"
+		patch.ID = "local"
+	} else {
+		// The node ID is an accounting, ACL and subscription identity.
+		// A display name, country or endpoint edit must never change it.
+		patch.ID = old.ID
+		patch.AgentURL = strings.TrimRight(patch.AgentURL, "/")
+		if patch.AgentURL == "" {
+			patch.AgentURL = old.AgentURL
+		}
+	}
+
+	if patch.Name == "" {
+		patch.Name = old.Name
+	}
+	if patch.Location == "" {
+		patch.Location = old.Location
+	}
+	if patch.Flag == "" {
+		patch.Flag = old.Flag
+	}
+	if patch.Token == "" {
+		patch.Token = old.Token
+	}
+	patch.CreatedAt = old.CreatedAt
+	patch.UpdatedAt = time.Now().Format(time.RFC3339)
+
+	return patch
+}
+
 func updateNodeHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 
@@ -2324,35 +2357,7 @@ func updateNodeHandler(w http.ResponseWriter, r *http.Request) {
 
 	for i := range nf.Nodes {
 		if nf.Nodes[i].ID == id {
-			if nf.Nodes[i].IsLocal {
-				patch.IsLocal = true
-				patch.AgentURL = "local"
-				patch.ID = "local"
-			} else {
-				// The node ID is an accounting, ACL and subscription identity.
-				// A display name, country or endpoint edit must never change it.
-				patch.ID = nf.Nodes[i].ID
-				patch.AgentURL = strings.TrimRight(patch.AgentURL, "/")
-				if patch.AgentURL == "" {
-					patch.AgentURL = nf.Nodes[i].AgentURL
-				}
-			}
-
-			if patch.Name == "" {
-				patch.Name = nf.Nodes[i].Name
-			}
-			if patch.Location == "" {
-				patch.Location = nf.Nodes[i].Location
-			}
-			if patch.Flag == "" {
-				patch.Flag = nf.Nodes[i].Flag
-			}
-			if patch.Token == "" {
-				patch.Token = nf.Nodes[i].Token
-			}
-			patch.CreatedAt = nf.Nodes[i].CreatedAt
-			patch.UpdatedAt = time.Now().Format(time.RFC3339)
-
+			patch = mergeNodeEdit(nf.Nodes[i], patch)
 			nf.Nodes[i] = patch
 			if err := saveNodesFile(nf); err != nil {
 				sendError(w, "Failed to save node: "+err.Error(), http.StatusInternalServerError)

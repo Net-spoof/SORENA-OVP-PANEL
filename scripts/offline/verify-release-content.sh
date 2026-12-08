@@ -39,6 +39,10 @@ require_file scripts/apply-panel-extras.sh
 require_file scripts/offline/install-master-from-bundle.sh
 require_file pkg/cmd/root.go
 require_file webpanel/backend/api.go
+require_file node/install-node.sh
+require_file node/easyrsa-compat.py
+require_text node/install-node.sh 'irangate-node-pki-compat'
+require_text node/install-node.sh '--repair-pki'
 
 # Correct Sanaei-inspired responsive layout + no dependence on cached CSS.
 require_text webpanel/frontend/clients.html 'css/clients-panel-v3.css?v=sanaei-20261025-v1'
