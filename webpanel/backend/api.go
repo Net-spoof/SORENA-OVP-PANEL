@@ -344,19 +344,33 @@ func generateToken(username string) (string, time.Time, error) {
 	tokenString, err := token.SignedString([]byte(JWTSecret))
 	return tokenString, expirationTime, err
 }
+const panelJWTMaxBytes = 4096
+
+func parsePanelJWT(raw string) (*Claims, error) {
+	if len(raw) == 0 || len(raw) > panelJWTMaxBytes || strings.Count(raw, ".") != 2 {
+		return nil, fmt.Errorf("invalid token format")
+	}
+	claims := &Claims{}
+	token, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (interface{}, error) {
+		return []byte(JWTSecret), nil
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
+	if err != nil || token == nil || !token.Valid || strings.TrimSpace(claims.Username) == "" {
+		return nil, fmt.Errorf("invalid or expired token")
+	}
+	return claims, nil
+}
+
+func panelBearerToken(r *http.Request) (*Claims, error) {
+	header := r.Header.Get("Authorization")
+	if len(header) > panelJWTMaxBytes+7 || !strings.HasPrefix(header, "Bearer ") {
+		return nil, fmt.Errorf("invalid authorization")
+	}
+	return parsePanelJWT(strings.TrimPrefix(header, "Bearer "))
+}
+
 func authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get("Authorization")
-		if authHeader == "" {
-			sendError(w, "Authorization header required", http.StatusUnauthorized)
-			return
-		}
-		tokenString := strings.Replace(authHeader, "Bearer ", "", 1)
-		claims := &Claims{}
-		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-			return []byte(JWTSecret), nil
-		})
-		if err != nil || !token.Valid {
+		if _, err := panelBearerToken(r); err != nil {
 			sendError(w, "Invalid or expired token", http.StatusUnauthorized)
 			return
 		}

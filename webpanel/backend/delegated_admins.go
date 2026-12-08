@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 )
 
@@ -914,20 +913,8 @@ func delegatedRequestAllowed(r *http.Request, principal delegatedPrincipal) bool
 
 func delegatedAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		if !strings.HasPrefix(authHeader, "Bearer ") {
-			sendError(w, "Authorization header required", http.StatusUnauthorized)
-			return
-		}
-		tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-		claims := &Claims{}
-		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-			if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-				return nil, fmt.Errorf("unexpected signing method")
-			}
-			return []byte(JWTSecret), nil
-		})
-		if err != nil || !token.Valid || strings.TrimSpace(claims.Username) == "" {
+		claims, err := panelBearerToken(r)
+		if err != nil {
 			sendError(w, "Invalid or expired token", http.StatusUnauthorized)
 			return
 		}

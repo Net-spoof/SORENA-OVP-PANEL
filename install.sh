@@ -491,7 +491,7 @@ install_dependencies() {
     fi
 }
 install_golang() {
-    local required_go_version="1.24.0"
+    local required_go_version="1.26.11"
 
     # Prefer the modern Go toolchain installed in /usr/local/go.
     if [[ -x /usr/local/go/bin/go ]]; then
@@ -520,12 +520,20 @@ install_golang() {
     fi
 
     GO_VERSION="$required_go_version"
-    GO_ARCH="amd64"
-    wget -q -O /tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz \
-        https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
+    local checksum archive
+    case "$(uname -m)" in
+        x86_64) GO_ARCH=amd64; checksum=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec ;;
+        aarch64) GO_ARCH=arm64; checksum=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e ;;
+        *) log_error "Unsupported Go architecture"; exit 1 ;;
+    esac
+    archive="$(mktemp /tmp/surena-go.XXXXXXXX)"
+    if ! wget -q -O "$archive" "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" ||
+       ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c --status; then
+        rm -f "$archive"; log_error "Go download/checksum failed"; exit 1
+    fi
     rm -rf /usr/local/go
-    tar -C /usr/local -xzf /tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
-    rm /tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
+    tar -C /usr/local -xzf "$archive"
+    rm -f "$archive"
     export PATH="/usr/local/go/bin:$PATH"
     echo 'export PATH="/usr/local/go/bin:$PATH"' >> /etc/profile
     if command -v go &> /dev/null; then

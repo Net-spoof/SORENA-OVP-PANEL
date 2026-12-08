@@ -127,7 +127,11 @@ for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate
     python3 -m py_compile "$SRC/deploy/master/scripts/$tool"
     python3 "$SRC/deploy/master/scripts/$tool" --self-test
 done
-log "Compiling SURENA Master and CLI without installing them"
+# Both modules require the security-patched Go version. Let the Go command
+# obtain the exact signed toolchain without modifying /usr/local/go.
+export GOTOOLCHAIN=go1.26.11
+[[ "$(go env GOVERSION)" == go1.26.11 ]] || die "Required patched Go toolchain unavailable"
+log "Compiling SURENA Master and CLI without installing them (Go $(go env GOVERSION))"
 (cd "$SRC/webpanel/backend" && go test -count=1 ./... && CGO_ENABLED=0 go build -trimpath -o "$WORK/build/webpanel" .)
 (cd "$SRC" && CGO_ENABLED=0 go build -trimpath -o "$WORK/build/cli" ./main.go)
 bash -n "$SRC/scripts/ovp-panel"

@@ -1,0 +1,35 @@
+name: Go dependency security gate
+on:
+  push:
+    branches: ['feature/wireguard-port-locations', l2tp-dev]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: |
+            go.sum
+            webpanel/backend/go.sum
+      - name: Verify locked dependencies and test both modules
+        run: |
+          export GOTOOLCHAIN=local
+          go version
+          go mod verify
+          go test -mod=readonly ./...
+          (cd webpanel/backend && go mod verify && go test -mod=readonly -race ./...)
+      - name: Fail on reachable vulnerabilities
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+          (cd webpanel/backend && "$(go env GOPATH)/bin/govulncheck" ./...)
+      - name: Confirm module manifests unchanged
+        run: git diff --exit-code -- go.mod go.sum webpanel/backend/go.mod webpanel/backend/go.sum

@@ -24,6 +24,8 @@ bash "$ROOT/scripts/offline/verify-release-content.sh" "$ROOT"
 
 echo "[builder] Building Go binaries"
 export CGO_ENABLED=0
+export GOTOOLCHAIN=go1.26.11
+[[ "$(go env GOVERSION)" == go1.26.11 ]] || { echo "Required patched Go compiler missing" >&2; exit 1; }
 ( cd "$ROOT/webpanel/backend" &&
   go test -run '^(TestTelegramBackup|TestBackupImport)' -count=1 ./... &&
   go build -trimpath -o "$PAYLOAD/offline-assets/irangate-webpanel" . )
