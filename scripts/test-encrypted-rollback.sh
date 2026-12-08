@@ -17,9 +17,33 @@ printf '%s' 'simulated binary dump' | "$BIN" --seal-rollback-stream "$WORK/postg
 printf '%s' 'simulated binary dump' > "$WORK/expected"
 "$BIN" --open-rollback-stream "$WORK/postgresql.dump.enc" | cmp "$WORK/expected" -
 cp "$WORK/rollback.tar.gz.enc" "$WORK/tamper.tar.gz.enc"
-printf '\001' | dd of="$WORK/tamper.tar.gz.enc" bs=1 seek=64 conv=notrunc status=none
+python3 - "$WORK/tamper.tar.gz.enc" <<'PY'
+import sys
+with open(sys.argv[1],"r+b") as f:
+    f.seek(64)
+    b=f.read(1)
+    f.seek(64)
+    f.write(bytes([b[0]^1]))
+PY
 if "$BIN" --open-rollback-stream "$WORK/tamper.tar.gz.enc" > "$WORK/rejected"; then echo "tampered archive accepted" >&2; exit 1; fi
 [[ ! -s "$WORK/rejected" ]]
+# Test the actual historical migration entry point on a disposable tree.
+RAW="$(mktemp -d /root/surena-code-rollback.CI-XXXXXXXX)"
+trap 'rm -rf -- "$WORK" "$RAW" "$RAW.tar.gz.enc"' EXIT
+export SURENA_ROLLBACK_READER="$BIN"
+printf '%s' 'test database bytes' > "$RAW/postgresql.dump"
+mkdir "$RAW/clients"
+printf '%s' 'test user' > "$RAW/clients/user.json"
+bash scripts/migrate-legacy-rollbacks.sh --seal "$RAW"
+[[ -f "$RAW/postgresql.dump" && -f "$RAW.tar.gz.enc" ]]
+touch "$RAW/new-unarchived-file"
+if bash scripts/migrate-legacy-rollbacks.sh --remove-verified-raw "$RAW"; then echo "extra file ignored" >&2; exit 1; fi
+[[ -f "$RAW/new-unarchived-file" ]]
+rm "$RAW/new-unarchived-file"
+bash scripts/migrate-legacy-rollbacks.sh --remove-verified-raw "$RAW"
+[[ ! -e "$RAW" ]]
+"$BIN" --open-rollback-stream "$RAW.tar.gz.enc" | tar -C "$WORK/recovered" -xzf -
+[[ "$(cat "$WORK/recovered/$(basename "$RAW")/postgresql.dump")" == "test database bytes" ]]
 printf '%s\n' 'different-key-for-isolated-CI' > "$SURENA_BACKUP_PASSWORD_FILE"
 if "$BIN" --verify-rollback "$WORK/rollback.tar.gz.enc"; then echo "wrong key accepted" >&2; exit 1; fi
 echo "Encrypted rollback stream, verified extraction and tamper rejection PASS"

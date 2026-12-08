@@ -206,7 +206,9 @@ then
     die "Encrypted PostgreSQL dump failed"
 fi
 "$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending.dump.enc"
-"$BACK/recovery-webpanel" --open-rollback-stream "$BACK/.pending.dump.enc" | pg_restore --list >/dev/null
+# pg_restore --list may stop after the TOC; drain the remainder so the
+# authenticated reader must finish without SIGPIPE.
+"$BACK/recovery-webpanel" --open-rollback-stream "$BACK/.pending.dump.enc" | (pg_restore --list >/dev/null && cat >/dev/null)
 mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"
 sync -f "$BACK"
 ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
