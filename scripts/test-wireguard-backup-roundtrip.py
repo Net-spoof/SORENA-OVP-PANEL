@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Isolated restore regression; never invokes systemd or touches live files."""
+import base64
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+SCRIPTS=Path(__file__).resolve().parents[1]/"deploy/master/scripts"
+sys.path.insert(0,str(SCRIPTS))
+def load(name,file):
+    spec=importlib.util.spec_from_file_location(name,SCRIPTS/file)
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+imp=load("backup_import_test","irangate-backup-v2-import.py")
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp);archive=root/"archive"
+    (archive/"config").mkdir(parents=True)
+    clients=archive/"runtime/database/clients";clients.mkdir(parents=True)
+    key=lambda n:base64.b64encode(bytes([n])*32).decode()
+    ident="a"*32
+    def peer(ip,n):
+        return dict(id=ident,ip=ip,private=key(n),public=key(n+1),rx=123,tx=456,raw_rx=5,raw_tx=6,interface="old",last_handshake=123,session_started_at=100)
+    primary=dict(host="example.com",port=51820,address="10.77.0.1/16",private=key(1),public=key(2),dns=["1.1.1.1"],mtu=1420,peers={"alice":peer("10.77.0.2",3)})
+    primary["locations"]={"extra":dict(host="example.com",port=51821,address="10.78.0.1/16",private=key(5),public=key(6),name="Extra",enabled=True,tproxy_port=12601,dns=["9.9.9.9","1.1.1.1"],mtu=1280,peers={"alice":peer("10.78.0.2",7)})}
+    (clients/"alice.json").write_text(json.dumps(dict(wireguard_enabled=True,wireguard_primary=True,wireguard_locations=["extra"],wireguard_credential_id=ident)))
+    source=archive/"config/wireguard-master.json";source.write_text(json.dumps(primary))
+    (archive/"manifest.json").write_text(json.dumps({"components":["master-wireguard"]}))
+    imp.validate_wireguard_archive(archive)
+    destination=root/"restored.json";stats=root/"stats.json";stats.touch()
+    imp.restore_wireguard_store(archive,destination,root/"lock",stats)
+    restored=json.loads(destination.read_text())
+    assert destination.stat().st_mode & 0o777==0o600 and not stats.exists()
+    for old,new in [(primary,restored),(primary["locations"]["extra"],restored["locations"]["extra"])]:
+        for field in ("private","public","address","port","dns","mtu"): assert old[field]==new[field]
+        for field in ("private","public","id","rx","tx"): assert old["peers"]["alice"][field]==new["peers"]["alice"][field]
+        assert new["peers"]["alice"]["raw_rx"]==new["peers"]["alice"]["session_started_at"]==0
+    with patch.object(imp.subprocess,"run") as run:
+        run.return_value.stdout=json.dumps({"running":True,"locations":[{"id":"extra","running":True}]})
+        assert imp.activate_restored_wireguard(archive,state_path=destination,rules_file=root/"no-rules.json")["wireguard_running"]
+        assert any(call.args[0]==["systemctl","start","irangate-wireguard.service"] for call in run.call_args_list)
+        run.return_value.stdout=json.dumps({"running":True,"locations":[{"id":"extra","running":False}]})
+        try:
+            imp.activate_restored_wireguard(archive,state_path=destination,rules_file=root/"no-rules.json")
+            raise AssertionError("Partial restore was reported successful")
+        except RuntimeError:
+            pass
+    source.unlink()
+    try:
+        imp.validate_wireguard_archive(archive)
+        raise AssertionError("Missing credential store accepted")
+    except RuntimeError:
+        pass
+print("WireGuard backup key/counter/location restore and activation regression PASS")

@@ -2120,14 +2120,12 @@ def restore_optional_file(
         )
 
 
-def restore_filesystem(
-    root: Path,
-) -> None:
-
+def restore_wireguard_store(root, wg_dest=Path("/etc/irangate/wireguard-master.json"),
+                            lock_path=Path("/run/lock/irangate-wireguard.lock"),
+                            stats_path=Path("/opt/irangate/traffic/wireguard_current_stats.json")):
     wg_source = root / "config/wireguard-master.json"
-    wg_dest = Path("/etc/irangate/wireguard-master.json")
     if wg_source.is_file() or wg_dest.is_file():
-        with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
+        with lock_path.open("a") as wg_lock:
             fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)
             if wg_source.is_file():
                 state = json.loads(wg_source.read_text())
@@ -2144,8 +2142,11 @@ def restore_filesystem(
                     if os.path.exists(temporary): os.unlink(temporary)
             else:
                 wg_dest.unlink(missing_ok=True)
-            Path("/opt/irangate/traffic/wireguard_current_stats.json").unlink(missing_ok=True)
+            stats_path.unlink(missing_ok=True)
 
+
+def restore_filesystem(root: Path) -> None:
+    restore_wireguard_store(root)
     log(
         "restoring client database directory"
     )
@@ -2779,16 +2780,14 @@ def restore_wireguard_routing_data(root):
             fail("WireGuard archive has no routing data; destination has existing rules")
 
 
-def activate_restored_wireguard(root, start=True):
+def activate_restored_wireguard(root, start=True, state_path=Path("/etc/irangate/wireguard-master.json"), rules_file=Path("/opt/irangate/routing/rules.json")):
     unit="irangate-wireguard.service"
-    state_path=Path("/etc/irangate/wireguard-master.json")
     if not state_path.is_file():
         subprocess.run(["systemctl","disable","--now",unit],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         return {"wireguard_present":False,"wireguard_running":False}
     if not start:
         return {"wireguard_present":True,"wireguard_running":False}
     state=json.loads(state_path.read_text())
-    rules_file=Path("/opt/irangate/routing/rules.json")
     rules=json.loads(rules_file.read_text()).get("rules",[]) if rules_file.is_file() else []
     bound=any(str(rule.get("inboundTag","")).startswith("wireguard-") and rule.get("enabled",True) for rule in rules)
     if bound and (not Path("/usr/local/bin/irangate-routing").is_file() or not shutil.which("sing-box")):
@@ -2888,8 +2887,13 @@ def perform_restore(
             import_root,
         )
 
-        if (import_root / "config/wireguard-master.json").is_file() and (not Path("/usr/local/sbin/irangate-wireguard").is_file() or not shutil.which("wg")):
-            fail("Install the WireGuard-capable Master runtime before restoring this archive")
+        if (import_root / "config/wireguard-master.json").is_file():
+            if not Path("/usr/local/sbin/irangate-wireguard").is_file() or not shutil.which("wg"):
+                fail("Install the WireGuard-capable Master runtime before restoring this archive")
+            if "irangate-pg-usage-tick.timer" not in active_timers:
+                fail("Accounting timer must be active before WireGuard restore")
+        if (import_root/"config/openvpn-final-accounting").is_dir() and not Path("/usr/local/bin/irangate-openvpn-accounting-hook.py").is_file():
+            fail("Install the current OpenVPN accounting hook before restore")
         safety_archive = (
             create_safety_backup()
         )

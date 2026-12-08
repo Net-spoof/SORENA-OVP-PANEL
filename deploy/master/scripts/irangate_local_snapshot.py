@@ -137,12 +137,12 @@ def acknowledge_final(path,row):
     path.unlink(missing_ok=True)
 
 
-def final_events(limit=10000):
+def final_events(limit=10000,paths=None):
     result=[]
     directory=FINAL_SPOOL/"finals"
     if not directory.is_dir():
         return result
-    for path in sorted(directory.glob("*.json"))[:limit]:
+    for path in (sorted(directory.glob("*.json"))[:limit] if paths is None else paths):
         try:
             row=read_spool_json(path)
             token=row.get("final_accounting_id","")

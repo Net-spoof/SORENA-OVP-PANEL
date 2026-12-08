@@ -18,6 +18,7 @@ on:
       - 'webpanel/backend/client_lifecycle.go'
       - 'scripts/test-pg-accounting-scale.py'
       - 'scripts/test-openvpn-final-accounting.py'
+      - 'scripts/test-wireguard-backup-roundtrip.py'
       - 'scripts/enable-openvpn-final-accounting.py'
       - 'scripts/backup-v2/irangate-backup-v2-import-wrapper'
       - 'scripts/irangate-openvpn-port-locations'
@@ -42,6 +43,7 @@ on:
       - 'webpanel/backend/client_lifecycle.go'
       - 'scripts/test-pg-accounting-scale.py'
       - 'scripts/test-openvpn-final-accounting.py'
+      - 'scripts/test-wireguard-backup-roundtrip.py'
       - 'scripts/enable-openvpn-final-accounting.py'
       - 'scripts/backup-v2/irangate-backup-v2-import-wrapper'
       - 'scripts/irangate-openvpn-port-locations'
@@ -66,6 +68,7 @@ jobs:
           python3 deploy/master/scripts/irangate-pg-usage-tick.py --self-test
           python3 deploy/master/scripts/irangate-pg-sync-clients.py --self-test
           python3 scripts/test-openvpn-final-accounting.py
+          python3 scripts/test-wireguard-backup-roundtrip.py
           python3 -m py_compile scripts/enable-openvpn-final-accounting.py
           python3 deploy/master/scripts/irangate-node-usage-sync.py --self-test
           python3 -m py_compile scripts/irangate-openvpn-port-locations

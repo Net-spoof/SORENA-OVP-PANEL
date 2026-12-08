@@ -384,8 +384,9 @@ def copy_final_accounting_spool(stage):
         (target/name).mkdir(mode=0o700)
     shutil.copy2(source/"enabled",target/"enabled")
     shutil.copy2(source/"listener-map.json",target/"listener-map.json")
-    events=journal.final_events(limit=1000000)
-    if len(events)!=len(list((source/"finals").glob("*.json"))):
+    pending=sorted((source/"finals").glob("*.json"))
+    events=journal.final_events(paths=pending)
+    if len(events)!=len(pending):
         raise RuntimeError("Pending OpenVPN accounting events could not be validated")
     for path,row in events:
         start=journal.tracked_start_path(row)
