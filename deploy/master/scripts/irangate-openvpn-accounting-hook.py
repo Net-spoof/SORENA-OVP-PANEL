@@ -153,7 +153,7 @@ def _record_disconnect(listener,env):
     rx,tx=int(env["bytes_received"]),int(env["bytes_sent"])
     if min(rx,tx)<0 or rx+tx>2**63-1:
         raise ValueError("invalid final counter")
-    row=dict(client_name=value[1],status_file=value[0],connected_since=datetime.fromtimestamp(value[2],timezone.utc).isoformat().replace("+00:00","Z"),virtual_ip=value[3],real_address=remote+":"+str(port),current_received=rx,current_sent=tx,current_total=rx+tx,connected=False,schema_version=6,counter_kind="openvpn_session",final_accounting_id=token)
+    row=dict(client_name=value[1],status_file=value[0],connected_since=datetime.fromtimestamp(value[2],timezone.utc).isoformat().replace("+00:00","Z"),virtual_ip=value[3],real_address=remote,current_received=rx,current_sent=tx,current_total=rx+tx,connected=False,schema_version=6,counter_kind="openvpn_session",final_accounting_id=token)
     # Retain the greatest final counters on duplicate notification.
     target=SPOOL/"finals"/(token+".json")
     try:
