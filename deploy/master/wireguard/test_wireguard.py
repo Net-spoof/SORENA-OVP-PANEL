@@ -53,9 +53,11 @@ with tempfile.TemporaryDirectory() as d:
             state["host"] = "new.example.com"
             assert "Endpoint = new.example.com:51820" in wg.config(state,name)
         with patch.object(wg, "database_eligibility", return_value={name:(True,1,1)}), patch.object(wg,"run"):
-            assert not wg.eligible(name,peer,{name:(True,1,1)})
+            # Even with the budget full, a new WG handshake must reach the
+            # global enforcer; a non-WG session cannot have fixed priority.
+            assert wg.eligible(name,peer,{name:(True,1,1)})
             wg.snapshot(state)
-            assert not json.loads(wg.STATS.read_text())[0]["connected"]
+            assert json.loads(wg.STATS.read_text())[0]["connected"]
     # Offline settings migration must retain keys, IDs and counters.
     with patch.object(wg,"iface_identity",return_value=None), patch.object(wg,"validate_route_overlap"):
         previous = json.loads(json.dumps(state))
@@ -159,14 +161,26 @@ with tempfile.TemporaryDirectory() as d:
             with patch.object(wg,"database_eligibility",return_value={name:(True,2,0)}):
                 rows = wg.snapshot(child,publish=False)
                 assert rows[0]["current_received"] == saved["rx"] and not rows[0]["connected"]
-    # Shared connection budget: OpenVPN/IKEv2/remote sessions use slots first.
-    candidates = [(name,None,100),(name,"turkey",101),(name,"finland",102)]
-    assert wg.admission_plan(candidates,{name:(True,1,0)}) == {(name,None)}
-    assert wg.admission_plan(candidates,{name:(True,2,1)}) == {(name,None)}
-    assert wg.admission_plan(candidates,{name:(True,2,2)}) == set()
-    assert wg.admission_plan(candidates,{name:(False,5,0)}) == set()
-    assert wg.admission_plan([(name,None,0),(name,"turkey",101)],{name:(True,1,0)}) == {(name,"turkey")}
-    assert wg.admission_plan([(name,None,0),(name,"turkey",0)],{name:(True,1,0)}) == {(name,None),(name,"turkey")}
+    # Keep a stable observed epoch through periodic rekeys, but permit a new
+    # handshake on any selected port, including when another protocol is live.
+    epoch={}
+    assert wg.observe_handshake(epoch,100,101)==100
+    assert wg.observe_handshake(epoch,220,221)==100
+    assert wg.observe_handshake(epoch,340,341)==100
+    assert wg.observe_handshake(epoch,340,521)==0
+    assert wg.observe_handshake(epoch,530,531)==530
+    assert wg.observe_handshake(epoch,0,532)==0
+    assert wg.observe_handshake(epoch,540,541)==540
+    assert wg.observe_handshake({"last_handshake":100},110,111)==100
+    assert wg.observe_handshake({"last_handshake":100,"session_started_at":0},110,111)==110
+    assert wg.eligible(name,peer,{name:(True,1,5)})
+    assert not wg.eligible(name,peer,{name:(False,1,0)})
+    with patch.object(wg,"apply_peer_action") as action:
+        peer["session_started_at"]=100
+        assert not wg.kick_observed_session(state,name,"wireguard@"+peer["id"],101)
+        assert not action.called
+        assert wg.kick_observed_session(state,name,"wireguard@"+peer["id"],100)
+        action.assert_called_once_with(state,name,"kick-session")
     # Create-time DNS and MTU must be validated before starting a listener.
     with patch.object(wg,"iface_identity",return_value="boot:20"), patch.object(wg,"validate_route_overlap"), patch.object(wg,"run") as command, patch.object(wg,"keypair",return_value=("secret","public")), patch.object(wg,"start") as start:
         command.return_value.stdout = ""

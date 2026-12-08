@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def query(sql,args=()):
         with psycopg2.connect(dsn) as db:
             with db.cursor() as cur:
-                cur.execute(sql,args)
+                cur.execute(sql,args if args else None)
                 return cur.fetchall()
     account("alive");account("victim")
     mixed=[wg_row("alive","c"*32,30),wg_row("alive","d"*32,40)]
@@ -101,4 +101,29 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(6000,)]
     replay=apply()
     assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(300000,)]
+    # Execute the actual production ranking SQL over every ordered pair of
+    # protocol/listener sources; no privileged VPN services are required.
+    import ast
+    from itertools import permutations
+    tree=ast.parse((SCRIPTS/"irangate-pg-enforcer.py").read_text())
+    rank_sql=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="OLDEST_EXCESS_SESSIONS_SQL" for t in n.targets))
+    with psycopg2.connect(dsn) as db:
+        with db.cursor() as cur:
+            cur.execute("INSERT INTO clients(client_name,max_connections) VALUES('rank-test',1)")
+            variants=[("wireguard","primary"),("wireguard","extra"),("local","master"),("remote1","node"),("ikev2","sa")]
+            for older,newer in permutations(variants,2):
+                cur.execute("DELETE FROM active_sessions WHERE client_name='rank-test'")
+                for (source,fp),age in [(older,20),(newer,5)]:
+                    cur.execute("INSERT INTO active_sessions(source_id,client_name,session_fingerprint,connected_since,last_seen) VALUES(%s,'rank-test',%s,now()-(%s*interval '1 second'),now())",(source,fp,age))
+                cur.execute(rank_sql,("rank-test",1,1))
+                got=cur.fetchall()
+                assert len(got)==1 and (got[0][0],got[0][2])==older,(older,newer,got)
+                cur.execute(rank_sql,("rank-test",2,1))
+                assert not cur.fetchall(),"Do not evict within the limit"
+            cur.execute("DELETE FROM active_sessions WHERE client_name='rank-test'")
+            for idx,(source,fp) in enumerate(variants):
+                cur.execute("INSERT INTO active_sessions(source_id,client_name,session_fingerprint,connected_since,last_seen) VALUES(%s,'rank-test',%s,now()-(%s*interval '1 second'),now())",(source,fp,50-idx*10))
+            cur.execute(rank_sql,("rank-test",3,10))
+            assert [(row[0],row[2]) for row in cur.fetchall()]==variants[:2]
+    print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
     print(f"POSTGRES_INTEGRATION_PASS 3000 accounts / 6000 node sessions: first={elapsed:.2f}s replay={replay:.2f}s")

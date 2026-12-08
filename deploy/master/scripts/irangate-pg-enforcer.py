@@ -312,6 +312,24 @@ def guarded_budget(value, default=12):
         return default
 
 
+# Oldest observed sessions are evicted, regardless of protocol. Recompute
+# the current excess count in this same query to avoid stale over-eviction.
+OLDEST_EXCESS_SESSIONS_SQL = """
+    SELECT source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen
+    FROM (
+        SELECT s.*, row_number() OVER (
+            ORDER BY s.connected_since ASC NULLS FIRST,s.source_id,s.session_fingerprint
+        ) AS age_rank, count(*) OVER () AS live_count
+        FROM active_sessions s JOIN clients c USING(client_name)
+        WHERE s.client_name=%s AND s.last_seen>now()-interval '45 seconds'
+          AND c.is_enabled AND NOT c.is_blocked
+    ) ranked
+    WHERE age_rank <= live_count-%s
+    ORDER BY age_rank
+    LIMIT %s
+"""
+
+
 def lock_current_account(cur,name,limit=None,expiry=None,max_conn=None):
     # Recheck a candidate immediately before changing runtime state. Deletion
     # and renewal cannot overwrite an account concurrently during this action.
@@ -1026,14 +1044,7 @@ with conn.cursor() as cur:
             if not lock_current_account(cur,name,max_conn=max_conn):
                 conn.rollback()
                 continue
-            cur.execute("""
-                SELECT source_id, client_name, session_fingerprint,
-                       real_address, virtual_ip, connected_since, last_seen
-                FROM active_sessions
-                WHERE client_name = %s AND last_seen > now()-interval '45 seconds'
-                ORDER BY (source_id = 'wireguard') DESC, connected_since NULLS FIRST, last_seen ASC
-                LIMIT %s
-            """, (name, 1 if guarded else extra))
+            cur.execute(OLDEST_EXCESS_SESSIONS_SQL,(name,max_conn,1 if guarded else extra))
 
             old_sessions = cur.fetchall()
 
@@ -1065,7 +1076,10 @@ with conn.cursor() as cur:
                         """, (source_id, client_name, session_fp))
 
                 elif str(source_id) == "wireguard":
-                    ok, msg = wireguard_cmd("kick-session", client_name, session_fp)
+                    if connected_since is None:
+                        ok,msg = False,"missing observed session start"
+                    else:
+                        ok, msg = wireguard_cmd("kick-session", client_name, session_fp,connected_since.isoformat())
                     result.update(action="wireguard_kick", ok=bool(ok), message=msg)
                     if ok:
                         cur.execute("DELETE FROM active_sessions WHERE source_id=%s AND client_name=%s AND session_fingerprint=%s", (source_id, client_name, session_fp))

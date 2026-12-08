@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestConnectionLimitKeepsOldestSessions(
+func TestConnectionLimitKeepsNewestSessions(
 	t *testing.T,
 ) {
 	now :=
@@ -62,10 +62,10 @@ func TestConnectionLimitKeepsOldestSessions(
 	}
 
 	if excess[0].ClientID !=
-		"finland-new" {
+		"primary-old" {
 
 		t.Fatalf(
-			"expected newest session to be killed, got %+v",
+			"expected oldest session to be killed, got %+v",
 			excess[0],
 		)
 	}

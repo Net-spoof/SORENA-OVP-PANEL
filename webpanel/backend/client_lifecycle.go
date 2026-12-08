@@ -690,7 +690,7 @@ func connectionLimitExcessSessions(
 
 	return append(
 		[]localOpenVPNSession(nil),
-		ordered[limit:]...,
+		ordered[:len(ordered)-limit]...,
 	)
 }
 
@@ -772,7 +772,7 @@ func CheckConnectionLimits() error {
 			limit = 1
 		}
 
-		limits[strings.ToLower(name)] = limit
+		limits[name] = limit
 	}
 
 	grouped := make(
@@ -780,9 +780,7 @@ func CheckConnectionLimits() error {
 	)
 
 	for _, session := range sessions {
-		key := strings.ToLower(
-			session.ClientName,
-		)
+		key := session.ClientName
 
 		grouped[key] = append(
 			grouped[key],
@@ -823,7 +821,7 @@ func CheckConnectionLimits() error {
 			}
 
 			log.Printf(
-				"Connection limit enforced for %s: killed excess newest session %s, active=%d, limit=%d",
+				"Connection limit enforced for %s: killed excess oldest session %s, active=%d, limit=%d",
 				session.ClientName,
 				session.RealAddress,
 				len(clientSessions),

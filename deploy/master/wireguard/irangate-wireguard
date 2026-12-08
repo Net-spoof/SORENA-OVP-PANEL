@@ -487,9 +487,14 @@ def capture(state):
         if key not in transfer:
             p["raw_rx"] = p["raw_tx"] = 0
             p["interface"] = None
+            p["session_started_at"] = 0
+            p["last_handshake"] = 0
             continue
         rx, tx = map(int, transfer[key])
         same = p.get("interface") == identity
+        if not same:
+            p["session_started_at"] = 0
+            p["last_handshake"] = 0
         p["rx"] += delta(p.get("raw_rx", 0) if same else 0, rx)
         p["tx"] += delta(p.get("raw_tx", 0) if same else 0, tx)
         p.update(raw_rx=rx, raw_tx=tx, interface=identity)
@@ -502,7 +507,7 @@ def detach(state, peer):
         # Persist the last observable bytes before destroying kernel counters.
         capture(state)
         run("wg", "set", IFACE, "peer", peer["public"], "remove")
-    peer.update(raw_rx=0, raw_tx=0, interface=None)
+    peer.update(raw_rx=0, raw_tx=0, interface=None, session_started_at=0, last_handshake=0)
     save(state)
 
 
@@ -554,14 +559,8 @@ def database_eligibility():
                    AND (c.traffic_limit_bytes = 0 OR
                         COALESCE(t.total_bytes,0) < c.traffic_limit_bytes)),
                   c.max_connections,
-                  COALESCE(s.active,0)
+                  0
                 FROM clients c LEFT JOIN traffic_totals t USING (client_name)
-                LEFT JOIN (
-                    SELECT client_name,count(*) AS active FROM active_sessions
-                    WHERE source_id <> 'wireguard'
-                      AND last_seen > now()-interval '45 seconds'
-                    GROUP BY client_name
-                ) s USING (client_name)
                 WHERE c.block_reason IS DISTINCT FROM 'deleted'
             """)
             return {name: (allowed, maximum, active) for name, allowed, maximum, active in cur}
@@ -569,7 +568,10 @@ def database_eligibility():
 
 def eligible(name, peer, allowed):
     permitted, maximum, active = allowed.get(name, (False, 1, 0))
-    return (metadata_selected(name, peer) and metadata_permits(name) and permitted and active < max(1, maximum)
+    # A new authenticated handshake must be observable even when the account
+    # already has a full connection budget. PostgreSQL's global enforcer
+    # chooses the oldest excess session across ALL protocols afterward.
+    return (metadata_selected(name, peer) and metadata_permits(name) and permitted
             and not peer.get("quarantined", False)
             and peer.get("hold_until", 0) <= time.time()
             and not (Path("/etc/openvpn/blocked-clients") / name).exists())
@@ -587,67 +589,41 @@ def read_eligibility():
         return {}
 
 
-def admission_plan(candidates, allowed):
-    """Allocate remaining account slots across ALL WireGuard listeners.
-    Prefer existing handshakes; idle peers may compete for a free slot until
-    the next poll. The next poll detaches all excess peers, not just one port.
-    candidates: (client, location, handshake), already eligibility-filtered.
-    """
-    by_name = {}
-    for name, location, hs in candidates:
-        by_name.setdefault(name, []).append((location, hs))
-    admitted = set()
-    for name, entries in by_name.items():
-        permitted, maximum, other = allowed.get(name, (False, 1, 0))
-        if not permitted:
-            continue
-        slots = max(0, max(1, maximum) - other)
-        active = sorted((loc for loc, hs in entries if hs), key=lambda loc: (loc is not None, loc or ""))
-        for loc in active[:slots]:
-            admitted.add((name, loc))
-        if len(active) < slots:
-            admitted.update((name, loc) for loc, hs in entries if not hs)
-    return admitted
+def observe_handshake(peer, hs, now):
+    """First handshake of an observed active epoch, not periodic rekeys."""
+    if not 0 < hs <= now or now-hs > FRESH:
+        peer["session_started_at"] = 0
+        return 0
+    last = int(peer.get("last_handshake") or 0)
+    started = int(peer.get("session_started_at") or 0)
+    if not started or hs < last or hs-last > FRESH:
+        # On upgrade, retain the earliest known handshake for an existing
+        # epoch where possible. Never promote an ordinary rekey to new.
+        started = last if not started and 0 < last <= hs and hs-last <= FRESH and "session_started_at" not in peer else hs
+    peer["session_started_at"] = started
+    peer["last_handshake"] = hs
+    return started
 
 
 def snapshot_all(root):
     allowed = read_eligibility()
-    samples, candidates = {}, []
-    now = time.time()
-
-    def collect(state):
-        sample = capture(state)
-        samples[LOCATION] = sample
-        if not iface_identity() or not state.get("enabled", True):
-            return
-        for name, peer in state["peers"].items():
-            if not eligible(name, peer, allowed):
-                continue
-            hs = int((sample[1].get(peer["public"]) or [0])[0])
-            candidates.append((name, LOCATION, hs if 0 < hs <= now and now-hs <= FRESH else 0))
-
-    collect(root)
+    rows = snapshot(root, publish=False, allowed=allowed)
     for ident in sorted(root.get("locations", {})):
         with location_context(root, ident) as child:
-            collect(child)
-    admitted = admission_plan(candidates, allowed)
-    rows = snapshot(root, publish=False, sample=samples[None], allowed=allowed, admitted=admitted)
-    for ident in sorted(root.get("locations", {})):
-        with location_context(root, ident) as child:
-            rows.extend(snapshot(child, publish=False, sample=samples[ident], allowed=allowed, admitted=admitted))
+            rows.extend(snapshot(child, publish=False, allowed=allowed))
     atomic(STATS, rows, 0o644)
     return rows
 
 
-def snapshot(state, publish=True, sample=None, allowed=None, admitted=None):
-    transfer, handshakes, endpoints = capture(state) if sample is None else sample
+def snapshot(state, publish=True, allowed=None):
+    transfer, handshakes, endpoints = capture(state)
     if allowed is None:
         allowed = read_eligibility()
     up = bool(iface_identity()) and state.get("enabled", True)
     remove, add, permitted_names = [], [], set()
     for name,p in state["peers"].items():
         present = p["public"] in transfer
-        permitted = up and eligible(name,p,allowed) and (admitted is None or (name,LOCATION) in admitted)
+        permitted = up and eligible(name,p,allowed)
         if permitted:
             permitted_names.add(name)
         if present and not permitted:
@@ -662,7 +638,7 @@ def snapshot(state, publish=True, sample=None, allowed=None, admitted=None):
         capture(state)
         run("wg","set",IFACE,*[arg for peer in batch for arg in ("peer",peer["public"],"remove")])
         for peer in batch:
-            peer.update(raw_rx=0,raw_tx=0,interface=None)
+            peer.update(raw_rx=0,raw_tx=0,interface=None,session_started_at=0,last_handshake=0)
             handshakes.pop(peer["public"],None)
             endpoints.pop(peer["public"],None)
         save(state)
@@ -675,16 +651,15 @@ def snapshot(state, publish=True, sample=None, allowed=None, admitted=None):
         if not metadata_selected(name, p):
             continue
         hs = int((handshakes.get(p["public"]) or [0])[0])
-        online = name in permitted_names and 0 < hs <= now and now-hs <= FRESH
+        started = observe_handshake(p, hs if name in permitted_names else 0, now)
+        online = bool(started)
         row = dict(client_name=name, source_id="wireguard", node_id="wireguard" if LOCATION is None else "wireguard-" + LOCATION,
                    node_name="Master WireGuard" if LOCATION is None else state["name"], session_id=credential_epoch(p),
                    current_received=p["rx"], current_sent=p["tx"],
                    current_total=p["rx"] + p["tx"], virtual_ip=p["ip"],
                    connected=online)
-        if hs:
-            p["last_handshake"] = hs
-        if p.get("last_handshake"):
-            row.update(last_seen=iso(p["last_handshake"]), connected_since=iso(p["last_handshake"]),
+        if online:
+            row.update(last_seen=iso(hs), connected_since=iso(started),
                        real_address=(endpoints.get(p["public"]) or [""])[0])
         rows.append(row)
     save(state)
@@ -951,20 +926,32 @@ def main():
                 sys.stdout.write(config(state, values[0]))
         elif action == "kick-session":
             name, fingerprint = validate_name(values[0]), values[1]
-            peer = state["peers"].get(name)
-            if peer and "wireguard@" + credential_epoch(peer) == fingerprint:
-                apply_peer_action(state, name, "kick")
-            for ident in sorted(state.get("locations", {})):
-                with location_context(state, ident) as child:
-                    peer = child["peers"].get(name)
-                    if peer and "wireguard@" + credential_epoch(peer) == fingerprint:
-                        apply_peer_action(child, name, "kick")
+            expected = datetime.fromisoformat(values[2]).timestamp() if len(values) > 2 else None
+            matched = kick_observed_session(state,name,fingerprint,expected)
+            if not matched:
+                for ident in sorted(state.get("locations", {})):
+                    with location_context(state, ident) as child:
+                        if kick_observed_session(child,name,fingerprint,expected):
+                            matched = True
+                            break
+            if not matched:
+                raise ValueError("Session changed or is no longer present")
         else:
             name = validate_name(values[0])
             apply_peer_action(state, name, action)
             for ident in sorted(state.get("locations", {})):
                 with location_context(state, ident) as child:
                     apply_peer_action(child, name, action)
+
+
+def kick_observed_session(state,name,fingerprint,expected=None):
+    peer=state["peers"].get(name)
+    if not peer or "wireguard@" + credential_epoch(peer) != fingerprint:
+        return False
+    if expected is not None and peer.get("session_started_at") != expected:
+        return False
+    apply_peer_action(state,name,"kick-session")
+    return True
 
 
 def apply_peer_action(state, name, action):
@@ -979,11 +966,13 @@ def apply_peer_action(state, name, action):
         detach(state, peer)
         private, public = keypair()
         peer.update(private=private, public=public, hold_until=0, last_handshake=0, quarantined=False)
-    elif action in ("block", "kick", "delete"):
+    elif action in ("block", "kick", "kick-session", "delete"):
         detach(state, peer)
         if action == "delete":
             del state["peers"][name]
         else:
+            # Connection-limit evictions get a short cooldown; reset/manual
+            # kick retains the existing longer hold, quota remains DB-gated.
             peer["hold_until"] = time.time() + (180 if action == "kick" else 30)
     elif action == "unblock":
         peer["hold_until"] = 0
