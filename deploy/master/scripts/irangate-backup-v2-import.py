@@ -1717,8 +1717,10 @@ def validate_wireguard_archive(root: Path) -> None:
         client = json.loads(client_path.read_text())
         if client.get("wireguard_enabled") is True:
             selected[client_path.stem] = client
+    manifest = json.loads((root/"manifest.json").read_text()) if (root/"manifest.json").is_file() else {}
+    declared = "master-wireguard" in manifest.get("components",[])
     if not path.is_file():
-        if selected:
+        if selected or declared:
             fail("WireGuard backup lacks credential store")
         return
     try:
@@ -1850,6 +1852,7 @@ def validate_extracted(
         "client_json_count": client_count,
         "subscription_token_count": token_count,
         "node_count": node_count,
+        "wireguard_present": (root/"config/wireguard-master.json").is_file(),
         "node_snapshots_present": (
             node_snapshots["present"]
         ),
@@ -2129,7 +2132,7 @@ def restore_filesystem(
                 state = json.loads(wg_source.read_text())
                 for listener in [state] + list(state.get("locations", {}).values()):
                     for peer in listener["peers"].values():
-                        peer.update(interface=None, raw_rx=0, raw_tx=0, last_handshake=0)
+                        peer.update(interface=None, raw_rx=0, raw_tx=0, last_handshake=0, session_started_at=0)
                 fd, temporary = tempfile.mkstemp(dir=wg_dest.parent, prefix=".wg-restore-")
                 try:
                     with os.fdopen(fd, "w") as out:
@@ -2302,6 +2305,9 @@ def restore_filesystem(
         "*.json"
     ):
         path.unlink()
+    # A destination marker must not override a source accounting epoch.
+    for marker in traffic_destination.glob("pg_usage_accounting_v*.marker"):
+        marker.unlink()
 
     for source in sorted(
         traffic_source.iterdir()
@@ -2701,6 +2707,51 @@ def rebuild_restored_web_access() -> None:
         )
 
 
+def restore_wireguard_routing_data(root):
+    # Routing configuration belongs to the restored listener identities.
+    # Never replace installed executable code with older backup binaries.
+    source = root/"extras/runtime/opt/irangate/routing"
+    destination = Path("/opt/irangate/routing")
+    if source.is_dir():
+        atomic_restore_tree(source,destination)
+    elif (root/"config/wireguard-master.json").is_file() and destination.is_dir():
+        # A legacy archive without routing data cannot safely inherit the
+        # destination's arbitrary outbound bindings.
+        existing = destination/"rules.json"
+        if existing.is_file() and json.loads(existing.read_text()).get("rules"):
+            fail("WireGuard archive has no routing data; destination has existing rules")
+
+
+def activate_restored_wireguard(root, start=True):
+    unit="irangate-wireguard.service"
+    state_path=Path("/etc/irangate/wireguard-master.json")
+    if not state_path.is_file():
+        subprocess.run(["systemctl","disable","--now",unit],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return {"wireguard_present":False,"wireguard_running":False}
+    if not start:
+        return {"wireguard_present":True,"wireguard_running":False}
+    state=json.loads(state_path.read_text())
+    rules_file=Path("/opt/irangate/routing/rules.json")
+    rules=json.loads(rules_file.read_text()).get("rules",[]) if rules_file.is_file() else []
+    bound=any(str(rule.get("inboundTag","")).startswith("wireguard-") and rule.get("enabled",True) for rule in rules)
+    if bound and (not Path("/usr/local/bin/irangate-routing").is_file() or not shutil.which("sing-box")):
+        fail("Restored WireGuard outbound needs the installed routing runtime")
+    subprocess.run(["systemctl","start",unit],check=True)
+    status=json.loads(subprocess.run(["/usr/local/sbin/irangate-wireguard","status"],check=True,capture_output=True,text=True).stdout)
+    if not status.get("running"):
+        fail("Restored WireGuard master did not start")
+    running={x.get("id"):x for x in status.get("locations",[])}
+    for ident,loc in state.get("locations",{}).items():
+        if loc.get("enabled",True) and not loc.get("retired",False) and not running.get(ident,{}).get("running"):
+            fail("Restored WireGuard location did not start: "+ident)
+    if bound:
+        # Generate against restored rules/keys before admitting any peer.
+        subprocess.run(["/usr/local/bin/irangate-routing","generate-engine","--write","--check"],check=True,stdout=sys.stderr)
+        subprocess.run(["/usr/local/bin/irangate-routing","apply-routing"],check=True,stdout=sys.stderr)
+    subprocess.run(["systemctl","enable",unit],check=True,stdout=sys.stderr)
+    return {"wireguard_present":True,"wireguard_running":True,"wireguard_locations":len(running)}
+
+
 def restore_from_archive_root(
     root: Path,
     node_connection_overrides: list[dict] | None = None,
@@ -2713,6 +2764,7 @@ def restore_from_archive_root(
     restore_filesystem(
         root
     )
+    restore_wireguard_routing_data(root)
 
     port_location_result = (
         reconcile_restored_openvpn_port_locations()
@@ -2799,10 +2851,7 @@ def perform_restore(
                     rollback_root,
                 )
             except Exception as safety_validation_error:
-                log(
-                    "warning: pre-restore safety backup validation skipped: "
-                    + str(safety_validation_error)
-                )
+                fail("Pre-restore safety backup invalid; no restore attempted: "+str(safety_validation_error))
 
             try:
                 if wg_active:
@@ -2834,6 +2883,7 @@ def perform_restore(
                     current_node_targets,
                 )
 
+                restored.update(activate_restored_wireguard(import_root))
                 log(
                     "master restore completed successfully"
                 )
@@ -2878,9 +2928,11 @@ def perform_restore(
                     )
 
                     try:
+                        subprocess.run(["systemctl","stop",wg_unit],check=True)
                         restore_from_archive_root(
                             rollback_root
                         )
+                        activate_restored_wireguard(rollback_root,start=wg_active)
 
                         rollback_success = True
 
@@ -2923,11 +2975,8 @@ def perform_restore(
                 start_units(
                     active_timers
                 )
-                if wg_active and Path("/etc/irangate/wireguard-master.json").is_file():
-                    if subprocess.run(["systemctl", "start", wg_unit], check=False).returncode != 0:
-                        log("WireGuard restored but stopped; inspect UDP port/subnet and start it manually")
-                elif not Path("/etc/irangate/wireguard-master.json").is_file():
-                    subprocess.run(["systemctl", "disable", wg_unit], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if not mutation_started and wg_active:
+                    subprocess.run(["systemctl","start",wg_unit],check=True)
 
 
 def validate_only(

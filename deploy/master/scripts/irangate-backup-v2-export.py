@@ -295,6 +295,12 @@ def copy_traffic_state(stage: Path) -> bool:
         "ikev2_current_stats.json": "[]",
         "ikev2_last_seen.json": "{}",
     }
+    # These files describe completed accounting migrations, not live counters.
+    # Preserve only markers that genuinely exist in the source installation.
+    for version in range(2,7):
+        name = f"pg_usage_accounting_v{version}.marker"
+        if (src/name).is_file() and not (src/name).is_symlink():
+            shutil.copy2(src/name,dst/name)
 
     copied = False
 
@@ -1478,6 +1484,9 @@ def main() -> int:
 
             # WG keys and cumulative ledger belong to the same backup as PostgreSQL.
             wg_state = Path("/etc/irangate/wireguard-master.json")
+            selected_wg = any(json.loads(path.read_text()).get("wireguard_enabled") is True for path in (stage / "runtime/database/clients").glob("*.json"))
+            if selected_wg and not wg_state.is_file():
+                raise RuntimeError("WireGuard users exist but the credential store is missing")
             if wg_state.is_file():
                 with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
                     fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)

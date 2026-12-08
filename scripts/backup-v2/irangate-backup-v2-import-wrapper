@@ -286,10 +286,11 @@ restore_item /etc/systemd/system/irangate-ikev2-stats.service
 restore_item /etc/systemd/system/irangate-ikev2-stats.timer
 
 # Routing
-restore_item /opt/irangate/routing
-restore_item /etc/sing-box/irangate-routing.json
-restore_item /usr/local/bin/irangate-routing
-restore_item /usr/local/sbin/irangate-openvpn-port-locations
+if [[ ! -f /etc/irangate/wireguard-master.json ]]; then
+    restore_item /opt/irangate/routing
+    restore_item /etc/sing-box/irangate-routing.json
+fi
+## Keep installed routing and port-location executables; archive data is not an upgrade.
 restore_item /etc/systemd/system/irangate-routing.service
 restore_item /etc/systemd/system/irangate-routing-rules.service
 restore_item /etc/systemd/system/irangate-openvpn-port-locations.service
@@ -353,7 +354,8 @@ if [[ -x /usr/local/sbin/irangate-ikev2 ]]; then
     /usr/bin/python3 /usr/local/sbin/irangate-ikev2-backup-guard --live ||
         { echo "[backup-extras] IKEv2 live credentials diverged" >&2; exit 1; }
 fi
-if [[ -x /usr/local/bin/irangate-routing &&
+if [[ ! -f /etc/irangate/wireguard-master.json &&
+      -x /usr/local/bin/irangate-routing &&
       -x "$(command -v sing-box 2>/dev/null || true)" ]]
 then
     /usr/local/bin/irangate-routing \
