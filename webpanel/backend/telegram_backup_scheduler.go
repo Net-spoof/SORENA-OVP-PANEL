@@ -737,6 +737,9 @@ func sendTelegramBackupDocument(
 			totalParts,
 		)
 
+		if strings.HasSuffix(backupName, ".enc") {
+			caption = strings.ReplaceAll(caption, "original .tar.gz archive", "original encrypted .tar.gz.enc archive") + "\nEncrypted backup: enter your backup password in the panel to import."
+		}
 		if totalParts > 1 {
 			uploadName = fmt.Sprintf("%s.part%03d", backupName, partIndex+1)
 		}
@@ -802,6 +805,13 @@ func executeTelegramBackupWithSlot(
 		return err
 	}
 
+	// Never transmit an unencrypted archive containing client private keys.
+	pass, err := readBackupPassphrase()
+	if err != nil {
+		err = fmt.Errorf("Telegram backup requires /etc/irangate/backup-encryption.passphrase (root, 0600): %w", err)
+		setTelegramBackupResult(err)
+		return err
+	}
 	backupPath, err :=
 		createTelegramScheduledBackup()
 
@@ -814,9 +824,15 @@ func executeTelegramBackupWithSlot(
 		حتی اگر Telegram خطا بدهد،
 		backupPath روی سرور باقی می‌ماند.
 	*/
+	protected, cleanup, err := encryptedBackupCopy(backupPath, pass)
+	if err != nil {
+		setTelegramBackupResult(err)
+		return err
+	}
+	defer cleanup()
 	if err := sendTelegramBackupDocument(
 		credentials,
-		backupPath,
+		protected,
 	); err != nil {
 
 		setTelegramBackupResult(err)

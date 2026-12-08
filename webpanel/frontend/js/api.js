@@ -343,9 +343,10 @@ class API {
 
     // Backup validation and restore use the same validated v2 importer.
     // validateOnly never writes current VPN, database or panel state.
-    async importBackup(file, validateOnly = false) {
+    async importBackup(file, validateOnly = false, password = '') {
         const formData = new FormData();
         formData.append('backup', file, file.name);
+        if (password) formData.append('backup_password', password);
 
         const token = localStorage.getItem('token');
         const path = validateOnly
@@ -378,15 +379,16 @@ class API {
         return result;
     }
 
-    async validateBackup(file) {
-        return this.importBackup(file, true);
+    async validateBackup(file, password = '') {
+        return this.importBackup(file, true, password);
     }
 
     // The restore runs independently of the HTTP connection: no Nginx 504
     // while restoring databases, node snapshots and OpenVPN services.
-    async startBackupRestore(file) {
+    async startBackupRestore(file, password = '') {
         const formData = new FormData();
         formData.append('backup', file, file.name);
+        if (password) formData.append('backup_password', password);
         const response = await fetch(`${API_BASE}/backup/import?async=1`, {
             method: 'POST',
             headers: {

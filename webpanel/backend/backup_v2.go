@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -89,11 +90,26 @@ func exportBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Configured passphrase also protects manual downloads. Legacy local
+	// exports remain supported when no passphrase has been configured.
+	pass, passErr := readBackupPassphrase()
+	if passErr == nil {
+		protected, cleanup, encErr := encryptedBackupCopy(backupPath, pass)
+		if encErr != nil {
+			sendError(w, "Backup encryption failed", http.StatusInternalServerError)
+			return
+		}
+		defer cleanup()
+		backupPath = protected
+	} else if !errors.Is(passErr, os.ErrNotExist) {
+		sendError(w, passErr.Error(), http.StatusInternalServerError)
+		return
+	}
 	filename := filepath.Base(backupPath)
 
 	w.Header().Set(
 		"Content-Type",
-		"application/gzip",
+		"application/octet-stream",
 	)
 
 	w.Header().Set(
@@ -123,7 +139,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		backupV2MaxUpload,
 	)
 
-	if err := r.ParseMultipartForm(backupV2MaxUpload); err != nil {
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		sendError(
 			w,
 			"Backup upload is invalid or too large",
@@ -133,6 +149,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer r.MultipartForm.RemoveAll()
 	file, handler, err := r.FormFile("backup")
 
 	if err != nil {
@@ -151,13 +168,14 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		handler.Filename,
 	)
 
-	if !strings.HasSuffix(name, ".tar.gz") &&
+	encrypted := strings.HasSuffix(name, ".tar.gz.enc")
+	if !encrypted && !strings.HasSuffix(name, ".tar.gz") &&
 		!strings.HasSuffix(name, ".tgz") &&
 		!strings.HasSuffix(name, ".gz") {
 
 		sendError(
 			w,
-			"Backup v2 file must use .tar.gz, .tgz, or .gz",
+			"Backup v2 file must use .tar.gz, .tgz, .gz or .tar.gz.enc",
 			http.StatusBadRequest,
 		)
 
@@ -236,6 +254,12 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if encrypted {
+		if err := decryptBackupUpload(tempPath, r.FormValue("backup_password")); err != nil {
+			sendError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	mode := "--restore"
 	if r.URL.Query().Get("validate_only") == "1" {
 		mode = "--validate-only"
