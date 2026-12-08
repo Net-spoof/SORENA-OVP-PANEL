@@ -132,8 +132,8 @@ done
 export GOTOOLCHAIN=go1.26.11
 [[ "$(go env GOVERSION)" == go1.26.11 ]] || die "Required patched Go toolchain unavailable"
 log "Compiling SURENA Master and CLI without installing them (Go $(go env GOVERSION))"
-(cd "$SRC/webpanel/backend" && go test -count=1 ./... && CGO_ENABLED=0 go build -trimpath -o "$WORK/build/webpanel" .)
-(cd "$SRC" && CGO_ENABLED=0 go build -trimpath -o "$WORK/build/cli" ./main.go)
+(cd "$SRC/webpanel/backend" && go mod verify && go test -mod=readonly -count=1 ./... && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$WORK/build/webpanel" .)
+(cd "$SRC" && go mod verify && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$WORK/build/cli" ./main.go)
 bash -n "$SRC/scripts/ovp-panel"
 bash "$SRC/scripts/test-ikev2-credential-integrity.sh"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-import-wrapper"

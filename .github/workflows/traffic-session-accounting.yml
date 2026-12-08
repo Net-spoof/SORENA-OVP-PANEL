@@ -11,6 +11,16 @@ on:
       - 'scripts/irangate-routing'
       - 'scripts/test-wireguard-routing.py'
       - 'webpanel/backend/api.go'
+      - 'webpanel/backend/**'
+      - 'webpanel/frontend/js/websocket.js'
+      - 'go.mod'
+      - 'go.sum'
+      - 'install.sh'
+      - 'webpanel/install_webpanel.sh'
+      - 'scripts/ovp-panel'
+      - 'scripts/offline/**'
+      - 'scripts/test-ikev2-credential-integrity.sh'
+      - 'scripts/test-ikev2-backup-import-preflight.sh'
       - 'pkg/database/database.go'
       - 'webpanel/frontend/clients.html'
       - 'webpanel/frontend/settings.html'
@@ -39,6 +49,16 @@ on:
       - 'scripts/irangate-routing'
       - 'scripts/test-wireguard-routing.py'
       - 'webpanel/backend/api.go'
+      - 'webpanel/backend/**'
+      - 'webpanel/frontend/js/websocket.js'
+      - 'go.mod'
+      - 'go.sum'
+      - 'install.sh'
+      - 'webpanel/install_webpanel.sh'
+      - 'scripts/ovp-panel'
+      - 'scripts/offline/**'
+      - 'scripts/test-ikev2-credential-integrity.sh'
+      - 'scripts/test-ikev2-backup-import-preflight.sh'
       - 'pkg/database/database.go'
       - 'webpanel/frontend/clients.html'
       - 'webpanel/frontend/settings.html'
@@ -68,7 +88,13 @@ jobs:
         run: python3 -m py_compile deploy/master/scripts/irangate_local_snapshot.py deploy/master/scripts/irangate-local-status-snapshot.py deploy/master/scripts/irangate-pg-usage-tick.py deploy/master/scripts/irangate-pg-sync-sessions.py
       - name: Validate safe upgrader syntax
         run: |
-          for f in scripts/upgrade-surena-master-safe.sh scripts/upgrade-surena-after-restore-safe.sh scripts/ovp-panel scripts/migrate-legacy-rollbacks.sh scripts/test-encrypted-rollback.sh; do bash -n "$f"; done
+          for f in install.sh webpanel/install_webpanel.sh scripts/upgrade-surena-master-safe.sh scripts/upgrade-surena-after-restore-safe.sh scripts/ovp-panel scripts/migrate-legacy-rollbacks.sh scripts/test-encrypted-rollback.sh; do bash -n "$f"; done
+          node --check webpanel/frontend/js/websocket.js
+      - name: IKEv2 credential integrity and backup guard
+        run: |
+          bash scripts/test-ikev2-credential-integrity.sh
+          python3 scripts/backup-v2/ikev2-credential-guard.py --self-test
+          bash scripts/test-ikev2-backup-import-preflight.sh
       - name: Session format and migration regression
         run: |
           python3 deploy/master/scripts/irangate-local-status-snapshot.py --self-test

@@ -199,8 +199,11 @@ log "INFO" "Building backend..."
 if [ -f "$(dirname "$0")/backend/api.go" ]; then
   pushd "$(dirname "$0")/backend" >/dev/null
   require_cmd go
+  export GOTOOLCHAIN=go1.26.11
+  [ "$(go env GOVERSION)" = go1.26.11 ] || { log "ERROR" "Patched Go compiler unavailable"; exit 1; }
+  go mod verify || exit 1
   vlog "Building Go application..."
-  if go build -o /usr/local/bin/irangate-webpanel; then
+  if go build -mod=readonly -o /usr/local/bin/irangate-webpanel; then
     log "SUCCESS" "Backend built successfully"
   else
     log "ERROR" "Failed to build backend"

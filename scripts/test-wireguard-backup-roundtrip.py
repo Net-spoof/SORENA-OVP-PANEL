@@ -61,3 +61,34 @@ with tempfile.TemporaryDirectory() as tmp:
     except RuntimeError:
         pass
 print("WireGuard backup key/counter/location restore and activation regression PASS")
+
+# Verify new nonbillable evidence is included in the backup and rejected if corrupt.
+exporter=load("backup_export_test","irangate-backup-v2-export.py")
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp);spool=root/"source";stage=root/"archive"
+    (spool/"starts").mkdir(parents=True)
+    journal=stage/"config/openvpn-final-accounting"
+    (journal/"starts").mkdir(parents=True)
+    (journal/"finals").mkdir()
+    (journal/"enabled").touch()
+    (journal/"listener-map.json").write_text("{}")
+    old=spool/"starts/unmatched-overflow.state";old.write_text('{"count":3}')
+    evidence={}
+    for n in range(8):
+        path=spool/"starts"/("unmatched-"+format(n,"032x")+".event")
+        path.write_text(json.dumps({"received_ns":123+n,"reason":"test ambiguity","bytes_received":str(4096+n),"bytes_sent":"9"}))
+        evidence[path.name]=path.read_bytes()
+    evidence[old.name]=old.read_bytes()
+    exporter.copy_quarantine_evidence(stage,spool)
+    imp.validate_final_accounting_archive(stage)
+    assert {p.name:p.read_bytes() for p in (journal/"starts").iterdir()}==evidence
+    assert {p.name:p.read_bytes() for p in (spool/"starts").iterdir()}==evidence
+    assert all(p.stat().st_mode & 0o777==0o600 for p in (journal/"starts").iterdir())
+    first=journal/"starts"/("unmatched-"+format(0,"032x")+".event")
+    first.write_text("corrupted")
+    try:
+        imp.validate_final_accounting_archive(stage)
+        raise AssertionError("Corrupted evidence accepted")
+    except RuntimeError:
+        pass
+print("OpenVPN quarantine evidence backup and archive validation PASS")

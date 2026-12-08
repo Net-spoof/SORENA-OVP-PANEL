@@ -1144,12 +1144,8 @@ install_irangate_cli() {
             fi
         fi
 
-        # Try go mod tidy to fix issues
-        log_info "Running go mod tidy to fix dependency issues..."
-        go mod tidy 2>&1 | grep -v "^go:" || true
-
-        # Try download again after tidy
-        log_info "Retrying go mod download after tidy..."
+        # Retry without rewriting the reviewed dependency manifest.
+        log_info "Retrying locked Go dependency download..."
         if download_output=$(go mod download 2>&1); then
             download_status=0
         else
@@ -1175,8 +1171,9 @@ install_irangate_cli() {
         exit 1
     fi
 
+    go mod verify || { log_error "CLI dependency verification failed"; exit 1; }
     log_info "Building IranGate CLI..."
-    if go build -o /usr/local/bin/irangate ./main.go 2>&1; then
+    if go build -mod=readonly -o /usr/local/bin/irangate ./main.go 2>&1; then
         chmod +x /usr/local/bin/irangate
         if [[ ! -f /usr/local/bin/irangate ]]; then
             log_error "irangate binary was not created at /usr/local/bin/irangate"
@@ -1213,16 +1210,15 @@ install_webpanel() {
 
         # Check if go.mod exists
         if [[ ! -f "go.mod" ]]; then
-            log_warn "go.mod not found, initializing..."
-            go mod init irangate-webpanel || log_warn "go mod init failed (may already exist)"
+            log_error "Reviewed backend go.mod missing"; exit 1
         fi
 
         log_info "Downloading Go dependencies..."
-        go mod download 2>&1 | grep -v "^go:" || true
-        go mod tidy
+        go mod download || { log_error "Backend dependency download failed"; exit 1; }
+        go mod verify || { log_error "Backend dependency verification failed"; exit 1; }
 
         log_info "Building webpanel binary..."
-        if go build -o /usr/local/bin/irangate-webpanel . 2>&1; then
+        if go build -mod=readonly -o /usr/local/bin/irangate-webpanel . 2>&1; then
             chmod +x /usr/local/bin/irangate-webpanel
             log_info "Web Panel backend built successfully"
         else
@@ -2238,6 +2234,8 @@ main() {
     create_irangate_directories
     install_dependencies
     install_golang
+    export GOTOOLCHAIN=go1.26.11
+    [[ "$(go env GOVERSION)" == go1.26.11 ]] || { log_error "Patched Go compiler unavailable"; exit 1; }
     install_openvpn_core
     install_irangate_cli
     install_webpanel
