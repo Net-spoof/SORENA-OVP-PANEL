@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,7 @@ var (
 	ServerDBPath    = filepath.Join(DataBaseDir, "webpanel", "server.json")
 	NodesDBPath     = filepath.Join(DataBaseDir, "webpanel", "nodes.json")
 	TemplatesPath   = filepath.Join(DataBaseDir, "webpanel", "templates")
-	JWTSecret       = readEnvOrDefault("JWT_SECRET", "your-secret-key-change-this-in-production")
+	JWTSecret       = strings.TrimSpace(os.Getenv("JWT_SECRET"))
 	TokenExpiration = 24 * time.Hour
 )
 
@@ -105,16 +106,50 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
+func validateJWTSecret(secret string) error {
+	if len(secret) < 32 || secret == "your-secret-key-change-this-in-production" {
+		return fmt.Errorf("JWT_SECRET must be a unique cryptographically random secret of at least 32 bytes")
+	}
+	distinct := make(map[byte]bool)
+	for i := 0; i < len(secret); i++ { distinct[secret[i]] = true }
+	if len(distinct) < 8 { return fmt.Errorf("JWT_SECRET has insufficient diversity") }
+	return nil
+}
+
+func validateAdminPassword(username, password string) error {
+	if len(password) < 12 || len(password) > 72 || strings.EqualFold(username,password) {
+		return fmt.Errorf("admin password must be unique and contain 12–72 bytes")
+	}
+	switch strings.ToLower(password) {
+	case "adminadmin", "admin123", "admin12345678", "password1234", "123456789012", "changeme1234":
+		return fmt.Errorf("default or commonly guessed admin password is forbidden")
+	}
+	return nil
+}
+
+func panelCORSOrigins(raw string) ([]string, error) {
+	var origins []string
+	for _, value := range strings.Split(raw, ",") {
+		value = strings.TrimSpace(value)
+		if value == "" { continue }
+		u, err := url.Parse(value)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.Contains(value, "*") {
+			return nil, fmt.Errorf("WEBPANEL_CORS_ORIGINS requires explicit HTTPS origins")
+		}
+		origins = append(origins, value)
+	}
+	return origins, nil
+}
+
 func syncAdminCredentialsFromEnv() error {
 	username := readEnvOrDefault(
 		"WEBPANEL_ADMIN_USER",
 		"admin",
 	)
 
-	password := readEnvOrDefault(
-		"WEBPANEL_ADMIN_PASS",
-		"adminadmin",
-	)
+	password := os.Getenv("WEBPANEL_ADMIN_PASS")
+	if err := validateAdminPassword(username, password); err != nil { return err }
 
 	emailFromEnv := strings.TrimSpace(
 		os.Getenv("WEBPANEL_ADMIN_EMAIL"),
@@ -232,7 +267,8 @@ func initDatabases() error {
 	os.MkdirAll(TemplatesPath, 0755)
 	if _, err := os.Stat(AdminDBPath); os.IsNotExist(err) {
 		initialUser := readEnvOrDefault("WEBPANEL_ADMIN_USER", "admin")
-		initialPass := readEnvOrDefault("WEBPANEL_ADMIN_PASS", "adminadmin")
+		initialPass := os.Getenv("WEBPANEL_ADMIN_PASS")
+		if err := validateAdminPassword(initialUser, initialPass); err != nil { return err }
 		initialEmail := readEnvOrDefault("WEBPANEL_ADMIN_EMAIL", "admin@irangate.local")
 		passwordHash := hashPassword(initialPass)
 		admin := Admin{
@@ -249,9 +285,6 @@ func initDatabases() error {
 			return err
 		}
 		log.Printf("⚠️  Initial admin created - Username: %s\n", initialUser)
-		if initialPass == "adminadmin" {
-			log.Println("⚠️  Default admin password is in use; change it for production.")
-		}
 	}
 	if _, err := os.Stat(TelegramDBPath); os.IsNotExist(err) {
 		telegram := TelegramConfig{
@@ -1847,6 +1880,7 @@ func changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Incorrect old password", http.StatusUnauthorized)
 		return
 	}
+	if err := validateAdminPassword(admin.Username, req.NewPassword); err != nil { sendError(w, err.Error(), http.StatusBadRequest); return }
 	admin.PasswordHash = hashPassword(req.NewPassword)
 	data, err = json.MarshalIndent(admin, "", "  ")
 	if err != nil {
@@ -4567,6 +4601,9 @@ func main() {
 		return
 	}
 
+	if err := validateJWTSecret(JWTSecret); err != nil { log.Fatal(err) }
+	origins, err := panelCORSOrigins(os.Getenv("WEBPANEL_CORS_ORIGINS"))
+	if err != nil { log.Fatal(err) }
 	if err := initDatabases(); err != nil {
 		log.Fatal("Failed to initialize databases:", err)
 	}
@@ -4807,19 +4844,18 @@ func main() {
 	} else {
 		rootRouter.PathPrefix(basePath + "/").Handler(http.StripPrefix(basePath+"/", http.FileServer(http.Dir(staticDir))))
 	}
-	corsHandler := handlers.CORS(
-		handlers.AllowedOrigins([]string{"*"}),
-		handlers.AllowedMethods([]string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}),
-		handlers.AllowedHeaders([]string{"Content-Type", "Authorization"}),
-	)(rootRouter)
-	log.Println("🚀 SURENA Web Panel API Starting...")
-	log.Printf("📍 API Server: http://localhost:%s", portStr)
-	log.Println("🔐 Default Login: configured via env or admin/admin123")
-	if readEnvOrDefault("WEBPANEL_ADMIN_PASS", "adminadmin") == "admin123" {
-		log.Println("⚠️  CHANGE DEFAULT PASSWORD IMMEDIATELY!")
+	// Same-origin UI is the default. Cross-origin API use requires an explicit allowlist.
+	var panelHandler http.Handler = rootRouter
+	if len(origins) != 0 {
+		panelHandler = handlers.CORS(
+			handlers.AllowedOrigins(origins),
+			handlers.AllowedMethods([]string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}),
+			handlers.AllowedHeaders([]string{"Content-Type", "Authorization"}),
+		)(rootRouter)
 	}
-	addr := ":" + portStr
-	if err := http.ListenAndServe(addr, corsHandler); err != nil {
+	addr := "127.0.0.1:" + portStr
+	log.Printf("SURENA Web Panel listening on %s; use a trusted TLS reverse proxy or SSH tunnel", addr)
+	if err := http.ListenAndServe(addr, panelHandler); err != nil {
 		log.Fatal("Failed to start server:", err)
 	}
 }
