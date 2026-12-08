@@ -380,7 +380,10 @@ create_client() {
   if [ ! -f "$PKI_DIR/issued/$SAFE_NAME.crt" ]; then
     if [ -e "$PKI_DIR/private/$SAFE_NAME.key" ] || [ -e "$PKI_DIR/reqs/$SAFE_NAME.req" ]; then
       [ -f "$PKI_DIR/private/$SAFE_NAME.key" ] && [ -f "$PKI_DIR/reqs/$SAFE_NAME.req" ] || { echo "Incomplete existing key/request; refusing overwrite" >&2; return 1; }
-      cmp -s <(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout) <(openssl req -in "$PKI_DIR/reqs/$SAFE_NAME.req" -pubkey -noout) || { echo "Existing request/key mismatch" >&2; return 1; }
+      local key_pub req_pub
+      key_pub="$(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout)" || return 1
+      req_pub="$(openssl req -in "$PKI_DIR/reqs/$SAFE_NAME.req" -pubkey -noout)" || return 1
+      [[ -n "$key_pub" && "$key_pub" == "$req_pub" ]] || { echo "Existing request/key mismatch" >&2; return 1; }
     else
       EASYRSA_REQ_CN="$SAFE_NAME" run_easyrsa gen-req gen-req "$SAFE_NAME" nopass
     fi
@@ -388,7 +391,10 @@ create_client() {
   fi
   [ -s "$PKI_DIR/private/$SAFE_NAME.key" ] || { echo "Existing certificate has no private key" >&2; return 1; }
   openssl verify -CAfile "$PKI_DIR/ca.crt" "$PKI_DIR/issued/$SAFE_NAME.crt" >/dev/null || return 1
-  cmp -s <(openssl x509 -in "$PKI_DIR/issued/$SAFE_NAME.crt" -pubkey -noout) <(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout) || { echo "Certificate/private key mismatch" >&2; return 1; }
+  local cert_pub key_pub
+  cert_pub="$(openssl x509 -in "$PKI_DIR/issued/$SAFE_NAME.crt" -pubkey -noout)" || return 1
+  key_pub="$(openssl pkey -in "$PKI_DIR/private/$SAFE_NAME.key" -pubout)" || return 1
+  [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || { echo "Certificate/private key mismatch" >&2; return 1; }
   write_profile ""
   printf '%s\n' "$OVPN_FILE"
 }
@@ -1284,7 +1290,8 @@ NODE_AGENT_PORT = int(os.environ.get("NODE_AGENT_PORT", "8091"))
 CLIENT_DIR = Path("/opt/irangate-node-agent/clients")
 
 def safe_name(name):
-    return re.sub(r"[^A-Za-z0-9_.-]", "", str(name or ""))
+    value=str(name or "")
+    return value if re.fullmatch(r"[A-Za-z0-9_.@+\-]{1,128}",value) and value not in (".","..","ca","server") else ""
 
 def send_json(h, code, payload):
     body = json.dumps(payload, ensure_ascii=False).encode()

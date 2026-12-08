@@ -98,7 +98,30 @@ def legacy_serial_repair(data):
             drop.update(defaults+prompts)
     return "".join(line for i,line in enumerate(lines) if i not in drop).encode()
 
+def validate_probe_config(config):
+    if config is None:
+        return
+    # Prevent a foreign configuration from directing scratch CA writes to live data.
+    paths={"dir","certs","crl_dir","database","new_certs_dir","certificate","serial","crl","private_key","randfile","crlnumber"}
+    for line in config.decode("utf-8").splitlines():
+        line=line.strip()
+        if not line or line.startswith(("#",";","[")):
+            continue
+        if line.startswith(".include") or line.endswith("\\"):
+            raise RuntimeError("Custom OpenSSL include/continuation requires manual compatibility review")
+        key,sep,value=line.partition("=")
+        if not sep or key.strip().lower() not in paths:
+            continue
+        value=value.split("#",1)[0].strip()
+        if key.strip().lower()=="dir":
+            if value not in ("$ENV::EASYRSA_PKI","$EASYRSA_PKI"):
+                raise RuntimeError("Custom OpenSSL CA directory requires manual review")
+        elif not re.fullmatch(r"(?:\$dir|\$\{dir\})(?:/[A-Za-z0-9_.-]+)*",value) or ".." in value.split("/"):
+            raise RuntimeError("Custom OpenSSL PKI path requires manual review: "+key.strip())
+
+
 def probe(root,config,full=True,live_pki=None):
+    validate_probe_config(config)
     # Runtime executable and extensions are from the destination, NOT backup.
     # Never source archived vars or set the scratch PKI to a live directory.
     with tempfile.TemporaryDirectory(prefix="surena-easyrsa-probe-") as tmp:
@@ -121,6 +144,7 @@ def probe(root,config,full=True,live_pki=None):
             safe=(pki/SAFE).read_bytes().replace(str(pki).encode(),str(live_pki or root/"pki").encode())
         if full:
             for args in (["build-ca","nopass"],["gen-req","surena-probe-client","nopass"],["sign-req","client","surena-probe-client"]):
+                env["EASYRSA_REQ_CN"]="surena-probe-ca" if args[0]=="build-ca" else "surena-probe-client"
                 result=invoke(cmd+args,work,env)
                 if result.returncode:
                     return False,diagnostic((result.stdout+result.stderr).decode(errors="replace")),None
@@ -168,8 +192,14 @@ def repair(root,pki,backups,full=False,require_ca=False):
     if need_probe:
         ok,why,generated=probe(root,candidate,full=True,live_pki=root/"pki")
         if not ok:
-            # Do not blindly strip valid settings from a newer runtime.
-            raise RuntimeError("Destination EasyRSA issuance probe failed: "+why)
+            if not changed_serial and candidate and b"$ENV::EASYRSA_REQ_SERIAL" in candidate and "variable has no value" in why:
+                edited=legacy_serial_repair(candidate)
+                if edited!=candidate:
+                    ok,why,generated=probe(root,edited,full=True,live_pki=root/"pki")
+                    if ok:
+                        candidate=edited;changed_serial=True
+            if not ok:
+                raise RuntimeError("Destination EasyRSA issuance probe failed: "+why)
     if require_ca: verify_ca(pki)
     changes={}
     if candidate is not None and candidate!=original: changes[conf]=candidate
