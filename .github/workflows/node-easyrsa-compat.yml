@@ -1,0 +1,33 @@
+name: Node EasyRSA compatibility
+on:
+  push:
+    branches: [l2tp-dev]
+    paths:
+      - 'node/**'
+      - 'webpanel/backend/api.go'
+      - 'webpanel/backend/node_identity_test.go'
+      - 'deploy/master/scripts/irangate-node-migrate-restore'
+      - '.github/workflows/node-easyrsa-compat.yml'
+  workflow_dispatch:
+jobs:
+  real-easyrsa:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y easy-rsa openssl
+      - run: dpkg-query -W easy-rsa openssl; openssl version
+      - run: bash -n node/install-node.sh && python3 -m py_compile node/easyrsa-compat.py node/upgrade-pki-safe.py deploy/master/scripts/irangate-node-migrate-restore
+      - run: python3 node/test-easyrsa-compat.py
+  panel-node-identity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: webpanel/backend/go.mod
+      - working-directory: webpanel/backend
+        run: go test -count=1 ./...
