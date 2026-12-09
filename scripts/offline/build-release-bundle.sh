@@ -41,6 +41,7 @@ easy-rsa
 openssl
 ca-certificates
 iptables
+wireguard-tools
 nftables
 jq
 sqlite3

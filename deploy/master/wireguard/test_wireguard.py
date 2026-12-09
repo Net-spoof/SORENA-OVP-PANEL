@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Pure regression checks using a simulated kernel and temporary credential store."""
+import importlib.machinery
+import importlib.util
+import json
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+source = Path(__file__).with_name("irangate-wireguard")
+loader = importlib.machinery.SourceFileLoader("wg_runtime", str(source))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+wg = importlib.util.module_from_spec(spec)
+loader.exec_module(wg)
+
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    wg.STATE = root / "state.json"
+    wg.STATS = root / "stats.json"
+    wg.CLIENTS = root / "clients"
+    wg.CLIENTS.mkdir()
+    ident = "a"*32
+    name = "alice"
+    p = wg.CLIENTS / (name+".json")
+    p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id=ident)))
+    state = dict(host="wg.example.com", port=51820, private="server-secret", public="server-public", peers={})
+    with patch.object(wg, "keypair", return_value=("client-secret","client-public")):
+        wg.enroll(state, name)
+    peer = state["peers"][name]
+    assert peer["id"] == ident and peer["ip"] == "10.77.0.2"
+    assert wg.STATE.stat().st_mode & 0o777 == 0o600
+    assert wg.metadata_selected(name, peer)
+    raw = {"transfer": {"client-public": ["100", "200"]}, "latest-handshakes": {"client-public": [str(int(time.time()))]}, "endpoints": {"client-public": ["192.0.2.10:55555"]}}
+    with patch.object(wg, "iface_identity", return_value="boot:10"), patch.object(wg, "table", side_effect=lambda field: raw[field]):
+        wg.capture(state)
+        wg.capture(state)
+        assert (peer["rx"], peer["tx"]) == (100,200), "duplicate sample must not double charge"
+        raw["transfer"]["client-public"] = ["150","250"]
+        wg.capture(state)
+        assert (peer["rx"], peer["tx"]) == (150,250)
+    with patch.object(wg, "iface_identity", return_value="boot:11"), patch.object(wg, "table", side_effect=lambda field: raw[field]):
+        raw["transfer"]["client-public"] = ["20","30"]
+        wg.capture(state)
+        assert (peer["rx"], peer["tx"]) == (170,280), "new kernel epoch counts only new bytes"
+        with patch.object(wg, "database_eligibility", return_value={name:(True,2,1)}), patch.object(wg, "run"):
+            wg.snapshot(state)
+            stats = json.loads(wg.STATS.read_text())
+            assert stats[0]["current_total"] == 450 and stats[0]["connected"]
+            assert "client-secret" not in wg.STATS.read_text()
+            config = wg.config(state,name)
+            assert "Endpoint = wg.example.com:51820" in config
+            state["host"] = "new.example.com"
+            assert "Endpoint = new.example.com:51820" in wg.config(state,name)
+        with patch.object(wg, "database_eligibility", return_value={name:(True,1,1)}), patch.object(wg,"run"):
+            assert not wg.eligible(name,peer,{name:(True,1,1)})
+            wg.snapshot(state)
+            assert not json.loads(wg.STATS.read_text())[0]["connected"]
+    # Offline settings migration must retain keys, IDs and counters.
+    with patch.object(wg,"iface_identity",return_value=None), patch.object(wg,"validate_route_overlap"):
+        previous = json.loads(json.dumps(state))
+        try:
+            wg.update_settings(state, dict(address="10.0.0.1/16"))
+            raise AssertionError("missing migration confirmation")
+        except wg.SettingsError:
+            pass
+        state = wg.update_settings(state, dict(host="wg2.example.com", dns=["8.8.8.8","1.1.1.1"], mtu=1380, address="10.0.0.1/16", confirm_readdress=True))
+        peer = state["peers"][name]
+        assert peer["ip"] == "10.0.0.2"
+        for key in ("private", "public", "id", "rx", "tx"):
+            assert peer[key] == previous["peers"][name][key]
+        with patch.object(wg, "database_eligibility", return_value={name:(True,2,0)}):
+            profile = wg.config(state,name)
+            assert "Address = 10.0.0.2/32" in profile
+            assert "DNS = 8.8.8.8, 1.1.1.1" in profile
+            assert "MTU = 1380" in profile
+            assert "Endpoint = wg2.example.com:51820" in profile
+        assert wg.plan_peer_addresses(state["peers"], wg.validate_address("10.0.0.1/24"))[name] == "10.0.0.2"
+        for bad in (dict(address="10.0.0.0/16"),dict(address="8.8.8.1/24"),dict(dns=["8.8.8.8\nMTU = 1"]),dict(mtu=1501)):
+            before = wg.STATE.read_bytes()
+            try:
+                wg.update_settings(state,bad)
+                raise AssertionError("invalid settings accepted")
+            except wg.SettingsError:
+                assert wg.STATE.read_bytes() == before
+        try:
+            wg.plan_peer_addresses({"alice":{"ip":"10.0.0.2"},"bob":{"ip":"10.0.0.3"}},wg.validate_address("10.0.0.1/30"))
+            raise AssertionError("oversized peer pool accepted")
+        except wg.SettingsError:
+            pass
+    # Simulated live migration failure: ensure the old pool and ledger are
+    # restored rather than accepting a half-configured replacement interface.
+    kernel = {"up": True}
+    original = json.loads(json.dumps(state))
+    def fake_stop(s, require_capture=False):
+        assert require_capture
+        s["peers"][name]["rx"] += 7
+        kernel["up"] = False
+    def fake_start(s):
+        if s["address"] == "10.1.0.1/16":
+            raise RuntimeError("simulated bind failure")
+        kernel["up"] = True
+    with patch.object(wg,"iface_identity",side_effect=lambda: "boot:12" if kernel["up"] else None), patch.object(wg,"validate_route_overlap"), patch.object(wg,"capture"), patch.object(wg,"stop_interface",side_effect=fake_stop), patch.object(wg,"start",side_effect=fake_start), patch.object(wg,"firewall"):
+        try:
+            wg.update_settings(state, dict(address="10.1.0.1/16",confirm_readdress=True))
+            raise AssertionError("failed migration unexpectedly succeeded")
+        except wg.SettingsError as e:
+            assert "restored" in str(e)
+        restored = json.loads(wg.STATE.read_text())
+        assert kernel["up"] and restored["address"] == original["address"]
+        assert restored["peers"][name]["id"] == original["peers"][name]["id"]
+        assert restored["peers"][name]["rx"] == original["peers"][name]["rx"] + 7
+    p.write_text(json.dumps(dict(wireguard_enabled=True, wireguard_credential_id="b"*32)))
+    assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
+    assert not wg.eligible(name,peer,{name:(True,2,0)})
+print("WireGuard simulated peer, replay, restart, quota count and config regression PASS")

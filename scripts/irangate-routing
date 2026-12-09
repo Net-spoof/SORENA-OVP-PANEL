@@ -53,6 +53,10 @@ ROUTING_SERVICE_FILE = runtime_path(
 )
 
 NFT_TABLE_NAME = "irangate_routing"
+WG_INTERFACE = "surena-wg"
+WG_INBOUND = "wireguard-master"
+WG_TPROXY_PORT = 12346
+WG_STATE = runtime_path("/etc/irangate/wireguard-master.json")
 
 OPENVPN_CONF = runtime_path(
     "/etc/openvpn/server.conf"
@@ -794,6 +798,10 @@ def build_sing_box_config() -> tuple[dict, list[str]]:
             )
         ]
 
+        if rule.get("inboundTag") == WG_INBOUND:
+            wireguard_profile()
+            if not selector or set(selector) != set(balancer.get("selector", [])):
+                raise SystemExit("WireGuard outbound missing or disabled; select a supported outbound or Direct")
         if not selector:
             warnings.append(
                 f"{rule.get('tag')}: "
@@ -821,6 +829,8 @@ def build_sing_box_config() -> tuple[dict, list[str]]:
             or "openvpn-443"
         )
 
+        if inbound_tag == WG_INBOUND:
+            inbound = wireguard_profile()
         rule_tproxy_port = int(
             inbound.get(
                 "tproxy_port",
@@ -1157,6 +1167,27 @@ def add_outbound(args) -> None:
     print(f"Outbound added ✅ {tag}")
 
 
+def wireguard_profile():
+    state = load_json(WG_STATE, None)
+    if not isinstance(state, dict):
+        raise SystemExit("Master WireGuard is not configured")
+    address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
+    port = int(state["port"])
+    if not 1 <= port <= 65535 or port in (500, 4500):
+        raise SystemExit("Invalid WireGuard listener")
+    tproxy = load_json(ENGINE_FILE, {}).get("tproxy", {})
+    if int(tproxy.get("mark", 100)) != 100:
+        raise SystemExit("WireGuard requires standard TPROXY mark 100")
+    if WG_TPROXY_PORT in (int(tproxy.get("tcp_port", 12345)), int(tproxy.get("udp_port", 12345))):
+        raise SystemExit("WireGuard TPROXY port conflicts with primary route")
+    for rule in load_json(RULES_FILE, {}).get("rules", []):
+        if rule.get("inboundTag") != WG_INBOUND and rule.get("enabled", True):
+            if int(rule.get("inbound", {}).get("tproxy_port", 12345)) == WG_TPROXY_PORT:
+                raise SystemExit("WireGuard TPROXY port conflicts with existing route")
+    return dict(type="wireguard", port=port, protocol="udp", location_id=WG_INBOUND,
+                interface=WG_INTERFACE, subnet=str(address.network), tproxy_port=WG_TPROXY_PORT)
+
+
 def bind_rule(args) -> None:
     raw_mode = getattr(
         args,
@@ -1174,7 +1205,11 @@ def bind_rule(args) -> None:
 
     init_if_missing()
 
+    is_wg = getattr(args, "inbound_type", "openvpn") == "wireguard"
+    wg_profile = wireguard_profile() if is_wg else None
     port = int(args.port)
+    if is_wg and port != wg_profile["port"]:
+        raise SystemExit("Port does not match configured Master WireGuard")
 
     if port < 1 or port > 65535:
         raise SystemExit(
@@ -1204,6 +1239,11 @@ def bind_rule(args) -> None:
         or "tun0"
     ).strip()
 
+    if is_wg:
+        location_id = WG_INBOUND
+        interface = WG_INTERFACE
+    elif interface == WG_INTERFACE:
+        raise SystemExit("WireGuard requires --inbound-type wireguard")
     if not re.fullmatch(
         r"[A-Za-z0-9_.:-]+",
         interface,
@@ -1221,6 +1261,8 @@ def bind_rule(args) -> None:
         or "10.8.0.0/24"
     ).strip()
 
+    if is_wg:
+        subnet = wg_profile["subnet"]
     try:
         network = ipaddress.ip_network(
             subnet,
@@ -1236,10 +1278,10 @@ def bind_rule(args) -> None:
             network,
             ipaddress.IPv4Network,
         )
-        or network.prefixlen != 24
+        or (not is_wg and network.prefixlen != 24)
     ):
         raise SystemExit(
-            "OpenVPN subnet must be IPv4 /24"
+            "Invalid IPv4 subnet for selected inbound"
         )
 
     subnet = str(network)
@@ -1261,7 +1303,10 @@ def bind_rule(args) -> None:
             "Invalid TPROXY port"
         )
 
-    if location_id == "primary":
+    if is_wg:
+        tproxy_port = WG_TPROXY_PORT
+        inbound_tag = WG_INBOUND
+    elif location_id == "primary":
         inbound_tag = f"openvpn-{port}"
     else:
         inbound_tag = (
@@ -1308,6 +1353,10 @@ def bind_rule(args) -> None:
             "Missing outbound(s): "
             + ", ".join(missing)
         )
+    if is_wg:
+        supported = {item.get("tag") for item in outbounds.get("outbounds", []) if outbound_to_sing_box(item)[0]}
+        if any(tag not in supported for tag in wanted):
+            raise SystemExit("WireGuard requires enabled, supported outbounds")
 
     balancers = load_json(
         BALANCERS_FILE,
@@ -1377,7 +1426,7 @@ def bind_rule(args) -> None:
     )
 
     inbound_data = {
-        "type": "openvpn",
+        "type": "wireguard" if is_wg else "openvpn",
         "port": port,
         "protocol": "udp",
         "location_id": location_id,
@@ -1791,6 +1840,9 @@ def build_nft_plan() -> tuple[list[str], list[str]]:
             {},
         )
 
+        is_wg = rule.get("inboundTag") == WG_INBOUND
+        if is_wg:
+            inbound = wireguard_profile()
         interface = (
             inbound.get("interface")
             or "tun0"
@@ -1818,12 +1870,14 @@ def build_nft_plan() -> tuple[list[str], list[str]]:
             or "primary"
         )
 
+        # WireGuard enforces each peer's AllowedIPs; match its dedicated
+        # interface so changing the address pool cannot bypass the binding.
+        match = f'iifname "{interface}" ' + ("" if is_wg else f"ip saddr {subnet} ")
         if "tcp" in network:
             nft_lines.append(
                 f"add rule inet {NFT_TABLE_NAME} "
                 "prerouting "
-                f"iifname {interface} "
-                f"ip saddr {subnet} "
+                + match +
                 "meta l4proto tcp "
                 f"tproxy ip to 127.0.0.1:{listen_port} "
                 f"meta mark set {mark} "
@@ -1835,8 +1889,7 @@ def build_nft_plan() -> tuple[list[str], list[str]]:
             nft_lines.append(
                 f"add rule inet {NFT_TABLE_NAME} "
                 "prerouting "
-                f"iifname {interface} "
-                f"ip saddr {subnet} "
+                + match +
                 "meta l4proto udp "
                 f"tproxy ip to 127.0.0.1:{listen_port} "
                 f"meta mark set {mark} "
@@ -2257,6 +2310,8 @@ def build_nft_plan():
             )
         ).strip()
 
+        if rule.get("inboundTag") == WG_INBOUND:
+            continue
         if (
             location_id == "primary"
             or interface == "tun0"
@@ -2285,12 +2340,12 @@ def build_nft_plan():
     control_plane_rules = [
         (
             f"add rule inet {table_name} prerouting "
-            'udp dport 500 counter return '
+            'iifname != "surena-wg" udp dport 500 counter return '
             'comment "irangate-ikev2-bypass-udp500"'
         ),
         (
             f"add rule inet {table_name} prerouting "
-            'udp dport 4500 counter return '
+            'iifname != "surena-wg" udp dport 4500 counter return '
             'comment "irangate-ikev2-bypass-udp4500"'
         ),
         (
@@ -2534,6 +2589,7 @@ def main() -> None:
     p = sub.add_parser("bind")
     p.add_argument("--port", required=True)
     p.add_argument("--location-id", default="primary")
+    p.add_argument("--inbound-type", choices=["openvpn", "wireguard"], default="openvpn")
     p.add_argument("--interface", default="tun0")
     p.add_argument("--subnet", default="10.8.0.0/24")
     p.add_argument("--tproxy-port", type=int, default=12345)

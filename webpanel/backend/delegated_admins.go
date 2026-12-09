@@ -896,6 +896,9 @@ func delegatedRequestAllowed(r *http.Request, principal delegatedPrincipal) bool
 	if path == "/api/nodes" && method == http.MethodGet {
 		return true
 	}
+	if path == "/api/wireguard/status" && method == http.MethodGet {
+		return true
+	}
 	if path == "/api/openvpn/configs" && method == http.MethodGet {
 		return true
 	}

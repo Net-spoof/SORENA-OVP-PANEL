@@ -2,6 +2,8 @@
 import json
 import argparse
 import hashlib
+import fcntl
+import subprocess
 import time
 from pathlib import Path
 from datetime import datetime, timezone
@@ -11,6 +13,8 @@ ENV = Path("/etc/irangate-db.env")
 LOCAL = Path("/opt/irangate/traffic/openvpn_session_stats.json")
 NODE = Path("/opt/irangate/traffic/node_current_stats.json")
 IKEV2 = Path("/opt/irangate/traffic/ikev2_current_stats.json")
+WIREGUARD = Path("/opt/irangate/traffic/wireguard_current_stats.json")
+WIREGUARD_TOOL = Path("/usr/local/sbin/irangate-wireguard")
 GLOBAL_MIRROR = Path("/opt/irangate/traffic/global_usage_totals.json")
 ACCOUNTING_V2_MARKER = Path("/opt/irangate/traffic/pg_usage_accounting_v2.marker")
 ACCOUNTING_V3_MARKER = Path("/opt/irangate/traffic/pg_usage_accounting_v3.marker")
@@ -238,6 +242,11 @@ def counter_mode(source):
 def counter_epoch_key(source, x, session):
     """Return a durable accounting stream key for one counter epoch."""
     source = str(source or "").strip()
+    if source == "wireguard":
+        identity = str(x.get("session_id") or "")
+        if len(identity) != 32 or any(c not in "0123456789abcdef" for c in identity):
+            raise ValueError("invalid WireGuard credential identity")
+        return "wireguard@" + identity
     if counter_mode(source) != "session":
         # Node counters are cumulative per node/client, so reconnects must keep
         # using the same durable source row.
@@ -377,6 +386,8 @@ def self_test_accounting_identity():
     }
     ike_key_a = counter_epoch_key("ikev2", ike_a, "same-fallback")
     ike_key_b = counter_epoch_key("ikev2", ike_b, "same-fallback")
+    assert counter_epoch_key("wireguard", {"session_id": "a"*32}, "roam") == "wireguard@" + "a"*32
+    assert counter_epoch_key("wireguard", {"session_id": "a"*32}, "roam") != counter_epoch_key("wireguard", {"session_id": "b"*32}, "roam")
     assert ike_key_a != ike_key_b, (ike_key_a, ike_key_b)
     assert ike_key_a == counter_epoch_key("ikev2", dict(ike_a), "replay")
     no_time_1 = dict(local_a, connected_since="")
@@ -455,7 +466,17 @@ if args.self_test:
 
 import psycopg2  # production-only dependency; self-test needs no live DB
 
+# Serialize snapshot and commit, including reset-triggered manual ticks.
+tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
+fcntl.flock(tick_lock, fcntl.LOCK_EX)
 items = []
+if args.apply and WIREGUARD_TOOL.is_file():
+    try:
+        subprocess.run([str(WIREGUARD_TOOL), "snapshot"], check=True, timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        print("ACCOUNTING_WARNING WireGuard snapshot failed; stopping WireGuard")
+        subprocess.run(["systemctl", "stop", "irangate-wireguard.service"], check=False, timeout=30)
+        raise
 
 local_snapshot_valid, local_rows, local_quarantined = read_snapshot(LOCAL)
 if not local_snapshot_valid:
@@ -475,6 +496,14 @@ for x in load_fresh_node_json(NODE):
 for x in load_json(IKEV2):
     x["_source_id"] = str(pick(x, "source_id") or "ikev2")
     items.append(x)
+
+if args.apply and WIREGUARD_TOOL.is_file():
+    for x in load_fresh_node_json(WIREGUARD):
+        identity = str(x.get("session_id") or "")
+        if len(identity) != 32 or any(c not in "0123456789abcdef" for c in identity):
+            raise ValueError("malformed WireGuard snapshot")
+        x["_source_id"] = "wireguard"
+        items.append(x)
 
 env = load_env()
 conn = psycopg2.connect(env["IRANGATE_DB_DSN"])
@@ -496,6 +525,7 @@ counter_reset = 0
 delta_count = 0
 added_total = 0
 local_added_total = 0
+wireguard_added_total = 0
 active_count = 0
 
 with conn.cursor() as cur:
@@ -528,7 +558,7 @@ with conn.cursor() as cur:
     # connection-limit violations. Accounting source ids are intentionally
     # separate from these runtime source ids for IKEv2 session epochs.
     snapshot_sources = sorted(
-        set(["local"])
+        set(["local", "wireguard"])
         | {str(x.get("_source_id")) for x in items if x.get("_source_id")}
     )
     for snapshot_source in snapshot_sources:
@@ -568,8 +598,8 @@ with conn.cursor() as cur:
         connected = connected_of(x)
         session = session_of(x)
         accounting_source = counter_epoch_key(source, x, session)
-        if source == "local":
-            # NAT port changes must not create duplicate active sessions.
+        if source in ("local", "wireguard"):
+            # Stable credential/session identity, independent of roaming endpoints.
             session = accounting_source
         real_address = pick(x, "real_address", "remote_address")
         virtual_ip = pick(x, "virtual_ip", "virtual_address")
@@ -619,7 +649,7 @@ with conn.cursor() as cur:
         action = "baseline"
 
         def add_usage_delta(action_name, add_rx, add_tx, add_total):
-            global delta_count, added_total, local_added_total
+            global delta_count, added_total, local_added_total, wireguard_added_total
             if add_total <= 0:
                 return action_name + "_NO_BYTES"
 
@@ -627,6 +657,8 @@ with conn.cursor() as cur:
             added_total += add_total
             if source == "local":
                 local_added_total += add_total
+            if source == "wireguard":
+                wireguard_added_total += add_total
 
             cur.execute("""
                 UPDATE traffic_totals
@@ -696,7 +728,7 @@ with conn.cursor() as cur:
             ):
                 migration_baselines += 1
                 action = "FIRST_LOCAL_V5_BASELINE_ONLY"
-            elif migration_mode and aggregate_total_before > 0:
+            elif source != "wireguard" and migration_mode and aggregate_total_before > 0:
                 migration_baselines += 1
                 action = "FIRST_MIGRATION_BASELINE_ONLY"
             else:
@@ -738,6 +770,8 @@ with conn.cursor() as cur:
             # local and node inputs are cumulative counters. IKEv2 counters are
             # per-SA, but each SA has its own accounting_source epoch key, so the
             # same monotonic/reset math is safe for every persisted stream.
+            if source == "wireguard" and total < old_total:
+                raise RuntimeError("WireGuard durable counter decreased; refusing duplicate billing")
             if total >= old_total:
                 drx = max(0, rx - old_rx)
                 dtx = max(0, tx - old_tx)
@@ -853,7 +887,8 @@ if args.apply:
         raise SystemExit(
             "V6_MIGRATION_REFUSED_LOCAL_DELTA bytes=" + str(local_added_total)
         )
-    if local_v5_migration and added_total != 0:
+    # Fresh, uniquely identified WireGuard credentials have no pre-v5 history.
+    if local_v5_migration and added_total - wireguard_added_total != 0:
         conn.rollback()
         conn.close()
         raise SystemExit(

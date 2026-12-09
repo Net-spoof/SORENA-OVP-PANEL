@@ -219,6 +219,31 @@ prompt_openvpn_config() {
     log_info "  DNS: $DNS"
     log_info "  Client name: $CLIENT_NAME"
 }
+prompt_wireguard_config() {
+    echo ""
+    log_step "Master WireGuard Configuration"
+    read -r -p "WireGuard IP / Domain [$SERVER_IP]: " WG_HOST
+    WG_HOST="${WG_HOST:-$SERVER_IP}"
+    while true; do
+        read -r -p "WireGuard UDP Port [51820]: " WG_PORT
+        WG_PORT="${WG_PORT:-51820}"
+        if [[ "$WG_PORT" =~ ^[0-9]{1,5}$ ]] &&
+            (( 10#$WG_PORT >= 1 && 10#$WG_PORT <= 65535 &&
+               10#$WG_PORT != 500 && 10#$WG_PORT != 4500 )) &&
+            { [[ "$PROTOCOL" != udp ]] || (( 10#$WG_PORT != 10#$PORT )); } &&
+            [[ -z "$(ss -H -lun sport = ":$WG_PORT")" ]]; then
+            WG_PORT="$((10#$WG_PORT))"
+            break
+        fi
+        echo "Invalid or occupied UDP port; choose another."
+    done
+    python3 - "$WG_HOST" <<'PY_WG_HOST'
+import re,sys
+v=sys.argv[1].strip()
+if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",v):
+    raise SystemExit("Invalid WireGuard hostname; enter a DNS name or IPv4 address")
+PY_WG_HOST
+}
 prompt_webpanel_config() {
     echo ""
     log_step "Web Panel Configuration"
@@ -2173,6 +2198,7 @@ main() {
     prompt_server_ip
     prompt_openvpn_config
     prompt_webpanel_config
+    prompt_wireguard_config
     echo ""
     log_info "Starting installation process..."
     echo ""
@@ -2194,6 +2220,7 @@ main() {
         log_error "Failed to install IranGate unified extras"
         exit 1
     fi
+    bash "$SCRIPT_DIR/scripts/install-wireguard-master.sh" --host "$WG_HOST" --port "$WG_PORT"
     install_panel_manager
     fix_openvpn_runtime
 

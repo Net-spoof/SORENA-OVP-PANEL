@@ -157,7 +157,11 @@ func bulkDeleteClientsHandler(w http.ResponseWriter, r *http.Request) {
 			result.Error = "Client not found"
 			failureCount++
 		} else {
-			err = db.RemoveClient(clientName)
+			clientCreateIdentityMu.Lock()
+			err = prepareWireGuardClientDelete(clientName)
+			if err == nil { err = db.RemoveClient(clientName) }
+			if err == nil { _, err = runMasterWireGuardOptional("delete", clientName) }
+			clientCreateIdentityMu.Unlock()
 			if err != nil {
 				result.Success = false
 				result.Error = fmt.Sprintf("Failed to delete client: %v", err)

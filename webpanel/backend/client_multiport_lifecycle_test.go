@@ -117,6 +117,7 @@ func TestPersistCreatedClientMetadataAtomic(
 			"germany",
 			"finland",
 		},
+		true,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +147,7 @@ func TestPersistCreatedClientMetadataAtomic(
 		)
 	}
 
+	if !wireGuardSelected(data) { t.Fatal("WireGuard selection/credential identity not persisted") }
 	nodes :=
 		data["nodes"].([]interface{})
 
@@ -214,6 +216,7 @@ func TestPersistCreatedClientMetadataRejectsMalformedJSON(
 			"",
 			nil,
 			[]string{"germany"},
+			false,
 		)
 
 	if err == nil {

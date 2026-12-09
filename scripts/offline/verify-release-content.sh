@@ -114,6 +114,14 @@ require_text install.sh 'for script in "$deploy_dir"/scripts/*.py; do'
 # here: doing so can overwrite cached .pyc files and invalidate the payload
 # checksums. Python compilation/self-tests run separately in GitHub Actions.
 
+require_file deploy/master/wireguard/irangate-wireguard
+require_file deploy/master/wireguard/irangate-wireguard.service
+require_file scripts/install-wireguard-master.sh
+require_file webpanel/backend/wireguard.go
+require_text webpanel/frontend/clients.html 'id="clientWireGuard"'
+require_text webpanel/frontend/settings.html 'id="wireguardServerHost"'
+require_text deploy/master/scripts/irangate-pg-usage-tick.py 'WIREGUARD_TOOL'
+bash -n "$ROOT/scripts/install-wireguard-master.sh"
 bash -n "$ROOT/scripts/apply-panel-extras.sh"
 bash -n "$ROOT/scripts/offline/install-master-from-bundle.sh"
 if command -v node >/dev/null 2>&1; then

@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Experimental master-only WireGuard runtime. All commands are root-only.
+
+One key/peer per selected client. Counters are cumulative per credential and
+are consumed by the existing PostgreSQL quota tick. Never log private keys.
+"""
+import argparse
+import copy
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+STATE = Path("/etc/irangate/wireguard-master.json")
+LOCK = Path("/run/lock/irangate-wireguard.lock")
+STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
+CLIENTS = Path("/opt/irangate/database/clients")
+IFACE = "surena-wg"
+ALIAS = "surena-master-wireguard"
+DEFAULT_ADDRESS = "10.77.0.1/16"
+DEFAULT_DNS = ["1.1.1.1"]
+DEFAULT_MTU = 1420
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+NAME = re.compile(r"[A-Za-z0-9_-]{3,50}\Z")
+HOST = re.compile(r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z")
+FRESH = 180
+
+
+def run(*args, input=None, check=True):
+    return subprocess.run(args, input=input, text=True, capture_output=True,
+                          check=check, timeout=15)
+
+
+def validate_host(value):
+    value = value.strip().lower()
+    if not HOST.fullmatch(value):
+        raise ValueError("Enter an IPv4 address or DNS hostname, without scheme or port")
+    return value
+
+
+class SettingsError(ValueError):
+    """Static, user-facing validation messages only."""
+
+
+def validate_address(value):
+    try:
+        address = ipaddress.IPv4Interface(value)
+    except (ValueError, TypeError):
+        raise SettingsError("Enter an IPv4 server address with CIDR, e.g. 10.0.0.1/16")
+    net = address.network
+    if not 8 <= net.prefixlen <= 30 or not any(net.subnet_of(p) for p in PRIVATE_NETWORKS):
+        raise SettingsError("Address pool must be a private IPv4 subnet with prefix /8 through /30")
+    if address.ip in (net.network_address, net.broadcast_address):
+        raise SettingsError("Server address cannot be the network or broadcast address")
+    return address
+
+
+def validate_dns(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= 8:
+        raise SettingsError("Enter 1 to 8 IPv4 DNS addresses")
+    result = []
+    for value in values:
+        try:
+            if not isinstance(value, str):
+                raise ValueError("not string")
+            ip = ipaddress.IPv4Address(value.strip())
+            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+                raise ValueError("invalid resolver address")
+        except ValueError:
+            raise SettingsError("Every DNS entry must be a usable IPv4 address")
+        if str(ip) not in result:
+            result.append(str(ip))
+    return result
+
+
+def validate_mtu(value):
+    if type(value) is not int or not 576 <= value <= 1500:
+        raise SettingsError("Client MTU must be an integer from 576 to 1500")
+    return value
+
+
+def server_address(state):
+    return validate_address(state.get("address", DEFAULT_ADDRESS))
+
+
+def peer_address_valid(ip, address):
+    return ip in address.network and ip not in (address.ip, address.network.network_address, address.network.broadcast_address)
+
+
+def plan_peer_addresses(peers, address):
+    # Preserve valid existing assignments and only renumber addresses that
+    # cannot be used in the new subnet. Include inactive peers in capacity.
+    assigned, used = {}, set()
+    for name, peer in sorted(peers.items()):
+        ip = ipaddress.IPv4Address(peer["ip"])
+        if peer_address_valid(ip, address) and ip not in used:
+            assigned[name] = str(ip)
+            used.add(ip)
+    free = (ip for ip in address.network.hosts() if ip != address.ip and ip not in used)
+    for name in sorted(peers):
+        if name not in assigned:
+            ip = next(free, None)
+            if ip is None:
+                raise SettingsError("Address pool is too small for existing WireGuard peers")
+            assigned[name] = str(ip)
+            used.add(ip)
+    return assigned
+
+
+def validate_route_overlap(address, ignore_own=False):
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout)
+    for route in routes:
+        dst = route.get("dst", "default")
+        if dst in ("default", "0.0.0.0/0") or (ignore_own and route.get("dev") == IFACE):
+            continue
+        try:
+            existing = ipaddress.IPv4Network(dst, strict=False)
+        except ValueError:
+            continue
+        if existing.overlaps(address.network):
+            raise SettingsError("WireGuard address pool overlaps an existing server route")
+
+
+def validate_name(value):
+    if not NAME.fullmatch(value):
+        raise ValueError("Invalid client name")
+    return value
+
+
+def atomic(path, payload, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".wg-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), mode)
+            json.dump(payload, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def save(state):
+    atomic(STATE, state, 0o600)
+
+
+def keypair():
+    private = run("wg", "genkey").stdout.strip()
+    public = run("wg", "pubkey", input=private + "\n").stdout.strip()
+    return private, public
+
+
+def iface_identity():
+    path = Path("/sys/class/net") / IFACE
+    if not path.exists():
+        return None
+    if (path / "ifalias").read_text().strip() != ALIAS:
+        raise RuntimeError("WireGuard interface name belongs to another service")
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + (path / "ifindex").read_text().strip()
+
+
+def firewall(state, enable):
+    egress = state["egress"]
+    network = str(server_address(state).network)
+    rules = [
+        ("filter", "INPUT", ["-p", "udp", "--dport", str(state["port"]), "-j", "ACCEPT"]),
+        ("filter", "INPUT", ["-i", IFACE, "-j", "DROP"]),
+        # Accept only server-marked transparent proxy traffic; ordinary
+        # access from WireGuard to host services remains blocked.
+        ("filter", "INPUT", ["-i", IFACE, "-p", "tcp", "-m", "mark", "--mark", "100", "-j", "ACCEPT"]),
+        ("filter", "INPUT", ["-i", IFACE, "-p", "udp", "-m", "mark", "--mark", "100", "-j", "ACCEPT"]),
+        ("filter", "FORWARD", ["-i", IFACE, "-j", "DROP"]),
+        ("filter", "FORWARD", ["-o", IFACE, "-j", "DROP"]),
+        ("filter", "FORWARD", ["-i", IFACE, "-o", egress, "-s", network, "-j", "ACCEPT"]),
+        ("filter", "FORWARD", ["-i", egress, "-o", IFACE, "-d", network, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"]),
+        ("nat", "POSTROUTING", ["-s", network, "-o", egress, "-j", "MASQUERADE"]),
+    ]
+    for table, chain, rule in rules:
+        base = ("iptables", "-w", "5", "-t", table)
+        exists = run(*base, "-C", chain, *rule, check=False).returncode == 0
+        if enable and not exists:
+            run(*base, "-I", chain, "1", *rule)
+        elif not enable and exists:
+            run(*base, "-D", chain, *rule)
+
+
+def start(state):
+    if iface_identity():
+        return
+    if run("ss", "-H", "-lun", "sport", "=", ":" + str(state["port"])).stdout.strip():
+        raise RuntimeError("WireGuard UDP port already in use")
+    address = server_address(state)
+    validate_route_overlap(address)
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "main").stdout)
+    defaults = [x for x in routes if x.get("dst") == "default" and x.get("dev")]
+    if not defaults:
+        raise RuntimeError("No IPv4 default route")
+    state["egress"] = min(defaults, key=lambda x: x.get("metric", 0))["dev"]
+    save(state)
+    run("ip", "link", "add", IFACE, "type", "wireguard")
+    try:
+        run("ip", "link", "set", "dev", IFACE, "alias", ALIAS)
+        with tempfile.NamedTemporaryFile(mode="w", dir="/run", prefix="surena-wg-") as key:
+            key.write(state["private"] + "\n")
+            key.flush()
+            run("wg", "set", IFACE, "listen-port", str(state["port"]), "private-key", key.name)
+        run("ip", "address", "add", str(address), "dev", IFACE)
+        run("sysctl", "-w", "net.ipv4.ip_forward=1")
+        firewall(state, True)
+        run("ip", "link", "set", "dev", IFACE, "up")
+    except Exception:
+        try:
+            firewall(state, False)
+        finally:
+            run("ip", "link", "del", IFACE, check=False)
+        raise
+
+
+def table(field):
+    return {a[0]: a[1:] for line in run("wg", "show", IFACE, field).stdout.splitlines()
+            if len(a := line.split()) >= 2}
+
+
+def delta(previous, current):
+    return current - previous if current >= previous else current
+
+
+def capture(state):
+    identity = iface_identity()
+    if not identity:
+        return {}, {}, {}
+    transfer = table("transfer")
+    handshakes = table("latest-handshakes")
+    endpoints = table("endpoints")
+    for p in state["peers"].values():
+        key = p["public"]
+        if key not in transfer:
+            p["raw_rx"] = p["raw_tx"] = 0
+            p["interface"] = None
+            continue
+        rx, tx = map(int, transfer[key])
+        same = p.get("interface") == identity
+        p["rx"] += delta(p.get("raw_rx", 0) if same else 0, rx)
+        p["tx"] += delta(p.get("raw_tx", 0) if same else 0, tx)
+        p.update(raw_rx=rx, raw_tx=tx, interface=identity)
+    save(state)
+    return transfer, handshakes, endpoints
+
+
+def detach(state, peer):
+    if iface_identity():
+        # Persist the last observable bytes before destroying kernel counters.
+        capture(state)
+        run("wg", "set", IFACE, "peer", peer["public"], "remove")
+    peer.update(raw_rx=0, raw_tx=0, interface=None)
+    save(state)
+
+
+def metadata_id(name):
+    try:
+        data = json.loads((CLIENTS / (validate_name(name) + ".json")).read_text())
+        ident = data.get("wireguard_credential_id", "")
+        if data.get("wireguard_enabled") is True and isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{32}", ident):
+            return ident
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def metadata_selected(name, peer=None):
+    ident = metadata_id(name)
+    return bool(ident and (peer is None or peer.get("id") == ident))
+
+
+def metadata_permits(name):
+    try:
+        data = json.loads((CLIENTS / (validate_name(name) + ".json")).read_text())
+        if data.get("wireguard_manual_disabled") is True or data.get("admin_suspended") is True:
+            return False
+        raw = data.get("expires_at")
+        if raw and not str(raw).startswith("0001-01-01"):
+            expires = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if expires.tzinfo is None or expires <= datetime.now(timezone.utc):
+                return False
+        return True
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def database_eligibility():
+    import psycopg2
+    env = {}
+    for line in Path("/etc/irangate-db.env").read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip("'\"")
+    with psycopg2.connect(env["IRANGATE_DB_DSN"], connect_timeout=3,
+                          options="-c statement_timeout=3000") as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT c.client_name,
+                  (c.is_enabled AND NOT c.is_blocked
+                   AND (c.expire_at IS NULL OR c.expire_at > now())
+                   AND (c.traffic_limit_bytes = 0 OR
+                        COALESCE(t.total_bytes,0) < c.traffic_limit_bytes)),
+                  c.max_connections,
+                  (SELECT count(*) FROM active_sessions s
+                   WHERE s.client_name=c.client_name AND s.source_id <> 'wireguard'
+                     AND s.last_seen > now()-interval '90 seconds')
+                FROM clients c LEFT JOIN traffic_totals t USING (client_name)
+            """)
+            return {name: (allowed, maximum, active) for name, allowed, maximum, active in cur}
+
+
+def eligible(name, peer, allowed):
+    permitted, maximum, active = allowed.get(name, (False, 1, 0))
+    return (metadata_selected(name, peer) and metadata_permits(name) and permitted and active < max(1, maximum)
+            and not peer.get("quarantined", False)
+            and peer.get("hold_until", 0) <= time.time()
+            and not (Path("/etc/openvpn/blocked-clients") / name).exists())
+
+
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def snapshot(state):
+    transfer, handshakes, endpoints = capture(state)
+    try:
+        allowed = database_eligibility()
+    except Exception:
+        # Missing DB must not turn the new VPN into an unmetered tunnel.
+        allowed = {}
+        print("WireGuard: quota database unavailable; removing active peers", file=sys.stderr)
+    up = bool(iface_identity())
+    for name, p in state["peers"].items():
+        present = p["public"] in transfer
+        permitted = up and eligible(name, p, allowed)
+        if present and not permitted:
+            detach(state, p)
+            handshakes.pop(p["public"], None)
+            endpoints.pop(p["public"], None)
+        elif permitted and not present:
+            run("wg", "set", IFACE, "peer", p["public"], "allowed-ips", p["ip"] + "/32")
+    now = time.time()
+    rows = []
+    for name, p in state["peers"].items():
+        if not metadata_selected(name, p):
+            continue
+        hs = int((handshakes.get(p["public"]) or [0])[0])
+        online = up and eligible(name, p, allowed) and 0 < hs <= now and now-hs <= FRESH
+        row = dict(client_name=name, source_id="wireguard", node_id="wireguard",
+                   node_name="Master WireGuard", session_id=p["id"],
+                   current_received=p["rx"], current_sent=p["tx"],
+                   current_total=p["rx"] + p["tx"], virtual_ip=p["ip"],
+                   connected=online)
+        if hs:
+            p["last_handshake"] = hs
+        if p.get("last_handshake"):
+            row.update(last_seen=iso(p["last_handshake"]), connected_since=iso(p["last_handshake"]),
+                       real_address=(endpoints.get(p["public"]) or [""])[0])
+        rows.append(row)
+    save(state)
+    atomic(STATS, rows, 0o644)
+
+
+def enroll(state, name):
+    validate_name(name)
+    ident = metadata_id(name)
+    if not ident:
+        raise ValueError("WireGuard is not selected for this client")
+    if name in state["peers"]:
+        old = state["peers"][name]
+        if old["id"] == ident:
+            raise ValueError("WireGuard credential already exists; explicit recovery required")
+        detach(state, old)
+        del state["peers"][name]
+    address = server_address(state)
+    used = {p["ip"] for p in state["peers"].values()}
+    addr = next((str(ip) for ip in address.network.hosts()
+                 if str(ip) not in used and ip != address.ip), None)
+    if not addr:
+        raise RuntimeError("WireGuard address pool exhausted")
+    private, public = keypair()
+    state["peers"][name] = dict(private=private, public=public, ip=addr,
+                               id=ident, rx=0, tx=0,
+                               raw_rx=0, raw_tx=0, interface=None)
+    save(state)
+
+
+def config(state, name):
+    validate_name(name)
+    if name not in state["peers"] or not metadata_selected(name, state["peers"][name]):
+        raise ValueError("WireGuard not selected or credentials unavailable")
+    p = state["peers"][name]
+    permitted, _, _ = database_eligibility().get(name, (False, 1, 0))
+    if p.get("quarantined", False) or not permitted or not metadata_permits(name) or (Path("/etc/openvpn/blocked-clients") / name).exists():
+        raise ValueError("WireGuard access is currently disabled")
+    return ("[Interface]\nPrivateKey = " + p["private"] + "\nAddress = " + p["ip"]
+            + "/32\nDNS = " + ", ".join(validate_dns(state.get("dns", DEFAULT_DNS)))
+            + "\nMTU = " + str(validate_mtu(state.get("mtu", DEFAULT_MTU)))
+            + "\n\n[Peer]\nPublicKey = " + state["public"]
+            + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = " + state["host"] + ":"
+            + str(state["port"]) + "\nPersistentKeepalive = 25\n")
+
+
+def public_settings(state):
+    return dict(enabled=True, host=state["host"], port=state["port"],
+                dns=validate_dns(state.get("dns", DEFAULT_DNS)),
+                mtu=validate_mtu(state.get("mtu", DEFAULT_MTU)),
+                address=str(server_address(state)), peer_count=len(state["peers"]),
+                running=bool(iface_identity()))
+
+
+def stop_interface(state, require_capture=False):
+    if iface_identity():
+        if require_capture:
+            # An interactive migration must not delete the live interface if
+            # its final counters could not be captured and persisted.
+            capture(state)
+            run("ip", "link", "del", IFACE)
+            firewall(state, False)
+        else:
+            try:
+                capture(state)
+            finally:
+                run("ip", "link", "del", IFACE)
+                firewall(state, False)
+    atomic(STATS, [], 0o644)
+
+
+def update_settings(state, request):
+    if not isinstance(request, dict):
+        raise SettingsError("Invalid settings request")
+    try:
+        host = validate_host(request.get("host", state["host"]))
+    except (ValueError, TypeError, AttributeError):
+        raise SettingsError("Enter a valid WireGuard hostname or IPv4 address")
+    dns = validate_dns(request.get("dns", state.get("dns", DEFAULT_DNS)))
+    mtu = validate_mtu(request.get("mtu", state.get("mtu", DEFAULT_MTU)))
+    address = validate_address(request.get("address", str(server_address(state))))
+    changed = address != server_address(state)
+    assignments = {}
+    running = bool(iface_identity())
+    if changed:
+        if state["peers"] and request.get("confirm_readdress") is not True:
+            raise SettingsError("Confirm address change: existing clients may need new configuration files")
+        validate_route_overlap(address, ignore_own=running)
+        assignments = plan_peer_addresses(state["peers"], address)
+
+    # DNS/MTU/host changes only modify downloadable configurations.
+    if not changed:
+        updated = copy.deepcopy(state)
+        updated.update(host=host, dns=dns, mtu=mtu, address=str(address))
+        save(updated)
+        return updated
+
+    # Keep the shared lock for the entire migration. Capture counters before
+    # removing kernel peers; never change the credential ID or cumulative RX/TX.
+    if running:
+        capture(state)
+    previous = copy.deepcopy(state)
+    try:
+        if running:
+            stop_interface(state, require_capture=True)
+            # stop_interface captures any bytes since the first snapshot.
+            previous = copy.deepcopy(state)
+        updated = copy.deepcopy(state)
+        updated.update(host=host, dns=dns, mtu=mtu, address=str(address))
+        for name, peer in updated["peers"].items():
+            peer.update(ip=assignments[name], raw_rx=0, raw_tx=0, interface=None)
+        save(updated)
+        if running:
+            start(updated)
+        return updated
+    except Exception:
+        # Rollback includes the last captured counters, rather than an old
+        # pre-capture file that could lose or charge the same bytes twice.
+        try:
+            if iface_identity():
+                # start() cleans up its own failed partial interface. If the
+                # old interface survived, do not tear it down unnecessarily.
+                save(state)
+            else:
+                # stop_interface may have captured bytes then failed deleting
+                # firewall rules. Preserve that final capture when available.
+                if state.get("address", DEFAULT_ADDRESS) == previous.get("address", DEFAULT_ADDRESS):
+                    previous = copy.deepcopy(state)
+                if previous.get("egress"):
+                    firewall(previous, False)
+                save(previous)
+                if running:
+                    start(previous)
+        except Exception:
+            raise SettingsError("Address change failed and recovery needs administrator attention; check the WireGuard service")
+        raise SettingsError("Address change failed; previous WireGuard settings restored")
+
+
+def self_test():
+    assert delta(10, 15) == 5
+    assert delta(15, 0) == 0
+    assert delta(15, 3) == 3
+    assert validate_host("VPN.Example.COM") == "vpn.example.com"
+    for invalid in ("https://vpn.example.com", "foo:51820", "bad\nhost", "-bad"):
+        try:
+            validate_host(invalid)
+        except ValueError:
+            continue
+        raise AssertionError(invalid)
+    assert not NAME.fullmatch("../alice")
+    print("wireguard runtime unit tests PASS")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
+                                        "host", "settings", "enroll", "delete", "config", "block",
+                                        "unblock", "kick", "rotate", "self-test"))
+    ap.add_argument("values", nargs="*")
+    args = ap.parse_args()
+    action, values = args.action, args.values
+    if action == "self-test":
+        self_test()
+        return
+    if os.geteuid() != 0:
+        raise PermissionError("root required")
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if action == "setup":
+            host, port = validate_host(values[0]), int(values[1])
+            if not 1 <= port <= 65535 or port in (500, 4500):
+                raise ValueError("Invalid or reserved UDP port")
+            if STATE.exists():
+                existing = json.loads(STATE.read_text())
+                if existing["host"] == host and existing["port"] == port:
+                    return
+                raise ValueError("Already configured; use host command for endpoint changes")
+            private, public = keypair()
+            save(dict(host=host, port=port, private=private, public=public, peers={}, address=DEFAULT_ADDRESS, dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
+            return
+        if not STATE.exists():
+            if action == "status":
+                print(json.dumps({"enabled": False}))
+                return
+            if action == "snapshot":
+                atomic(STATS, [], 0o644)
+                return
+            if action in ("block", "unblock", "kick", "delete", "stop"):
+                return
+            raise ValueError("Master WireGuard is not configured")
+        state = json.loads(STATE.read_text())
+        if action == "status":
+            print(json.dumps(public_settings(state)))
+        elif action == "start":
+            start(state)
+        elif action == "stop":
+            stop_interface(state)
+        elif action == "snapshot":
+            snapshot(state)
+        elif action == "host":
+            state["host"] = validate_host(values[0])
+            save(state)
+        elif action == "settings":
+            try:
+                updated = update_settings(state, json.loads(values[0]))
+                print(json.dumps(dict(ok=True, data=public_settings(updated))))
+            except SettingsError as exc:
+                print(json.dumps(dict(ok=False, message=str(exc))))
+        elif action == "enroll":
+            enroll(state, values[0])
+        elif action == "config":
+            sys.stdout.write(config(state, values[0]))
+        elif action == "rotate":
+            name = validate_name(values[0])
+            peer = state["peers"].get(name)
+            if not peer or not metadata_selected(name, peer):
+                raise ValueError("WireGuard credential missing")
+            peer["quarantined"] = True
+            save(state)
+            detach(state, peer)
+            private, public = keypair()
+            peer.update(private=private, public=public, hold_until=0, last_handshake=0, quarantined=False)
+            save(state)
+        else:
+            name = validate_name(values[0])
+            peer = state["peers"].get(name)
+            if peer is None:
+                return
+            if action in ("block", "kick", "delete"):
+                detach(state, peer)
+                if action == "delete":
+                    del state["peers"][name]
+                else:
+                    peer["hold_until"] = time.time() + (180 if action == "kick" else 30)
+            elif action == "unblock":
+                peer["hold_until"] = 0
+            save(state)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, IndexError):
+        # Never print subprocess arguments or outputs: key generation and
+        # private configuration may be present in their exception objects.
+        print("WireGuard operation failed; check root service configuration", file=sys.stderr)
+        sys.exit(1)

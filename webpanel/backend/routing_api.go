@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -36,6 +37,7 @@ type createRoutingOutboundRequest struct {
 type bindRoutingRequest struct {
 	Port       int    `json:"port"`
 	LocationID string `json:"location_id,omitempty"`
+	InboundType string `json:"inbound_type,omitempty"`
 	Mode       string `json:"mode"`
 	Outbounds  string `json:"outbounds"`
 }
@@ -232,7 +234,26 @@ func bindRoutingHandler(
 	subnet := "10.8.0.0/24"
 	tproxyPort := 12345
 
-	if locationID == "" ||
+	if req.InboundType == "wireguard" {
+		status := getMasterWireGuardStatus()
+		if !status.Enabled || !status.Running || (port != 0 && port != status.Port) {
+			sendError(w, "Master WireGuard is not running or port does not match", http.StatusBadRequest)
+			return
+		}
+		_, network, err := net.ParseCIDR(status.Address)
+		if err != nil {
+			sendError(w, "Invalid Master WireGuard network", http.StatusBadRequest)
+			return
+		}
+		locationID = "wireguard-master"
+		port = status.Port
+		interfaceName = "surena-wg"
+		subnet = network.String()
+		tproxyPort = 12346
+	} else if req.InboundType != "" && req.InboundType != "openvpn" {
+		sendError(w, "Invalid inbound type", http.StatusBadRequest)
+		return
+	} else if locationID == "" ||
 		locationID == "primary" {
 
 		locationID = "primary"
@@ -327,11 +348,16 @@ func bindRoutingHandler(
 		return
 	}
 
+	inboundType := "openvpn"
+	if req.InboundType == "wireguard" {
+		inboundType = "wireguard"
+	}
 	result, err :=
 		runRoutingCommand(
 			r,
 			30*time.Second,
 			"bind",
+			"--inbound-type", inboundType,
 			"--port",
 			fmt.Sprintf(
 				"%d",

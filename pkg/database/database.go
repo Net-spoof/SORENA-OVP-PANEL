@@ -49,6 +49,10 @@ type Client struct {
 	QuotaEnabled      bool            `json:"quota_enabled"`
 	TrafficLimitBytes int64           `json:"traffic_limit_bytes,omitempty"`
 	ConnectionLimit   int             `json:"connection_limit,omitempty"`
+	WireGuardEnabled bool `json:"wireguard_enabled,omitempty"`
+	WireGuardCredentialID string `json:"wireguard_credential_id,omitempty"`
+	WireGuardManualDisabled bool `json:"wireguard_manual_disabled,omitempty"`
+	AdminSuspended bool `json:"admin_suspended,omitempty"`
 	Config            *ClientConfig   `json:"config,omitempty"`
 	BandwidthUsage    *BandwidthUsage `json:"bandwidth_usage,omitempty"`
 }

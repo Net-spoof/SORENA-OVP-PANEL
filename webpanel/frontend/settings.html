@@ -142,6 +142,22 @@
                     Save Server Settings
                 </button>
             </form>
+            <form id="wireguardSettingsForm" class="space-y-4 mt-6 border-t pt-4">
+                <h3 class="font-semibold text-gray-800">Master WireGuard</h3>
+                <p id="wireguardStatusText" class="text-sm text-gray-500">Checking WireGuard...</p>
+                <label for="wireguardServerHost" class="block text-sm font-medium">WireGuard Server IP / Domain</label>
+                <input id="wireguardServerHost" type="text" required disabled class="w-full px-4 py-2 border rounded-lg" placeholder="wg.example.com">
+                <label for="wireguardDNS" class="block text-sm font-medium">WireGuard Client DNS Servers</label>
+                <textarea id="wireguardDNS" required disabled rows="3" class="w-full px-4 py-2 border rounded-lg" placeholder="1.1.1.1, 8.8.8.8"></textarea>
+                <p class="text-xs text-gray-500">Enter 1–8 IPv4 DNS addresses, separated by commas, spaces or new lines.</p>
+                <label for="wireguardMTU" class="block text-sm font-medium">WireGuard Client MTU</label>
+                <input id="wireguardMTU" type="number" required disabled min="576" max="1500" step="1" class="w-full px-4 py-2 border rounded-lg" placeholder="1420">
+                <label for="wireguardAddress" class="block text-sm font-medium">WireGuard Server Address / CIDR</label>
+                <input id="wireguardAddress" type="text" required disabled class="w-full px-4 py-2 border rounded-lg" placeholder="10.0.0.1/16">
+                <p class="text-xs text-gray-500">Changing the address pool can disconnect existing WireGuard users and require downloading new configurations. Keys and usage are retained.</p>
+                <button id="wireguardSave" type="submit" disabled class="bg-blue-600 text-white px-6 py-2 rounded-lg">Save WireGuard Settings</button>
+                <p class="text-xs text-gray-500">Existing client files do not update automatically. Download the updated configuration after changing settings.</p>
+            </form>
         </div>
         </div>
 
@@ -702,6 +718,57 @@
                 showToast('Failed to change password', 'error');
             }
         });
+
+        let wireguardLoadedAddress = "";
+        let wireguardPeerCount = 0;
+        async function loadWireGuardSettings() {
+            const input = document.getElementById('wireguardServerHost');
+            const status = document.getElementById('wireguardStatusText');
+            const button = document.getElementById('wireguardSave');
+            const dns = document.getElementById("wireguardDNS");
+            const mtu = document.getElementById("wireguardMTU");
+            const address = document.getElementById("wireguardAddress");
+            input.disabled = button.disabled = dns.disabled = mtu.disabled = address.disabled = true;
+            try {
+                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + localStorage.getItem('token')}});
+                const result = await res.json();
+                if (!res.ok || !result.success) throw new Error('Unavailable');
+                const data = result.data;
+                status.textContent = data.enabled ? ('UDP ' + data.port + ' — ' + (data.running ? 'Running' : 'Stopped')) : 'Not configured';
+                if (data.enabled) {
+                    input.value = data.host;
+                    dns.value = (data.dns || ["1.1.1.1"]).join(", ");
+                    mtu.value = data.mtu || 1420;
+                    address.value = data.address || "10.77.0.1/16";
+                    wireguardLoadedAddress = address.value;
+                    wireguardPeerCount = data.peer_count || 0;
+                    input.disabled = button.disabled = dns.disabled = mtu.disabled = address.disabled = false;
+                }
+            } catch (_) { status.textContent = 'Unavailable'; }
+        }
+        document.getElementById('wireguardSettingsForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const button = document.getElementById('wireguardSave');
+            const address = document.getElementById('wireguardAddress').value.trim();
+            const changed = address !== wireguardLoadedAddress;
+            if (changed && !window.confirm('Changing the WireGuard address pool can disconnect existing users (' + wireguardPeerCount + ' peers). They may need to download updated configurations. Continue?')) return;
+            const payload = {
+                host: document.getElementById('wireguardServerHost').value.trim(),
+                dns: document.getElementById('wireguardDNS').value.trim().split(/[\s,]+/).filter(Boolean),
+                mtu: Number(document.getElementById('wireguardMTU').value),
+                address,
+                confirm_readdress: changed
+            };
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/settings/wireguard', {method: 'PUT', headers: {'Authorization': 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error(result.message || 'Failed to save WireGuard domain');
+                showToast('WireGuard settings saved', 'success');
+            } catch (error) { showToast(error.message, 'error'); }
+            finally { await loadWireGuardSettings(); }
+        });
+        loadWireGuardSettings();
 
         // Save server settings
         document.getElementById('serverForm').addEventListener('submit', async (e) => {

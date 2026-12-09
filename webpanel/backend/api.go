@@ -488,6 +488,7 @@ func getClientsHandler(w http.ResponseWriter, r *http.Request) {
 					if diskDataBytes, err := os.ReadFile(clientJSONPath); err == nil {
 						var diskData map[string]interface{}
 						if err := json.Unmarshal(diskDataBytes, &diskData); err == nil {
+							clientMap["wireguard_enabled"] = wireGuardSelected(diskData)
 							if nodes, ok := diskData["nodes"]; ok {
 								clientMap["nodes"] = nodes
 							}
@@ -610,6 +611,7 @@ func persistCreatedClientMetadata(
 	email string,
 	nodeIDs []string,
 	portLocationIDs []string,
+	wireGuardEnabled bool,
 ) error {
 	data, err := os.ReadFile(clientPath)
 	if err != nil {
@@ -680,6 +682,14 @@ func persistCreatedClientMetadata(
 	}
 
 	clientData["nodes"] = selectedNodes
+	clientData["wireguard_enabled"] = wireGuardEnabled
+	if wireGuardEnabled {
+		id := make([]byte, 16)
+		if _, err := rand.Read(id); err != nil {
+			return fmt.Errorf("generate WireGuard identity: %w", err)
+		}
+		clientData["wireguard_credential_id"] = hex.EncodeToString(id)
+	}
 
 	clientData["openvpn_port_locations"] =
 		append(
@@ -753,6 +763,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		ConnectionLimit      int      `json:"connection_limit,omitempty"`
 		Nodes                []string `json:"nodes,omitempty"`
 		OpenVPNPortLocations []string `json:"openvpn_port_locations,omitempty"`
+		WireGuardEnabled     bool     `json:"wireguard_enabled,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		sendError(w, "Invalid request body", http.StatusBadRequest)
@@ -802,6 +813,13 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.WireGuardEnabled {
+		status := getMasterWireGuardStatus()
+		if !status.Enabled || !status.Running || !validWireGuardClientName(req.Name) {
+			sendError(w, "Master WireGuard is not ready or client name is invalid", http.StatusBadRequest)
+			return
+		}
+	}
 	cmd := exec.Command("irangate", "client", "add", req.Name)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -829,6 +847,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		req.Email,
 		req.Nodes,
 		selectedPortLocationIDs,
+		req.WireGuardEnabled,
 	); err != nil {
 
 		rollbackOutput, rollbackErr :=
@@ -859,6 +878,17 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.WireGuardEnabled {
+		if _, err := runMasterWireGuard("enroll", req.Name); err != nil {
+			// Do not silently create an OpenVPN-only account when WG was requested.
+			if err := exec.Command("irangate", "client", "remove", req.Name).Run(); err != nil {
+				log.Printf("WireGuard provisioning rollback failed for %s", req.Name)
+			}
+			invalidateClientsCache()
+			sendError(w, "WireGuard provisioning failed; verify client state", http.StatusInternalServerError)
+			return
+		}
+	}
 	ikev2Cfg, ikev2Err := ensureIKEv2Account(req.Name, true)
 	ikev2Result := map[string]interface{}{
 		"enabled": false,
@@ -893,17 +923,31 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	invalidateClientsCache()
+	if req.WireGuardEnabled {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-sync-clients.service").Run(); err != nil {
+			log.Printf("WireGuard client %s waiting for scheduled metadata sync", req.Name)
+		}
+		cancel()
+	}
 
 	sendSuccess(w, "Client created successfully", map[string]interface{}{
 		"name":                   req.Name,
 		"nodes":                  nodeResults,
 		"openvpn_port_locations": selectedPortLocationIDs,
 		"ikev2":                  ikev2Result,
+		"wireguard_enabled":      req.WireGuardEnabled,
 	})
 }
 func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
+	clientCreateIdentityMu.Lock()
+	defer clientCreateIdentityMu.Unlock()
 	vars := mux.Vars(r)
 	name := vars["name"]
+	if err := prepareWireGuardClientDelete(name); err != nil {
+		sendError(w, "WireGuard cleanup failed; client not deleted", http.StatusInternalServerError)
+		return
+	}
 	cmd := exec.Command("irangate", "client", "remove", name)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -911,6 +955,9 @@ func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := runMasterWireGuardOptional("delete", name); err != nil {
+		log.Printf("WireGuard credential cleanup failed for %s; peer remains detached", name)
+	}
 	if output, err := exec.Command("/usr/local/sbin/irangate-ikev2", "del", name).CombinedOutput(); err != nil {
 		log.Printf("IKEv2 delete failed for %s: %v output=%s", name, err, string(output))
 	}
@@ -1418,6 +1465,7 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Active != nil {
+		clientData["wireguard_manual_disabled"] = !*req.Active
 		clientData["active"] = *req.Active
 		if *req.Active {
 			clientData["status"] = "active"
@@ -3762,6 +3810,21 @@ func subGlobalUsageTotal(clientName string) int64 {
 	return total
 }
 
+// Hide the internal Master role only in the public subscription label.
+func subscriptionMasterDisplayName(name string) string {
+	fields := strings.Fields(name)
+	parts := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if !strings.EqualFold(field, "master") {
+			parts = append(parts, field)
+		}
+	}
+	if len(parts) == 0 {
+		return "OpenVPN"
+	}
+	return strings.Join(parts, " ")
+}
+
 func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 	// The subscription page and all generated download links must never
 	// be reused from browser, proxy or download-manager caches.
@@ -3987,7 +4050,7 @@ func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 		"ProgressPercent":       fmt.Sprintf("%.2f", progressPercent),
 		"ProgressText":          progressText,
 		"DownloadURL":           downloadURL,
-		"MasterName":            masterName,
+		"MasterName":            subscriptionMasterDisplayName(masterName),
 		"MasterFlag":            masterFlag,
 		"MasterAllowed":         masterAllowed,
 		"NodeDownloads":         subNodes,
@@ -3995,6 +4058,8 @@ func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 		"SubscriptionURL":       subURL,
 		"IKEv2":                 ikev2Cfg,
 		"IKEv2DownloadURL":      ikev2DownloadURL,
+		"WireGuardAllowed":       wireGuardSelected(clientData),
+		"WireGuardDownloadURL":   "/sub/" + template.URLQueryEscaper(token) + "/wireguard.conf?v=" + downloadCacheVersion,
 	}
 
 	tpl := template.Must(template.New("sub").Parse(`<!doctype html>
@@ -4034,7 +4099,12 @@ body{margin:0;font-family:Tahoma,Arial,sans-serif;background:radial-gradient(cir
 .section{margin-top:24px;background:rgba(15,23,42,.78);border:1px solid rgba(148,163,184,.16);border-radius:18px;padding:16px}
 .section-title{font-weight:900;font-size:16px;color:#fff;margin-bottom:16px}
 .config{display:flex;align-items:center;justify-content:space-between;gap:16px;background:rgba(15,23,42,.82);border:1px solid rgba(148,163,184,.14);border-radius:14px;padding:16px}
-.config-name{font-size:16px;font-weight:900;color:#fff}
+.config-name{font-size:16px;font-weight:900;color:#fff;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.protocol-logo{width:30px;height:30px;flex:0 0 30px;display:inline-block;vertical-align:middle}
+.wireguard-logo{background:#fff;border-radius:50%;padding:2px}
+.openvpn-logo{background:#fff;border-radius:8px;padding:3px}
+.protocol-config-name{overflow-wrap:anywhere;min-width:0}
+.wireguard-config{margin-bottom:18px}
 .badge{display:inline-flex;align-items:center;justify-content:center;margin-left:8px;padding:3px 8px;border-radius:999px;background:#064e3b;color:#5eead4;font-size:11px;font-weight:800}
 .meta{font-size:12px;color:#94a3b8;margin-top:8px;line-height:1.8}
 .actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -4165,11 +4235,19 @@ body{margin:0;font-family:Tahoma,Arial,sans-serif;background:radial-gradient(cir
     </div>
 {{end}}
 
+{{if .WireGuardAllowed}}
+<div class="section-title">WireGuard</div>
+<div class="config wireguard-config">
+  <div><div class="config-name"><svg class="protocol-logo wireguard-logo" viewBox="0 0 24 24" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><path fill="#88171a" d="M23.98 11.645S24.533 0 11.735 0C.418 0 .064 11.17.064 11.17S-1.6 24 11.997 24C25.04 24 23.98 11.645 23.98 11.645zM8.155 7.576c2.4-1.47 5.469-.571 6.618 1.638.218.419.246 1.063.108 1.503-.477 1.516-1.601 2.366-3.145 2.728.455-.39.817-.832.933-1.442a2.112 2.112 0 0 0-.364-1.677 2.14 2.14 0 0 0-2.465-.75c-.95.36-1.47 1.228-1.377 2.294.087.99.839 1.632 2.245 1.876-.21.111-.372.193-.53.281a5.113 5.113 0 0 0-1.644 1.43c-.143.192-.24.208-.458.075-2.827-1.729-3.009-6.067.078-7.956zM6.04 18.258c-.455.116-.895.286-1.359.438.227-1.532 2.021-2.943 3.539-2.782a3.91 3.91 0 0 0-.74 2.072c-.504.093-.98.155-1.44.272zM15.703 3.3c.448.017.898.01 1.347.02a2.324 2.324 0 0 1 .334.047 3.249 3.249 0 0 1-.34.434c-.16.15-.341.296-.573.069-.055-.055-.187-.042-.283-.044-.447-.005-.894-.02-1.34-.003a8.323 8.323 0 0 0-1.154.118c-.072.013-.178.25-.146.338.078.207.191.435.359.567.619.49 1.277.928 1.9 1.413.604.472 1.167.99 1.51 1.7.446.928.46 1.9.267 2.877-.322 1.63-1.147 2.98-2.483 3.962-.538.395-1.205.62-1.821.903-.543.25-1.1.465-1.644.712-.98.446-1.53 1.51-1.369 2.615.149 1.015 1.04 1.862 2.059 2.037 1.223.21 2.486-.586 2.785-1.83.336-1.397-.423-2.646-1.845-3.024l-.256-.066c.38-.17.708-.291 1.012-.458q.793-.437 1.558-.925c.15-.096.231-.096.36.014.977.846 1.56 1.898 1.724 3.187.27 2.135-.74 4.096-2.646 5.101-2.948 1.555-6.557-.215-7.208-3.484-.558-2.8 1.418-5.34 3.797-5.83 1.023-.211 1.958-.637 2.685-1.425.47-.508.697-.944.775-1.141a3.165 3.165 0 0 0 .217-1.158 2.71 2.71 0 0 0-.237-.992c-.248-.566-1.2-1.466-1.435-1.656l-2.24-1.754c-.079-.065-.168-.06-.36-.047-.23.016-.815.048-1.067-.018.204-.155.76-.38 1-.56-.726-.49-1.554-.314-2.315-.46.176-.328 1.046-.831 1.541-.888a7.323 7.323 0 0 0-.135-.822c-.03-.111-.154-.22-.263-.283-.262-.154-.541-.281-.843-.434a1.755 1.755 0 0 1 .906-.28 3.385 3.385 0 0 1 .908.088c.54.123.97.042 1.399-.324-.338-.136-.676-.26-1.003-.407a9.843 9.843 0 0 1-.942-.493c.85.118 1.671.437 2.54.32l.022-.118-2.018-.47c1.203-.11 2.323-.128 3.384.388.299.146.61.266.897.432.14.08.233.24.348.365.09.098.164.23.276.29.424.225.89.234 1.366.223l.01-.16c.479.15 1.017.702 1.017 1.105-.776 0-1.55-.003-2.325.004-.083 0-.165.061-.247.094.078.046.155.128.235.131z M14.703 2.153a.118.118 0 0 0-.016.19.179.179 0 0 0 .246.065c.075-.038.148-.078.238-.125-.072-.062-.13-.114-.19-.163-.106-.087-.193-.032-.278.033z"/></svg><span class="protocol-config-name">وایرگارد <bdi>{{.ClientName}}</bdi></span></div>
+  <div class="meta">حجم و تعداد اتصال مشترک با سایر پروتکل‌ها</div></div>
+  <div class="actions"><a class="btn btn-main fresh-download" href="{{.WireGuardDownloadURL}}">دانلود کانفیگ WireGuard</a></div>
+</div>
+{{end}}
 <div class="section-title">OpenVPN</div>
 
     <div class="config">
       <div>
-        <div class="config-name"><span class="badge">OVPN</span> کانفیگ اختصاصی {{.ClientName}}</div>
+        <div class="config-name"><svg class="protocol-logo openvpn-logo" viewBox="0 0 24 24" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><path fill="#ea7e20" d="M12 .357C5.385.357 0 5.69 0 12.254c0 4.36 2.358 8.153 5.896 10.204l.77-5.076a7.046 7.046 0 01-1.846-4.719c0-3.897 3.18-7.076 7.13-7.076 3.948 0 7.126 3.18 7.126 7.076 0 1.847-.717 3.488-1.846 4.77L18 22.51c3.59-2.05 6-5.899 6-10.258C24 5.69 18.615.357 12 .357z"/><path fill="#1675b5" d="M11.95 8.514a3.786 3.786 0 00-3.796 3.795 3.738 3.738 0 002.461 3.54L9.13 23.643h5.64l-1.435-7.795c1.385-.564 2.41-1.898 2.41-3.54a3.786 3.786 0 00-3.795-3.794z"/></svg><span class="protocol-config-name">کانفیگ اختصاصی <bdi>{{.ClientName}}</bdi></span></div>
         <div class="meta">
           تعداد کاربر: {{.UserCount}} کاربر<br>
           حجم کل: {{.Limit}}<br>
@@ -4515,6 +4593,7 @@ func main() {
 	r.HandleFunc("/ws", wsHandler)
 	r.HandleFunc("/sub/{token}", subscriptionPageHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/ikev2.txt", subscriptionIKEv2DownloadHandler).Methods("GET")
+	r.HandleFunc("/sub/{token}/wireguard.conf", subscriptionWireGuardDownloadHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/download", subscriptionDownloadHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/node/{node}/download", subscriptionNodeDownloadHandler).Methods("GET")
 	r.HandleFunc("/sub/{token}/port/{location}/download", subscriptionPortLocationDownloadHandler).Methods("GET")
@@ -4638,6 +4717,8 @@ func main() {
 	api.HandleFunc("/settings/telegram-backup", getTelegramBackupSettingsHandler).Methods("GET")
 	api.HandleFunc("/settings/telegram-backup", updateTelegramBackupSettingsHandler).Methods("PUT")
 	api.HandleFunc("/settings/telegram-backup/run", runTelegramBackupNowHandler).Methods("POST")
+	api.HandleFunc("/wireguard/status", masterWireGuardStatusHandler).Methods("GET")
+	api.HandleFunc("/settings/wireguard", masterWireGuardSettingsHandler).Methods("PUT")
 	api.HandleFunc("/settings/server", getServerSettingsHandler).Methods("GET")
 	api.HandleFunc("/settings/server", updateServerSettingsHandler).Methods("PUT")
 	api.HandleFunc("/notifications/telegram/test", telegramTestHandler).Methods("POST")

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import fcntl
+import ipaddress
 import hashlib
 import hmac
 import http.client
@@ -1727,6 +1730,60 @@ def validate_pg_dump(
     )
 
 
+def validate_wireguard_archive(root: Path) -> None:
+    path = root / "config/wireguard-master.json"
+    selected = {}
+    for client_path in (root / "runtime/database/clients").glob("*.json"):
+        client = json.loads(client_path.read_text())
+        if client.get("wireguard_enabled") is True:
+            selected[client_path.stem] = client.get("wireguard_credential_id")
+    if not path.is_file():
+        if selected:
+            fail("WireGuard backup lacks credential store")
+        return
+    try:
+        state = json.loads(path.read_text())
+        if not (1 <= state["port"] <= 65535 and state["port"] not in (500,4500)):
+            raise ValueError("port")
+        if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
+            raise ValueError("host")
+        def key(value):
+            return len(base64.b64decode(value, validate=True)) == 32
+        if not key(state["private"]) or not key(state["public"]):
+            raise ValueError("server key")
+        address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
+        network = address.network
+        private_networks = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+        if not 8 <= network.prefixlen <= 30 or not any(network.subnet_of(x) for x in private_networks) or address.ip in (network.network_address, network.broadcast_address):
+            raise ValueError("address pool")
+        dns = state.get("dns", ["1.1.1.1"])
+        mtu = state.get("mtu", 1420)
+        if not isinstance(dns, list) or not 1 <= len(dns) <= 8 or type(mtu) is not int or not 576 <= mtu <= 1500:
+            raise ValueError("DNS or MTU")
+        for resolver in dns:
+            if not isinstance(resolver, str): raise ValueError("DNS")
+            ip = ipaddress.IPv4Address(resolver)
+            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+                raise ValueError("DNS")
+        ids, ips, keys = set(), set(), set()
+        for name, peer in state["peers"].items():
+            ip = ipaddress.ip_address(peer["ip"])
+            if not re.fullmatch(r"[A-Za-z0-9_-]{3,50}", name) or not re.fullmatch(r"[0-9a-f]{32}", peer["id"]):
+                raise ValueError("identity")
+            if not key(peer["private"]) or not key(peer["public"]) or peer["public"] in keys or peer["id"] in ids or ip in ips:
+                raise ValueError("duplicate or malformed peer")
+            if ip not in network or ip in (network.network_address, address.ip, network.broadcast_address):
+                raise ValueError("address")
+            if any(type(peer[k]) is not int or peer[k] < 0 for k in ("rx","tx","raw_rx","raw_tx")):
+                raise ValueError("counters")
+            ids.add(peer["id"]); ips.add(ip); keys.add(peer["public"])
+        for name, ident in selected.items():
+            if not ident or state["peers"].get(name, {}).get("id") != ident:
+                raise ValueError("credential mapping")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        fail("WireGuard backup credential or ledger validation failed")
+
+
 def validate_extracted(
     root: Path,
 ) -> dict:
@@ -1750,6 +1807,8 @@ def validate_extracted(
     ) = validate_runtime(
         root
     )
+
+    validate_wireguard_archive(root)
 
     pg_objects = validate_pg_dump(
         root
@@ -2049,6 +2108,27 @@ def restore_optional_file(
 def restore_filesystem(
     root: Path,
 ) -> None:
+
+    wg_source = root / "config/wireguard-master.json"
+    wg_dest = Path("/etc/irangate/wireguard-master.json")
+    if wg_source.is_file() or wg_dest.is_file():
+        with Path("/run/lock/irangate-wireguard.lock").open("a") as wg_lock:
+            fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)
+            if wg_source.is_file():
+                state = json.loads(wg_source.read_text())
+                for peer in state["peers"].values():
+                    peer.update(interface=None, raw_rx=0, raw_tx=0)
+                fd, temporary = tempfile.mkstemp(dir=wg_dest.parent, prefix=".wg-restore-")
+                try:
+                    with os.fdopen(fd, "w") as out:
+                        os.fchmod(out.fileno(), 0o600)
+                        json.dump(state, out)
+                    os.replace(temporary, wg_dest)
+                finally:
+                    if os.path.exists(temporary): os.unlink(temporary)
+            else:
+                wg_dest.unlink(missing_ok=True)
+            Path("/opt/irangate/traffic/wireguard_current_stats.json").unlink(missing_ok=True)
 
     log(
         "restoring client database directory"
@@ -2662,6 +2742,8 @@ def perform_restore(
     rollback_success = False
     mutation_started = False
 
+    wg_unit = "irangate-wireguard.service"
+    wg_active = is_active(wg_unit)
     active_timers = [
         unit
         for unit in PIPELINE_TIMERS
@@ -2685,6 +2767,8 @@ def perform_restore(
             import_root,
         )
 
+        if (import_root / "config/wireguard-master.json").is_file() and (not Path("/usr/local/sbin/irangate-wireguard").is_file() or not shutil.which("wg")):
+            fail("Install the WireGuard-capable Master runtime before restoring this archive")
         safety_archive = (
             create_safety_backup()
         )
@@ -2709,6 +2793,8 @@ def perform_restore(
                 )
 
             try:
+                if wg_active:
+                    subprocess.run(["systemctl", "stop", wg_unit], check=True)
                 log(
                     "stopping synchronization pipeline"
                 )
@@ -2825,6 +2911,11 @@ def perform_restore(
                 start_units(
                     active_timers
                 )
+                if wg_active and Path("/etc/irangate/wireguard-master.json").is_file():
+                    if subprocess.run(["systemctl", "start", wg_unit], check=False).returncode != 0:
+                        log("WireGuard restored but stopped; inspect UDP port/subnet and start it manually")
+                elif not Path("/etc/irangate/wireguard-master.json").is_file():
+                    subprocess.run(["systemctl", "disable", wg_unit], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def validate_only(
