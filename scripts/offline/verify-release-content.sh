@@ -38,6 +38,11 @@ require_file webpanel/frontend/js/api.js
 require_file scripts/apply-panel-extras.sh
 require_file deploy/master/scripts/irangate-install-logrotate-access
 require_file scripts/test-logrotate-access.py
+require_file scripts/check-master-web-access.py
+require_file scripts/upgrade-data-guard.py
+require_file scripts/test-master-upgrade-safety.py
+require_text install.sh "check-master-web-access.py"
+require_text scripts/upgrade-surena-master-safe.sh "upgrade-data-guard.py"
 require_text deploy/master/scripts/irangate-install-maintenance-guards 'irangate-install-logrotate-access'
 require_text scripts/apply-panel-extras.sh 'irangate-install-logrotate-access'
 require_text scripts/upgrade-surena-master-safe.sh 'irangate-install-logrotate-access'

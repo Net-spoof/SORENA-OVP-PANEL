@@ -211,8 +211,13 @@ render_nginx() {
     sub_port="${sub_port:-8081}"
     sub_scheme="${sub_scheme:-http}"
     # A restored/local-only installation must not expose HTTP subscription secrets.
-    if [[ -z "$panel_domain" && "$sub_scheme" == http ]]; then
+    if [[ -z "$panel_domain" ]]; then
+        # Never create a public subscription listener in local-only mode.
         sub_host=127.0.0.1
+        sub_scheme=http
+    elif [[ "$sub_scheme" != https ]]; then
+        echo "HTTPS subscription settings required; migrate old HTTP URLs explicitly first." >&2
+        return 1
     fi
 
     rm -f \

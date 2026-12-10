@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+import copy
+import importlib.util
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / (name + ".py"))
+    obj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(obj)
+    return obj
+web = load("check-master-web-access")
+guard = load("upgrade-data-guard")
+local = 'LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("irangate",pid=1,fd=1))'
+web.check_listeners(local, 8080, 8090, False)
+for row in ('0.0.0.0:8080', '[::]:8090', '0.0.0.0:80', '[::]:443', '0.0.0.0:8888'):
+    try:
+        web.check_listeners(local + '\nLISTEN 0 128 ' + row + ' 0.0.0.0:* users:(("nginx",pid=2,fd=1))', 8080, 8090, False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("public listener accepted")
+assert web.redirect_ok(["301", "https://panel.example.com/api/health"], "panel.example.com", "/api/health")
+assert not web.redirect_ok(["200"], "panel.example.com", "/api/health")
+assert not web.redirect_ok(["301", "https://evil.example.com/api/health"], "panel.example.com", "/api/health")
+assert not web.redirect_ok(["301", "https://panel.example.com:8443/api/health"], "panel.example.com", "/api/health")
+cfg = dict(WEBPANEL_PORT="8080", SUBSCRIPTION_PORT="443", PANEL_DOMAIN="panel.example.com", SUBSCRIPTION_SCHEME="https")
+def runner(*args):
+    if args[0] == "ss":
+        return local
+    url = args[-1]
+    if url.startswith("http:"):
+        return "301 " + url.replace("http:", "https:").replace(":80/", "/")
+    return "200" if url.endswith("/api/health") else "404"
+web.check(cfg, runner)
+for invalid in ("http", ""):
+    try:
+        web.check(dict(cfg, SUBSCRIPTION_SCHEME=invalid), runner)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("insecure subscription accepted")
+old = {"version":1, "clients":{"a":[100,"2027-01-01",2,True,True,"traffic_limit"],"b":[200,None,1,True,False,None]}, "totals":{"a":[10,20,30],"b":[0,1,1]}, "blocked":["a"]}
+new = copy.deepcopy(old)
+new["totals"]["a"] = [11,22,33]
+new["clients"]["b"][4:] = [True,"expired"]
+new["blocked"].append("b")
+assert guard.compare(old,new)==[]
+for change in (
+    lambda x: x["clients"].pop("b"),
+    lambda x: x["clients"]["a"].__setitem__(0,0),
+    lambda x: x["clients"]["a"].__setitem__(1,None),
+    lambda x: x["clients"]["a"].__setitem__(3,False),
+    lambda x: x["clients"]["a"].__setitem__(4,False),
+    lambda x: x["totals"]["a"].__setitem__(2,29),
+    lambda x: x["totals"].pop("a"),
+    lambda x: x["blocked"].remove("a"),
+):
+    bad = copy.deepcopy(new)
+    change(bad)
+    assert guard.compare(old,bad), "unsafe data change accepted"
+print("MASTER_WEB_ACCESS_AND_DATA_CONTINUITY_REGRESSION=PASS")

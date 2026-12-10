@@ -1487,6 +1487,11 @@ EOF
             /etc/letsencrypt/renewal-hooks/deploy/irangate-nginx-reload.sh
 
     else
+        # Fresh, dedicated local-only install: disable only the distribution
+        # default site link, not other administrator-managed sites.
+        if [[ -L /etc/nginx/sites-enabled/default && "$(readlink -f /etc/nginx/sites-enabled/default)" == /etc/nginx/sites-available/default ]]; then
+            unlink /etc/nginx/sites-enabled/default
+        fi
         cat > /etc/nginx/conf.d/irangate-subscription.conf <<EOF
 server {
     # Offline installation without trusted certificates is local-only.
@@ -1532,6 +1537,7 @@ EOF
     if [[ -n "$PANEL_DOMAIN" ]]; then
         curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || { log_error "Trusted HTTPS panel health check failed"; return 1; }
     fi
+    python3 -I "$SCRIPT_DIR/scripts/check-master-web-access.py" || return 1
     log_info "Web Panel and Subscription access configured successfully."
 }
 

@@ -34,7 +34,7 @@ die() { log "STOP: $*" >&2; exit 1; }
 [[ "$EUID" -eq 0 ]] || die "Must run as root"
 [[ "$MODE" == --preflight || "$MODE" == --apply ]] || die "Usage: --preflight|--apply COMMIT"
 [[ "$REV" =~ ^[a-f0-9]{40}$ ]] || die "Pin an exact 40-character commit"
-for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock timeout; do
+for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock timeout ss; do
     command -v "$cmd" >/dev/null || die "Missing $cmd"
 done
 [[ -s "$BIN" ]] || die "Master binary missing at $BIN (migrated servers may use another ExecStart; inspect systemctl cat irangate-webpanel)"
@@ -224,6 +224,8 @@ rollback_code() {
         sleep 1
     done
     restore_runtime rollback || return 1
+    python3 -I "$BACK/upgrade-data-guard.py" check "$BACK/data-continuity.json" || return 1
+    python3 -I "$BACK/check-master-web-access.py" || return 1
     if [[ -n "$PANEL_DOMAIN" ]]; then
         curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || return 1
     fi
@@ -256,6 +258,8 @@ tar -tzf "$WORK/source.tar.gz" >/dev/null || die "Invalid source archive"
 tar -xzf "$WORK/source.tar.gz" --strip-components=1 -C "$WORK/source"
 SRC="$WORK/source"
 [[ -s "$SRC/webpanel/backend/go.mod" ]] || die "Incomplete backend"
+python3 -I "$SRC/scripts/check-master-web-access.py" || die "Unsafe web access; fix HTTP/TLS exposure before upgrade"
+python3 "$SRC/scripts/test-master-upgrade-safety.py"
 python3 -m py_compile "$SRC/deploy/master/scripts/irangate_local_snapshot.py" "$SRC/deploy/master/scripts/irangate-pg-sync-sessions.py"
 if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 "$SRC/deploy/master/wireguard/irangate-wireguard" self-test
@@ -305,6 +309,8 @@ BACK="$(mktemp -d /root/surena-code-rollback.XXXXXXXX)"
 mkdir -p "$BACK/bin" "$BACK/sbin" "$BACK/units"
 # Keep the compatible recovery binary even if the installed version rolls back.
 install -m 0700 "$WORK/build/webpanel" "$BACK/recovery-webpanel"
+install -m 0700 "$SRC/scripts/upgrade-data-guard.py" "$BACK/upgrade-data-guard.py"
+install -m 0700 "$SRC/scripts/check-master-web-access.py" "$BACK/check-master-web-access.py"
 for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
@@ -372,6 +378,7 @@ previous_timer="$TICK_TIMER_WAS_ACTIVE"
 runtime_baseline || die "Runtime became unhealthy during staging; no code changed"
 [[ "$WG_EXPECTED" == "$previous_wg" && "$TICK_TIMER_WAS_ACTIVE" == "$previous_timer" ]] || die "Runtime configuration changed during staging"
 run_wg_probe before-apply || die "WireGuard client probe failed before code changes"
+python3 -I "$BACK/check-master-web-access.py" || die "Web access became unsafe during staging"
 if (( TICK_TIMER_WAS_ACTIVE )); then
     systemctl start irangate-pg-usage-tick.service || die "Accounting tick failed before code changes"
 fi
@@ -386,6 +393,8 @@ if (( TICK_TIMER_WAS_ACTIVE )); then
     systemctl stop irangate-pg-usage-tick.service
 fi
 systemctl stop irangate-webpanel
+# Capture after stopping panel and usage tick, before changing any code.
+python3 -I "$BACK/upgrade-data-guard.py" capture "$BACK/data-continuity.json" || die "Could not establish data continuity baseline"
 install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
@@ -455,6 +464,8 @@ python3 "$SRC/deploy/master/scripts/irangate-install-logrotate-access" || die "O
 mkdir -p "/opt/surena-releases/$REV"
 cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; code rollback required"
+python3 -I "$BACK/upgrade-data-guard.py" check "$BACK/data-continuity.json" || die "Data continuity failed; do not overwrite live database automatically"
+python3 -I "$BACK/check-master-web-access.py" || die "Final web access check failed"
 if [[ -n "$PANEL_DOMAIN" ]]; then
     curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "Final HTTPS health check failed"
 fi
