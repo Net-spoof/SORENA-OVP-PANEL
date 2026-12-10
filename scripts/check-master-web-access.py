@@ -4,6 +4,7 @@ import ipaddress
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -109,7 +110,16 @@ def check(config, runner=run):
 
 if __name__ == "__main__":
     try:
-        check(settings())
+        config = settings()
+        # Nginx reload may finish just before old worker sockets close.
+        for attempt in range(4):
+            try:
+                check(config)
+                break
+            except (ValueError, subprocess.SubprocessError, OSError):
+                if attempt == 3:
+                    raise
+                time.sleep(1)
     except Exception as exc:
         # Do not print command output, configuration, or credentials.
         if isinstance(exc, ValueError):

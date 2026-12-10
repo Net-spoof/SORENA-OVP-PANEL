@@ -190,6 +190,10 @@ runtime_baseline || die "Configured WireGuard/accounting/database unhealthy; rep
 run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
+check_data_continuity() {
+    "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/data-continuity.json.dump.enc" |
+        python3 -I "$BACK/upgrade-data-guard.py" check
+}
 rollback_code() {
     local unit file loaded
     systemctl stop irangate-webpanel || return 1
@@ -224,7 +228,7 @@ rollback_code() {
         sleep 1
     done
     restore_runtime rollback || return 1
-    python3 -I "$BACK/upgrade-data-guard.py" check "$BACK/data-continuity.json" || return 1
+    check_data_continuity || return 1
     python3 -I "$BACK/check-master-web-access.py" || return 1
     if [[ -n "$PANEL_DOMAIN" ]]; then
         curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || return 1
@@ -237,7 +241,7 @@ on_exit() {
     if [[ "$CHANGED" -eq 1 && "$DONE" -ne 1 ]]; then
         log "Restoring prior code from $BACK"
         if rollback_code; then
-            log "CODE_ROLLBACK_RUNTIME_HEALTH_PASS (not a full data restore)"
+            log "CODE_ROLLBACK_RUNTIME_AND_DATA_CONTINUITY_PASS (not a full data restore)"
         else
             log "MANUAL RECOVERY REQUIRED: $BACK" >&2
             rc=1
@@ -394,7 +398,14 @@ if (( TICK_TIMER_WAS_ACTIVE )); then
 fi
 systemctl stop irangate-webpanel
 # Capture after stopping panel and usage tick, before changing any code.
-python3 -I "$BACK/upgrade-data-guard.py" capture "$BACK/data-continuity.json" || die "Could not establish data continuity baseline"
+if ! python3 -I "$BACK/upgrade-data-guard.py" capture |
+    "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/.pending-data-continuity.dump.enc"; then
+    rm -f "$BACK/.pending-data-continuity.dump.enc"
+    die "Could not establish encrypted data continuity baseline"
+fi
+"$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending-data-continuity.dump.enc"
+mv -T "$BACK/.pending-data-continuity.dump.enc" "$BACK/data-continuity.json.dump.enc"
+sync -f "$BACK"
 install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
@@ -464,7 +475,7 @@ python3 "$SRC/deploy/master/scripts/irangate-install-logrotate-access" || die "O
 mkdir -p "/opt/surena-releases/$REV"
 cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; code rollback required"
-python3 -I "$BACK/upgrade-data-guard.py" check "$BACK/data-continuity.json" || die "Data continuity failed; do not overwrite live database automatically"
+check_data_continuity || die "Data continuity failed; do not overwrite live database automatically"
 python3 -I "$BACK/check-master-web-access.py" || die "Final web access check failed"
 if [[ -n "$PANEL_DOMAIN" ]]; then
     curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "Final HTTPS health check failed"

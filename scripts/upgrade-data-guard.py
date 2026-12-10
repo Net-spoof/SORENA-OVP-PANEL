@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import stat
 import sys
 from pathlib import Path
 
@@ -66,29 +65,21 @@ def connect():
 
 
 def main():
-    if os.geteuid() != 0 or len(sys.argv) != 3 or sys.argv[1] not in ("capture", "check"):
-        raise ValueError("usage: root upgrade-data-guard.py capture|check BASELINE")
-    action, path = sys.argv[1], Path(sys.argv[2])
-    parent = path.parent.lstat()
-    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o077:
-        raise ValueError("baseline directory must be root-private")
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ("capture", "check"):
+        raise ValueError("usage: root upgrade-data-guard.py capture|check")
+    action = sys.argv[1]
+    # The caller seals the capture directly to an authenticated encrypted
+    # stream. No plaintext policy or usage snapshot is written to disk.
+    old = json.load(sys.stdin) if action == "check" else None
     conn = connect()
     try:
         current = capture(conn)
     finally:
         conn.close()
     if action == "capture":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as out:
-            json.dump(current, out, sort_keys=True)
-            out.flush()
-            os.fsync(out.fileno())
-        print("UPGRADE_DATA_BASELINE_CAPTURED clients=" + str(len(current["clients"])))
+        json.dump(current, sys.stdout, sort_keys=True)
+        print("UPGRADE_DATA_BASELINE_CAPTURED clients=" + str(len(current["clients"])), file=sys.stderr)
     else:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-            raise ValueError("baseline must be root-private regular file")
-        old = json.loads(path.read_text())
         failures = compare(old, current)
         if failures:
             raise ValueError("; ".join(failures))
@@ -101,5 +92,5 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         # Never output DSN, names, policy values or query data.
-        print("UPGRADE_DATA_CONTINUITY_FAIL: " + (str(exc) if isinstance(exc, ValueError) else "database or baseline validation failed"), file=sys.stderr)
+        print("UPGRADE_DATA_CONTINUITY_FAIL: " + (str(exc) if type(exc) is ValueError else "database or baseline validation failed"), file=sys.stderr)
         sys.exit(1)

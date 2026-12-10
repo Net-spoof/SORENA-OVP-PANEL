@@ -194,3 +194,35 @@ with tempfile.TemporaryDirectory() as tmp:
     print("RESET_BLOCK_PRESERVATION_PASS")
     print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
     print(f"POSTGRES_INTEGRATION_PASS 3000 accounts / 6000 node sessions: first={elapsed:.2f}s replay={replay:.2f}s")
+
+# Actual PostgreSQL continuity guard, using only this disposable database.
+import importlib.util as _importlib
+spec = _importlib.spec_from_file_location("data_guard", REPO/"scripts/upgrade-data-guard.py")
+data_guard = _importlib.module_from_spec(spec)
+spec.loader.exec_module(data_guard)
+def read_guard():
+    c = psycopg2.connect(dsn)
+    try:
+        return data_guard.capture(c)
+    finally:
+        c.close()
+def change_guard(sql):
+    with psycopg2.connect(dsn) as c, c.cursor() as cur:
+        cur.execute(sql)
+change_guard("INSERT INTO public.clients(client_name,traffic_limit_bytes,expire_at,is_enabled,is_blocked,block_reason) VALUES ('upgrade-guard-fixture',1000,'2030-01-01',true,true,'traffic_limit')")
+change_guard("INSERT INTO public.traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes) VALUES ('upgrade-guard-fixture',10,20,30)")
+change_guard("INSERT INTO public.quota_blocks(client_name,blocked,reason) VALUES ('upgrade-guard-fixture',true,'traffic_limit')")
+baseline = read_guard()
+change_guard("UPDATE public.traffic_totals SET rx_bytes=11,tx_bytes=21,total_bytes=32 WHERE client_name='upgrade-guard-fixture'")
+assert data_guard.compare(baseline,read_guard())==[]
+change_guard("UPDATE public.traffic_totals SET total_bytes=29 WHERE client_name='upgrade-guard-fixture'")
+assert 'accounting row missing or counter decreased' in data_guard.compare(baseline,read_guard())
+change_guard("UPDATE public.traffic_totals SET total_bytes=32 WHERE client_name='upgrade-guard-fixture'")
+change_guard("UPDATE public.clients SET expire_at=NULL WHERE client_name='upgrade-guard-fixture'")
+assert 'quota/expiry/connection limit/enabled changed' in data_guard.compare(baseline,read_guard())
+change_guard("UPDATE public.clients SET expire_at='2030-01-01',is_blocked=false WHERE client_name='upgrade-guard-fixture'")
+assert 'existing client block changed' in data_guard.compare(baseline,read_guard())
+change_guard("UPDATE public.clients SET is_blocked=true WHERE client_name='upgrade-guard-fixture'")
+change_guard("DELETE FROM public.quota_blocks WHERE client_name='upgrade-guard-fixture'")
+assert 'existing quota block missing' in data_guard.compare(baseline,read_guard())
+print("POSTGRES_UPGRADE_DATA_CONTINUITY=PASS")

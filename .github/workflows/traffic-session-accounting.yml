@@ -39,6 +39,7 @@ on:
       - 'scripts/test-upgrade-runtime-gates.sh'
       - 'scripts/test-logrotate-access.py'
       - 'scripts/check-master-web-access.py'
+      - 'scripts/repair-local-web-access.py'
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
       - 'scripts/apply-panel-extras.sh'
@@ -83,6 +84,7 @@ on:
       - 'scripts/test-upgrade-runtime-gates.sh'
       - 'scripts/test-logrotate-access.py'
       - 'scripts/check-master-web-access.py'
+      - 'scripts/repair-local-web-access.py'
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
       - 'scripts/apply-panel-extras.sh'
@@ -105,6 +107,7 @@ jobs:
           bash scripts/test-upgrade-runtime-gates.sh
           python3 scripts/test-logrotate-access.py
           python3 scripts/test-master-upgrade-safety.py
+          python3 -m py_compile scripts/repair-local-web-access.py
       - name: IKEv2 credential integrity and backup guard
         run: |
           bash scripts/test-ikev2-credential-integrity.sh
