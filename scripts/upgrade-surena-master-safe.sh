@@ -48,7 +48,7 @@ health() {
 }
 # BEGIN RUNTIME GATES (also exercised by isolated regression fixtures).
 db_health() {
-    python3 - <<'PYDB'
+    python3 -I - <<'PYDB'
 from pathlib import Path
 import psycopg2
 try:
@@ -71,7 +71,7 @@ wg_runtime_health() {
     systemctl is-active --quiet irangate-wireguard.service || return 1
     systemctl is-active --quiet irangate-pg-usage-tick.timer || return 1
     # Validate the actual kernel interfaces, not just the systemd oneshot.
-    python3 - "$WG_STATE" "$WG_TOOL" <<'PYWG'
+    python3 -I - "$WG_STATE" "$WG_TOOL" <<'PYWG'
 import ipaddress,json,subprocess,sys
 from pathlib import Path
 try:
@@ -191,11 +191,14 @@ run_wg_probe preflight || die "WireGuard external client probe required or faile
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
 rollback_code() {
-    local unit file
+    local unit file loaded
     systemctl stop irangate-webpanel || return 1
-    systemctl stop irangate-wireguard.service || return 1
-    systemctl stop irangate-pg-usage-tick.timer || return 1
-    systemctl stop irangate-pg-usage-tick.service || return 1
+    for unit in irangate-wireguard.service irangate-pg-usage-tick.timer irangate-pg-usage-tick.service; do
+        loaded="$(systemctl show -p LoadState --value "$unit")" || return 1
+        if [[ "$loaded" != not-found ]]; then
+            systemctl stop "$unit" || return 1
+        fi
+    done
     for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
         if [[ -f "$BACK/units/$unit" ]]; then
             cp -a "$BACK/units/$unit" "/etc/systemd/system/$unit" || return 1
@@ -221,6 +224,9 @@ rollback_code() {
         sleep 1
     done
     restore_runtime rollback || return 1
+    if [[ -n "$PANEL_DOMAIN" ]]; then
+        curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || return 1
+    fi
 }
 
 on_exit() {

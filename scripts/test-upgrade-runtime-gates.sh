@@ -68,6 +68,61 @@ runtime_baseline
 (( !WG_EXPECTED && !WG_WAS_ACTIVE && !TICK_TIMER_WAS_ACTIVE ))
 restore_runtime post-upgrade
 (( !wg && !timer ))
+# Exercise the real embedded kernel validation, using fake command outputs
+# and synthetic configuration. No VPN devices are created or changed.
+source <(sed -n '/^# BEGIN RUNTIME GATES/,/^# END RUNTIME GATES/p' "$ROOT/scripts/upgrade-surena-master-safe.sh")
+mkdir "$WORK/fake-bin"
+export FIXTURE="$WORK"
+cat > "$WG_STATE" <<'JSON'
+{"port":49500,"public":"fixture-main","address":"10.0.0.1/16","locations":{"tr":{"port":49501,"public":"fixture-tr","address":"10.1.0.1/16","enabled":true},"off":{"port":49502,"public":"fixture-off","address":"10.2.0.1/16","enabled":false}}}
+JSON
+cat > "$WORK/status.json" <<'JSON'
+{"enabled":true,"running":true,"port":49500,"address":"10.0.0.1/16","locations":[{"id":"tr","enabled":true,"running":true,"port":49501,"address":"10.1.0.1/16"},{"id":"off","enabled":false,"running":false,"port":49502,"address":"10.2.0.1/16"}]}
+JSON
+cat > "$WG_TOOL" <<'SH'
+#!/bin/bash
+cat "$FIXTURE/status.json"
+SH
+cat > "$WORK/fake-bin/wg" <<'SH'
+#!/bin/bash
+case "$2:$3" in
+  surena-wg:listen-port) echo 49500;;
+  swg-tr:listen-port) echo "${FAKE_EXTRA_PORT:-49501}";;
+  surena-wg:public-key) echo fixture-main;;
+  swg-tr:public-key) echo fixture-tr;;
+  *) exit 1;;
+esac
+SH
+cat > "$WORK/fake-bin/ip" <<'SH'
+#!/bin/bash
+iface="${!#}"
+if [[ "$*" == *"link show"* ]]; then
+  if [[ "$iface" == swg-tr && "${FAKE_LINK_DOWN:-0}" == 1 ]]; then
+    echo '[{"flags":[]}]'
+  else
+    echo '[{"flags":["UP"]}]'
+  fi
+else
+  case "$iface" in
+    surena-wg) echo '[{"addr_info":[{"family":"inet","local":"10.0.0.1","prefixlen":16}]}]';;
+    swg-tr) echo '[{"addr_info":[{"family":"inet","local":"10.1.0.1","prefixlen":16}]}]';;
+    *) exit 1;;
+  esac
+fi
+SH
+chmod 700 "$WG_TOOL" "$WORK/fake-bin/wg" "$WORK/fake-bin/ip"
+export PATH="$WORK/fake-bin:$PATH"
+wg=1;timer=1
+wg_runtime_health
+export FAKE_EXTRA_PORT=12345
+reject wg_runtime_health
+unset FAKE_EXTRA_PORT
+export FAKE_LINK_DOWN=1
+reject wg_runtime_health
+unset FAKE_LINK_DOWN
+sed -i 's/"id":"tr","enabled":true,"running":true/"id":"tr","enabled":true,"running":false/' "$WORK/status.json"
+reject wg_runtime_health
+echo "UPGRADE_KERNEL_INTERFACE_VALIDATION=PASS"
 # The publication statement must follow the mandatory final health gate.
 python3 - "$ROOT/scripts/upgrade-surena-master-safe.sh" <<'PY'
 import sys
