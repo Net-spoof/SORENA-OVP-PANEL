@@ -134,6 +134,7 @@ deploy_frontend() {
 main() {
     cd "$REPO_DIR"
 
+    python3 "$REPO_DIR/deploy/master/scripts/irangate-install-logrotate-access"
     build_backend
     install_master_runtimes
     # Deploy code only here; existing masters must explicitly configure WireGuard.

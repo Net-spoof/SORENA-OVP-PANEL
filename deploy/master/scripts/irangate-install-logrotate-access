@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Install only the OpenVPN log directory exception for logrotate.service."""
+import os
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+CONTENT = b"[Service]\nReadWritePaths=/etc/openvpn/logs\n"
+NAME = "surena-openvpn.conf"
+LOGS = "/etc/openvpn/logs"
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, timeout=30).strip()
+
+
+def trusted_directory(path, uid):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+        raise RuntimeError("Unsafe systemd configuration directory: " + str(path))
+
+
+def install_access(root=Path("/"), runner=run, uid=0):
+    root = Path(root)
+    logs = root / LOGS.lstrip("/")
+    if not logs.exists() and not logs.is_symlink():
+        print("LOGROTATE_OPENVPN_ACCESS_SKIPPED: OpenVPN log directory absent")
+        return
+    # Do not grant access through a symlink to a different filesystem path.
+    if not logs.is_dir() or logs.resolve() != logs.absolute():
+        raise RuntimeError("OpenVPN log path is not a real directory")
+    if os.statvfs(logs).f_flag & os.ST_RDONLY:
+        raise RuntimeError("OpenVPN log filesystem is read-only; repair filesystem first")
+    if runner("systemctl", "show", "-p", "LoadState", "--value", "logrotate.service") != "loaded":
+        raise RuntimeError("logrotate.service is not loaded; install the distribution logrotate package")
+    system = root / "etc/systemd/system"
+    for directory in (root / "etc", root / "etc/systemd", system):
+        trusted_directory(directory, uid)
+    dropin = system / "logrotate.service.d"
+    dropin.mkdir(mode=0o755, exist_ok=True)
+    trusted_directory(dropin, uid)
+    target = dropin / NAME
+    created = False
+    if target.exists() or target.is_symlink():
+        info = target.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or
+                info.st_mode & 0o022 or target.read_bytes() != CONTENT):
+            raise RuntimeError("Conflicting logrotate drop-in; review manually: " + str(target))
+    else:
+        fd, tmp = tempfile.mkstemp(prefix=".surena-logrotate-", dir=dropin)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                os.fchmod(out.fileno(), 0o644)
+                out.write(CONTENT)
+                out.flush()
+                os.fsync(out.fileno())
+            # No overwrite of a concurrently created administrator override.
+            os.link(tmp, target)
+            created = True
+        finally:
+            os.unlink(tmp)
+    try:
+        runner("systemctl", "daemon-reload")
+        paths = runner("systemctl", "show", "-p", "ReadWritePaths", "--value", "logrotate.service")
+        if LOGS not in paths.split():
+            raise RuntimeError("OpenVPN log directory exception not effective")
+    except BaseException:
+        if created:
+            target.unlink()
+            try:
+                runner("systemctl", "daemon-reload")
+            except Exception:
+                pass
+        raise
+    print("LOGROTATE_OPENVPN_ACCESS=PASS (no forced rotation or service restart)")
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        raise SystemExit("Run as root")
+    try:
+        install_access()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise SystemExit("LOGROTATE_OPENVPN_ACCESS_FAILED: " + str(exc))

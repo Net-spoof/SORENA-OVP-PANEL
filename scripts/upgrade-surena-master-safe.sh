@@ -282,6 +282,7 @@ log "Compiling SURENA Master and CLI without installing them (Go $(go env GOVERS
 (cd "$SRC/webpanel/backend" && go mod verify && go test -mod=readonly -count=1 ./... && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$WORK/build/webpanel" .)
 (cd "$SRC" && go mod verify && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$WORK/build/cli" ./main.go)
 bash -n "$SRC/scripts/ovp-panel"
+python3 "$SRC/scripts/test-logrotate-access.py"
 bash "$SRC/scripts/test-ikev2-credential-integrity.sh"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-import-wrapper"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-export-wrapper"
@@ -448,6 +449,9 @@ for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.
 done
 /usr/local/sbin/irangate-ikev2-credential-audit --strict
 /usr/local/sbin/irangate-ikev2-backup-guard --live
+# Install the narrow logrotate exception independently of VPN runtime.
+# Preserve a verified maintenance fix even if a later code rollback occurs.
+python3 "$SRC/deploy/master/scripts/irangate-install-logrotate-access" || die "OpenVPN logrotate access repair failed"
 mkdir -p "/opt/surena-releases/$REV"
 cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; code rollback required"

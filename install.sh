@@ -454,7 +454,7 @@ install_dependencies() {
         fi
         if ! dnf install -y openvpn easy-rsa openssl ca-certificates tar \
             iptables jq sqlite net-tools git gcc make procps-ng \
-            python3 python3-pip python3-devel nginx certbot; then
+            python3 python3-pip python3-devel nginx certbot logrotate; then
             log_error "Failed to install system dependencies"
             exit 1
         fi
@@ -470,7 +470,7 @@ install_dependencies() {
     elif [[ "$os" = "fedora" ]]; then
         if ! dnf install -y openvpn easy-rsa openssl ca-certificates tar \
             iptables jq sqlite net-tools git gcc make procps-ng \
-            python3 python3-pip python3-devel nginx certbot; then
+            python3 python3-pip python3-devel nginx certbot logrotate; then
             log_error "Failed to install system dependencies"
             exit 1
         fi

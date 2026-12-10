@@ -3982,6 +3982,7 @@ update_panel() (
         "/usr/local/sbin/irangate-ensure-ikev2-runtime"
         "/usr/local/sbin/irangate-ensure-openvpn-permissions"
         "/etc/systemd/system/irangate-routing.service"
+        "/etc/systemd/system/logrotate.service.d/surena-openvpn.conf"
 
         "/usr/local/sbin/irangate-ikev2"
         "/usr/local/sbin/irangate-ikev2-stats-snapshot"

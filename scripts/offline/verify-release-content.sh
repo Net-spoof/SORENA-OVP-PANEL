@@ -36,6 +36,11 @@ require_file webpanel/frontend/css/control-ui.css
 require_file webpanel/frontend/js/delegated-portal.js
 require_file webpanel/frontend/js/api.js
 require_file scripts/apply-panel-extras.sh
+require_file deploy/master/scripts/irangate-install-logrotate-access
+require_file scripts/test-logrotate-access.py
+require_text deploy/master/scripts/irangate-install-maintenance-guards 'irangate-install-logrotate-access'
+require_text scripts/apply-panel-extras.sh 'irangate-install-logrotate-access'
+require_text scripts/upgrade-surena-master-safe.sh 'irangate-install-logrotate-access'
 require_file scripts/offline/install-master-from-bundle.sh
 require_file pkg/cmd/root.go
 require_file webpanel/backend/api.go
