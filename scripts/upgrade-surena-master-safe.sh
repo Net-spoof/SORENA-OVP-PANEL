@@ -24,13 +24,17 @@ CHANGED=0
 DONE=0
 TICK_TIMER_WAS_ACTIVE=0
 WG_WAS_ACTIVE=0
+WG_EXPECTED=0
+WG_STATE=/etc/irangate/wireguard-master.json
+WG_TOOL=/usr/local/sbin/irangate-wireguard
+WG_PROBE="${SURENA_WG_PROBE:-}"
 
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
 [[ "$EUID" -eq 0 ]] || die "Must run as root"
 [[ "$MODE" == --preflight || "$MODE" == --apply ]] || die "Usage: --preflight|--apply COMMIT"
 [[ "$REV" =~ ^[a-f0-9]{40}$ ]] || die "Pin an exact 40-character commit"
-for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock; do
+for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock timeout; do
     command -v "$cmd" >/dev/null || die "Missing $cmd"
 done
 [[ -s "$BIN" ]] || die "Master binary missing at $BIN (migrated servers may use another ExecStart; inspect systemctl cat irangate-webpanel)"
@@ -42,6 +46,129 @@ health() {
     systemctl is-active --quiet irangate-webpanel &&
     curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1
 }
+# BEGIN RUNTIME GATES (also exercised by isolated regression fixtures).
+db_health() {
+    python3 - <<'PYDB'
+from pathlib import Path
+import psycopg2
+try:
+    for line in Path("/etc/irangate-db.env").read_text().splitlines():
+        if line.startswith("IRANGATE_DB_DSN="):
+            dsn=line.split("=",1)[1].strip().strip('"').strip("'")
+            break
+    else:
+        raise ValueError("missing DSN")
+    with psycopg2.connect(dsn,connect_timeout=5,options="-c statement_timeout=5000") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            assert cur.fetchone()==(1,)
+except Exception:
+    raise SystemExit("PostgreSQL accounting database health check failed")
+PYDB
+}
+
+wg_runtime_health() {
+    systemctl is-active --quiet irangate-wireguard.service || return 1
+    systemctl is-active --quiet irangate-pg-usage-tick.timer || return 1
+    # Validate the actual kernel interfaces, not just the systemd oneshot.
+    python3 - "$WG_STATE" "$WG_TOOL" <<'PYWG'
+import ipaddress,json,subprocess,sys
+from pathlib import Path
+try:
+    state=json.loads(Path(sys.argv[1]).read_text())
+    status=json.loads(subprocess.check_output([sys.argv[2],"status"],timeout=20))
+    assert status.get("enabled") is True and status.get("running") is True
+    expected={k:v for k,v in state.get("locations",{}).items() if not v.get("retired",False)}
+    rows={v["id"]:v for v in status["locations"]}
+    assert len(rows)==len(status["locations"]) and set(rows)==set(expected)
+    def check(iface,config,row):
+        assert row.get("running") is True and int(row["port"])==int(config["port"])
+        assert int(subprocess.check_output(["wg","show",iface,"listen-port"],timeout=5))==int(config["port"])
+        assert subprocess.check_output(["wg","show",iface,"public-key"],timeout=5).decode().strip()==config["public"]
+        link=json.loads(subprocess.check_output(["ip","-j","link","show","dev",iface],timeout=5))
+        assert len(link)==1 and "UP" in link[0]["flags"]
+        address=ipaddress.ip_interface(row["address"])
+        assert address==ipaddress.ip_interface(config.get("address",row["address"]))
+        addresses=json.loads(subprocess.check_output(["ip","-j","-4","addr","show","dev",iface],timeout=5))
+        assert any(ipaddress.ip_interface(str(a["local"])+"/"+str(a["prefixlen"]))==address for d in addresses for a in d.get("addr_info",[]) if a.get("family")=="inet")
+    check("surena-wg",state,status)
+    for ident,config in expected.items():
+        row=rows[ident]
+        enabled=config.get("enabled",True)
+        assert row.get("enabled") is enabled
+        if enabled:
+            check("swg-"+ident,config,row)
+        else:
+            assert row.get("running") is False
+except Exception:
+    raise SystemExit("WireGuard interface, configuration or runtime health check failed")
+PYWG
+}
+
+runtime_baseline() {
+    WG_EXPECTED=0
+    WG_WAS_ACTIVE=0
+    TICK_TIMER_WAS_ACTIVE=0
+    if [[ -e "$WG_STATE" || -L "$WG_STATE" ]]; then
+        [[ -f "$WG_STATE" && ! -L "$WG_STATE" && -x "$WG_TOOL" ]] || return 1
+        WG_EXPECTED=1
+    fi
+    if systemctl is-active --quiet irangate-wireguard.service; then WG_WAS_ACTIVE=1; fi
+    if systemctl is-active --quiet irangate-pg-usage-tick.timer; then TICK_TIMER_WAS_ACTIVE=1; fi
+    db_health || return 1
+    if (( WG_EXPECTED )); then
+        (( WG_WAS_ACTIVE && TICK_TIMER_WAS_ACTIVE )) || return 1
+        wg_runtime_health || return 1
+    elif (( WG_WAS_ACTIVE )); then
+        return 1
+    fi
+}
+
+run_wg_probe() {
+    local phase="$1"
+    (( WG_EXPECTED )) || return 0
+    if [[ -z "$WG_PROBE" ]]; then
+        # No mandatory synthetic client on explicitly local-only staging.
+        # This is not evidence of end-to-end production readiness.
+        [[ -z "$PANEL_DOMAIN" && "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || return 1
+        log "WG_CLIENT_PROBE_NOT_RUN phase=$phase (local-only staging)"
+        return 0
+    fi
+    [[ "$WG_PROBE" == /* && -f "$WG_PROBE" && ! -L "$WG_PROBE" && -x "$WG_PROBE" ]] || return 1
+    local uid mode
+    read -r uid mode < <(stat -c '%u %a' "$WG_PROBE") || return 1
+    [[ "$uid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 0022) == 0 )) || return 1
+    timeout 120 "$WG_PROBE" "$phase" >/dev/null 2>&1 || return 1
+    log "WG_CLIENT_PROBE_PASS phase=$phase"
+}
+
+restore_runtime() {
+    local phase="$1"
+    db_health || return 1
+    if (( TICK_TIMER_WAS_ACTIVE )); then
+        systemctl start irangate-pg-usage-tick.timer || return 1
+        systemctl is-active --quiet irangate-pg-usage-tick.timer || return 1
+        systemctl start irangate-pg-usage-tick.service || return 1
+    fi
+    if (( WG_EXPECTED )); then
+        (( TICK_TIMER_WAS_ACTIVE )) || return 1
+        systemctl start irangate-wireguard.service || return 1
+        # A successful start job does not prove the next accounting tick
+        # will succeed, or that enabled additional interfaces exist.
+        systemctl start irangate-pg-usage-tick.service || return 1
+        wg_runtime_health || return 1
+        run_wg_probe "$phase" || return 1
+        wg_runtime_health || return 1
+    fi
+    db_health || return 1
+    if (( TICK_TIMER_WAS_ACTIVE )); then
+        systemctl is-active --quiet irangate-pg-usage-tick.timer || return 1
+    fi
+    health || return 1
+    return 0
+}
+# END RUNTIME GATES
 health || die "Panel must be healthy before upgrade"
 # Do not silently strand administrators when the new server binds loopback only.
 PANEL_DOMAIN="$(sed -n 's/^PANEL_DOMAIN=//p' /etc/irangate/webpanel.env | tail -1)"
@@ -59,40 +186,54 @@ backup_key=/etc/irangate/backup-encryption.passphrase
 [[ "$(wc -c < "$backup_key")" -ge 16 && "$(wc -c < "$backup_key")" -le 1025 ]] || die "Invalid backup passphrase length"
 exec 9>/run/surena-code-upgrade.lock
 flock -n 9 || die "Concurrent upgrade detected"
+runtime_baseline || die "Configured WireGuard/accounting/database unhealthy; repair and verify before upgrade (no code changed)"
+run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
+rollback_code() {
+    local unit file
+    systemctl stop irangate-webpanel || return 1
+    systemctl stop irangate-wireguard.service || return 1
+    systemctl stop irangate-pg-usage-tick.timer || return 1
+    systemctl stop irangate-pg-usage-tick.service || return 1
+    for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
+        if [[ -f "$BACK/units/$unit" ]]; then
+            cp -a "$BACK/units/$unit" "/etc/systemd/system/$unit" || return 1
+        elif [[ "$unit" == irangate-wireguard.service ]]; then
+            rm -f "/etc/systemd/system/$unit" || return 1
+        fi
+    done
+    systemctl daemon-reload || return 1
+    if [[ -d "$BACK/frontend" ]]; then
+        rm -rf -- "$FRONT" || return 1
+        cp -a "$BACK/frontend" "$FRONT" || return 1
+    fi
+    for file in "$BACK"/bin/*; do
+        if [[ -e "$file" ]]; then cp -a "$file" "/usr/local/bin/$(basename "$file")" || return 1; fi
+    done
+    for file in "$BACK"/sbin/*; do
+        if [[ -e "$file" ]]; then cp -a "$file" "/usr/local/sbin/$(basename "$file")" || return 1; fi
+    done
+    systemctl start irangate-webpanel || return 1
+    local n
+    for n in $(seq 1 45); do
+        if health; then break; fi
+        sleep 1
+    done
+    restore_runtime rollback || return 1
+}
+
 on_exit() {
     local rc=$?
     trap - EXIT
     if [[ "$CHANGED" -eq 1 && "$DONE" -ne 1 ]]; then
         log "Restoring prior code from $BACK"
-        systemctl stop irangate-webpanel || true
-        systemctl stop irangate-wireguard.service || true
-        for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
-            if [[ -f "$BACK/units/$unit" ]]; then
-                cp -a "$BACK/units/$unit" "/etc/systemd/system/$unit"
-            elif [[ "$unit" == irangate-wireguard.service ]]; then
-                systemctl disable "$unit" || true
-                rm -f "/etc/systemd/system/$unit"
-            fi
-        done
-        systemctl daemon-reload
-        if [[ -d "$BACK/frontend" ]]; then
-            rm -rf -- "$FRONT"
-            cp -a "$BACK/frontend" "$FRONT"
+        if rollback_code; then
+            log "CODE_ROLLBACK_RUNTIME_HEALTH_PASS (not a full data restore)"
+        else
+            log "MANUAL RECOVERY REQUIRED: $BACK" >&2
+            rc=1
         fi
-        for file in "$BACK"/bin/*; do
-            [[ -e "$file" ]] && cp -a "$file" "/usr/local/bin/$(basename "$file")"
-        done
-        for file in "$BACK"/sbin/*; do
-            [[ -e "$file" ]] && cp -a "$file" "/usr/local/sbin/$(basename "$file")"
-        done
-        systemctl start irangate-webpanel || true
-        if [[ "$TICK_TIMER_WAS_ACTIVE" -eq 1 ]]; then
-            systemctl start irangate-pg-usage-tick.timer || true
-        fi
-        if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl start irangate-wireguard.service || true; fi
-        health && log "Rollback healthy" || log "MANUAL RECOVERY REQUIRED: $BACK"
     fi
     rm -rf -- "$WORK"
     exit "$rc"
@@ -160,7 +301,6 @@ install -m 0700 "$WORK/build/webpanel" "$BACK/recovery-webpanel"
 for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
-if systemctl is-active --quiet irangate-wireguard.service; then WG_WAS_ACTIVE=1; fi
 log "Backup and database export: $BACK"
 for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
@@ -217,15 +357,26 @@ mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"
 sync -f "$BACK"
 ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
 ORIG_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
+# Recheck after the potentially lengthy backup, just before touching code.
+# An accounting failure during staging is a blocker, not a reason to
+# silently classify a configured tunnel as disabled.
+previous_wg="$WG_EXPECTED"
+previous_timer="$TICK_TIMER_WAS_ACTIVE"
+runtime_baseline || die "Runtime became unhealthy during staging; no code changed"
+[[ "$WG_EXPECTED" == "$previous_wg" && "$TICK_TIMER_WAS_ACTIVE" == "$previous_timer" ]] || die "Runtime configuration changed during staging"
+run_wg_probe before-apply || die "WireGuard client probe failed before code changes"
+if (( TICK_TIMER_WAS_ACTIVE )); then
+    systemctl start irangate-pg-usage-tick.service || die "Accounting tick failed before code changes"
+fi
+if (( WG_EXPECTED )); then wg_runtime_health || die "WireGuard stopped before code changes"; fi
 log "Backups verified. Applying code files only; no user/usage writes."
 CHANGED=1
 if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl stop irangate-wireguard.service; fi
 # A 20-second accounting timer must not execute during a mixed-version install.
 # Restore only an already-active timer; never silently enable a disabled timer.
-if systemctl is-active --quiet irangate-pg-usage-tick.timer; then
-    TICK_TIMER_WAS_ACTIVE=1
+if (( TICK_TIMER_WAS_ACTIVE )); then
     systemctl stop irangate-pg-usage-tick.timer
-    systemctl stop irangate-pg-usage-tick.service || true
+    systemctl stop irangate-pg-usage-tick.service
 fi
 systemctl stop irangate-webpanel
 install -m 0755 "$WORK/build/webpanel" "$BIN"
@@ -293,13 +444,14 @@ done
 /usr/local/sbin/irangate-ikev2-backup-guard --live
 mkdir -p "/opt/surena-releases/$REV"
 cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
-if [[ "$TICK_TIMER_WAS_ACTIVE" -eq 1 ]]; then
-    systemctl start irangate-pg-usage-tick.timer
+restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; code rollback required"
+if [[ -n "$PANEL_DOMAIN" ]]; then
+    curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "Final HTTPS health check failed"
 fi
-if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then
-    systemctl start irangate-wireguard.service
+log "RUNTIME_HEALTH_PASS: previously active accounting and configured WireGuard verified"
+if (( WG_EXPECTED )) && [[ -z "$WG_PROBE" ]]; then
+    log "LOCAL-ONLY STAGING: external client probe NOT TESTED; not production approval"
 fi
-health || die "Panel health failed after runtime restart"
 printf '%s\n' "$REV" > /opt/surena-releases/.CURRENT.new
 mv -T /opt/surena-releases/.CURRENT.new /opt/surena-releases/CURRENT
 DONE=1

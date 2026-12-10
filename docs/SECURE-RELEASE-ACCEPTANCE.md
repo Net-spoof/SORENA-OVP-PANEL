@@ -90,3 +90,9 @@ mixed protocols and load. This is not evidence of a live tunnel test.
 
 The staging-only workflow requires a deliberately configured isolated runner;
 a green hosted CI run alone is not production approval.
+
+## Master upgrade runtime gate
+
+A configured WireGuard master must already have healthy kernel interfaces, its accounting timer, and a reachable PostgreSQL accounting database before code changes. A stopped configured tunnel is not an intentionally disabled tunnel: repair the accounting failure first. The updater checks again after staging, runs the actual usage tick before stopping the tunnel and after restoring it, and validates all enabled WireGuard interfaces, configured UDP ports, public keys and addresses before publishing CURRENT. Code rollback also checks runtime health; it is not a full restore. Do not remove the fail-closed accounting guard.
+
+For a TLS-enabled master with WireGuard, supply `SURENA_WG_PROBE=/absolute/root-owned/executable` in preflight and apply. The executable must be root-owned, not group/other writable, and return zero only after an independent authorized client has successfully connected and passed traffic through the primary and every enabled extra WireGuard location. It receives one phase argument (preflight, before-apply, post-upgrade, rollback), has a 120-second timeout, and output is suppressed to protect credentials. Never pass secrets as command arguments. A nonzero return blocks progress or triggers code rollback. Explicit local-only staging without a probe reports NOT TESTED, not production approval. This hook is a contract with the operator, not independent proof that an arbitrary executable actually tests external traffic. Full Restore, actual rollback rehearsal, and external protocol tests remain release acceptance requirements.

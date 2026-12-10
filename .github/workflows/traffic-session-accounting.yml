@@ -36,6 +36,7 @@ on:
       - 'scripts/backup-v2/irangate-backup-v2-import-wrapper'
       - 'scripts/irangate-openvpn-port-locations'
       - 'scripts/upgrade-surena-master-safe.sh'
+      - 'scripts/test-upgrade-runtime-gates.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
   pull_request:
@@ -74,6 +75,7 @@ on:
       - 'scripts/backup-v2/irangate-backup-v2-import-wrapper'
       - 'scripts/irangate-openvpn-port-locations'
       - 'scripts/upgrade-surena-master-safe.sh'
+      - 'scripts/test-upgrade-runtime-gates.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
 jobs:
@@ -90,6 +92,7 @@ jobs:
         run: |
           for f in install.sh webpanel/install_webpanel.sh scripts/upgrade-surena-master-safe.sh scripts/upgrade-surena-after-restore-safe.sh scripts/ovp-panel scripts/migrate-legacy-rollbacks.sh scripts/test-encrypted-rollback.sh; do bash -n "$f"; done
           node --check webpanel/frontend/js/websocket.js
+          bash scripts/test-upgrade-runtime-gates.sh
       - name: IKEv2 credential integrity and backup guard
         run: |
           bash scripts/test-ikev2-credential-integrity.sh
