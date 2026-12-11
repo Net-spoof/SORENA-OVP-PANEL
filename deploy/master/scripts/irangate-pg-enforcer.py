@@ -193,25 +193,31 @@ def local_kill_session(real_address, name, fingerprint, virtual_ip):
 
 
 def ikev2_kick_session(name, fingerprint):
-    # The usage producer reports a stable strongSwan SA id. Revalidate it
-    # against live VICI output before killing exactly that SA.
-    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?:\||$)",str(fingerprint))
+    # Reuse the collector's authenticated identity parser. strongSwan omits
+    # EAP when remote-id equals remote-eap-id; an EAP-only check misses it.
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", name):
+        return False, "invalid IKE account identity"
+    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?:\||$)", str(fingerprint))
     if not match:
-        return False,"missing IKE session identity"
+        return False, "missing IKE session identity"
     wanted = match.group(1)
     try:
-        listing = subprocess.run(["swanctl","--list-sas"],capture_output=True,text=True,timeout=10,check=True).stdout
-        current = None
-        for line in listing.splitlines():
-            header = re.match(r"^\S.*#([0-9]+),",line)
-            if header:
-                current = header.group(1)
-            if current==wanted and ("EAP: '"+name+"'") in line:
-                proc = subprocess.run(["swanctl","--terminate","--ike-id",wanted],capture_output=True,text=True,timeout=12)
-                return proc.returncode==0,"IKE SA termination"
-    except (OSError,subprocess.SubprocessError):
-        return False,"IKE session verification failed"
-    return False,"IKE session no longer present"
+        listing = subprocess.run(
+            ["/usr/local/sbin/irangate-ikev2-stats-snapshot", "--session-ids", name],
+            capture_output=True, text=True, timeout=12, check=True,
+        ).stdout
+        ids = listing.splitlines()
+        if any(not re.fullmatch(r"[0-9]+", ident) for ident in ids) or len(ids) != len(set(ids)):
+            return False, "invalid IKE session verification response"
+        if wanted not in ids:
+            return False, "IKE session no longer present"
+        proc = subprocess.run(
+            ["swanctl", "--terminate", "--ike-id", wanted],
+            capture_output=True, text=True, timeout=12,
+        )
+        return proc.returncode == 0, "IKE SA termination"
+    except (OSError, subprocess.SubprocessError):
+        return False, "IKE session verification or termination failed"
 
 
 def node_kick_exact(source_id,name,remote,vip):
@@ -687,6 +693,32 @@ def guard_enforcer_self_test():
     assert not valid_remote_endpoint("192.0.2.1:99999")
     assert live_openvpn_match("CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
     assert not live_openvpn_match("CLIENT_LIST\tbob\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
+    # Session termination must share the collector's identity resolution and
+    # never fall back to killing a different SA of the same (or another) user.
+    from unittest.mock import patch
+    fp = "session_id=ike:9"
+    query = ["/usr/local/sbin/irangate-ikev2-stats-snapshot", "--session-ids", "alice"]
+    terminate = ["swanctl", "--terminate", "--ike-id", "9"]
+    def result(stdout="", code=0):
+        return subprocess.CompletedProcess([], code, stdout, "")
+    with patch.object(subprocess, "run", side_effect=[result("9\n12\n"), result()]) as run:
+        assert ikev2_kick_session("alice", fp)[0]
+        assert [c.args[0] for c in run.call_args_list] == [query, terminate]
+    for output in ("", "12\n", "9\n9\n", "9\nunexpected\n"):
+        with patch.object(subprocess, "run", return_value=result(output)) as run:
+            assert not ikev2_kick_session("alice", fp)[0]
+            assert run.call_count == 1
+    with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, query)) as run:
+        assert not ikev2_kick_session("alice", fp)[0]
+        assert run.call_count == 1
+    with patch.object(subprocess, "run", side_effect=[result("9\n"), result(code=1)]) as run:
+        assert not ikev2_kick_session("alice", fp)[0]
+        assert run.call_count == 2
+    with patch.object(subprocess, "run") as run:
+        assert not ikev2_kick_session("alice", "unrecognized")[0]
+        assert not ikev2_kick_session("alice\n", fp)[0]
+        run.assert_not_called()
+    print("IKEV2_TARGETED_SESSION_KICK_SELF_TEST=PASS")
     print("guarded_enforcer_self_test = PASS")
 
 
