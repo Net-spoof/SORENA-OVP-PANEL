@@ -599,8 +599,11 @@ def main(apply=False):
             print("change_ceiling =", change_ceiling)
 
             if apply:
-                for rec in processed:
-                    cur.execute("""
+                from psycopg2.extras import execute_values
+                if processed:
+                    # Preserve the same upsert, transaction and guarded metadata
+                    # checks, but avoid two round trips per client.
+                    execute_values(cur, """
                         INSERT INTO clients (
                             client_name, display_name, traffic_limit_bytes,
                             expire_at, max_connections, is_enabled,
@@ -608,10 +611,7 @@ def main(apply=False):
                             status, cipher, last_seen, last_connection,
                             created_at, updated_at
                         )
-                        VALUES (
-                            %s,%s,%s,%s,%s,true,%s,%s,%s::jsonb,%s,%s,%s,%s,
-                            COALESCE(%s::timestamptz,now()),now()
-                        )
+                        VALUES %s
                         ON CONFLICT (client_name) DO UPDATE SET
                             display_name = EXCLUDED.display_name,
                             traffic_limit_bytes = EXCLUDED.traffic_limit_bytes,
@@ -628,15 +628,16 @@ def main(apply=False):
                             ),
                             updated_at = now()
                         WHERE clients.block_reason IS DISTINCT FROM 'deleted'
-                    """, (rec[0], rec[0], rec[1], rec[2], rec[3],
-                          rec[4], rec[5], rec[6], rec[7], rec[8],
-                          rec[9], rec[10], rec[11]))
-                    cur.execute("""
+                    """,
+                        [(rec[0], *rec) for rec in processed],
+                        template="(%s,%s,%s,%s::timestamptz,%s,true,%s,%s,%s::jsonb,%s,%s,%s::timestamptz,%s::timestamptz,COALESCE(%s::timestamptz,now()),now())",
+                        page_size=500)
+                    execute_values(cur, """
                         INSERT INTO traffic_totals(
                             client_name,rx_bytes,tx_bytes,total_bytes,updated_at
-                        ) VALUES(%s,0,0,0,now())
-                        ON CONFLICT (client_name) DO NOTHING
-                    """, (rec[0],))
+                        ) VALUES %s ON CONFLICT (client_name) DO NOTHING
+                    """, [(rec[0],) for rec in processed],
+                        template="(%s,0,0,0,now())",page_size=500)
 
                 # Absolute usage is owned exclusively by accounting ticks.
                 cur.execute("SELECT COALESCE(SUM(total_bytes),0) FROM traffic_totals")

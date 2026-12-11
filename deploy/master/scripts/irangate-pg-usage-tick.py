@@ -621,7 +621,18 @@ with conn.cursor() as cur:
     canonical_dir = Path("/opt/irangate/database/clients")
     if not canonical_dir.is_dir():
         raise RuntimeError("Canonical client inventory missing")
-    canonical_names = {p.stem for p in canonical_dir.glob("*.json") if p.is_file()}
+    # Only unknown names need a canonical-file lookup. Never accept a path
+    # outside the inventory; cache both hits and misses for this transaction.
+    canonical_names = set()
+    checked_names = set()
+    for x in items:
+        name = str(name_of(x) or "").strip()
+        if not name or name.upper() == "UNDEF" or name in known_clients or name in checked_names:
+            continue
+        checked_names.add(name)
+        filename = name + ".json"
+        if Path(filename).name == filename and (canonical_dir / filename).is_file():
+            canonical_names.add(name)
     if local_session_v3_migration:
         cur.execute("""
             SELECT EXISTS (
@@ -683,10 +694,16 @@ with conn.cursor() as cur:
         stream_keys.add((counter_epoch_key(source,x,session_of(x)),name))
         names.add(name)
     if names:
-        execute_values(cur,"INSERT INTO clients(client_name,display_name,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,n) for n in sorted(names)],template="(%s,%s,now())",page_size=500)
-        execute_values(cur,"INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,) for n in sorted(names)],template="(%s,0,0,0,now())",page_size=500)
+        new_names = sorted(names.difference(known_clients))
+        if new_names:
+            execute_values(cur,"INSERT INTO clients(client_name,display_name,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,n) for n in new_names],template="(%s,%s,now())",page_size=500)
         cur.execute("SELECT client_name,total_bytes FROM traffic_totals WHERE client_name=ANY(%s)",(sorted(names),))
         aggregate_totals = dict(cur.fetchall())
+        missing_totals = sorted(names.difference(aggregate_totals))
+        if missing_totals:
+            execute_values(cur,"INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,) for n in missing_totals],template="(%s,0,0,0,now())",page_size=500)
+            cur.execute("SELECT client_name,total_bytes FROM traffic_totals WHERE client_name=ANY(%s)",(missing_totals,))
+            aggregate_totals.update(cur.fetchall())
         ledger = {(source,name):(session,rx,tx,total) for source,name,session,rx,tx,total in execute_values(cur,"""SELECT t.source_id,t.client_name,t.session_fingerprint,t.rx_bytes,t.tx_bytes,t.total_bytes FROM traffic_sources t JOIN (VALUES %s) AS k(source_id,client_name) USING(source_id,client_name) FOR UPDATE OF t""",sorted(stream_keys),page_size=500,fetch=True)}
     else:
         aggregate_totals, ledger = {}, {}
@@ -726,8 +743,8 @@ with conn.cursor() as cur:
         connected_since = parse_time(pick(x, "connected_since", "last_connection"))
 
         processed += 1
-        if connected:
-            active_count += len(active_presence_rows(source,x,session))
+        observed_presence = active_presence_rows(source,x,session) if connected else []
+        active_count += len(observed_presence)
 
         if last_seen is not None:
             prior_seen = last_seen_by_name.get(name)
@@ -893,7 +910,7 @@ with conn.cursor() as cur:
         observed_at = ike_sample_time if source == "ikev2" else None
         source_rows[(accounting_source,name)] = (accounting_source,name,session,rx,tx,total,connected,real_address,virtual_ip,observed_at)
         if connected:
-            for presence_id,presence_remote,presence_vip,presence_since in active_presence_rows(source,x,session):
+            for presence_id,presence_remote,presence_vip,presence_since in observed_presence:
                 presence_rows[(source,name,presence_id)] = (source,name,presence_id,presence_remote,presence_vip,presence_since,observed_at)
         else:
             presence_rows.pop((source,name,session),None)

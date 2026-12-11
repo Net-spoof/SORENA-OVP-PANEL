@@ -142,16 +142,46 @@ with tempfile.TemporaryDirectory() as tmp:
     apply()
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("long",))==[(180,)]
     print("OPENVPN_FINAL_POSTGRES_PASS short, live/final delta, stale presence, replay")
-    # 3,000 synthetic accounts, two remote sessions each, plus mixed protocols.
+    # Synthetic accounts, two remote sessions each, plus mixed protocols.
+    n=int(os.environ.get("SURENA_SCALE_USERS","3000"))
+    assert 1 <= n <= 20000
     rows=[]
-    for i in range(3000):
+    for i in range(n):
         name=f"load-{i:04d}";account(name);rows.append(node_row(name,100))
     write_snapshots(rows+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
     elapsed=apply()
-    assert query("SELECT count(*),sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(3000,300000)]
-    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(6000,)]
+    assert query("SELECT count(*),sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n,n*100)]
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
     replay=apply()
-    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(300000,)]
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*100,)]
+    # All active users gain traffic simultaneously. Replay must not bill twice.
+    changed=[node_row(row["name"],125) for row in rows]
+    write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    delta_elapsed=apply()
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
+    apply()
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
+    print(f"ALL_USERS_DELTA_PASS users={n} elapsed={delta_elapsed:.3f}s")
+
+    # Run production metadata sync against the disposable DB, with only
+    # the canonical API boundary mocked. Include a retired name and a new user.
+    from unittest.mock import patch
+    metadata_names=[r[0] for r in query("SELECT client_name FROM clients WHERE block_reason IS DISTINCT FROM 'deleted' ORDER BY client_name")]
+    account("sync-new")
+    records=[dict(name=name,traffic_limit_bytes=0,connection_limit=1,expires_at=None)
+             for name in metadata_names+["victim","sync-new"]]
+    records[metadata_names.index("load-0000")]["traffic_limit_bytes"]=1234
+    before=query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")
+    with patch.object(sync,"api_clients",return_value=records), patch.object(sync,"build_local_api_token",return_value="test"):
+        started=time.monotonic()
+        sync.main(apply=True)
+        print(f"METADATA_BATCH_PASS users={len(records)} elapsed={time.monotonic()-started:.3f}s")
+        sync.main(apply=True)
+    assert query("SELECT traffic_limit_bytes FROM clients WHERE client_name='load-0000'")==[(1234,)]
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='sync-new'")==[(0,)]
+    assert query("SELECT block_reason FROM clients WHERE client_name='victim'")==[("deleted",)]
+    assert query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")==before
+
     # Execute the actual production ranking SQL over every ordered pair of
     # protocol/listener sources; no privileged VPN services are required.
     import ast
@@ -218,7 +248,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='long'")==[(0,)]
     print("RESET_BLOCK_PRESERVATION_PASS")
     print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
-    print(f"POSTGRES_INTEGRATION_PASS 3000 accounts / 6000 node sessions: first={elapsed:.2f}s replay={replay:.2f}s")
+    print(f"POSTGRES_INTEGRATION_PASS {n} accounts / {n*2} node sessions: first={elapsed:.2f}s replay={replay:.2f}s")
 
 # Actual PostgreSQL continuity guard, using only this disposable database.
 import importlib.util as _importlib
