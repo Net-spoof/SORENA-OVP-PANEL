@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -254,6 +255,56 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sendSuccess(w, "WireGuard settings saved", result.Data)
+}
+
+// Serialize panel-side client and delegated-admin mutations with the
+// existing-account opt-in. Administrative CLI operations must still be
+// excluded while making panel edits.
+var clientWriteGate sync.Mutex
+
+func serializeClientWrites(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        p := r.URL.Path
+        if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions &&
+            (p == "/api/clients" || strings.HasPrefix(p, "/api/clients/") ||
+             p == "/api/delegated-admins" || strings.HasPrefix(p, "/api/delegated-admins/")) {
+            clientWriteGate.Lock()
+            defer clientWriteGate.Unlock()
+        }
+        next.ServeHTTP(w,r)
+    })
+}
+
+func enableExistingClientWireGuardHandler(w http.ResponseWriter, r *http.Request) {
+    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
+        sendError(w,"Root administrator required",http.StatusForbidden)
+        return
+    }
+    name := mux.Vars(r)["name"]
+    if !validWireGuardClientName(name) {
+        sendError(w,"Invalid existing client name",http.StatusBadRequest)
+        return
+    }
+    if !getMasterWireGuardStatus().Running {
+        sendError(w,"Master WireGuard is not running",http.StatusConflict)
+        return
+    }
+    if _,err := runMasterWireGuard("enroll-existing",name); err != nil {
+        sendError(w,"Existing account is ineligible or requires WireGuard reconciliation; no account was recreated",http.StatusConflict)
+        return
+    }
+    invalidateClientsCache()
+    ctx,cancel:=context.WithTimeout(context.Background(),45*time.Second)
+    defer cancel()
+    if err:=exec.CommandContext(ctx,"systemctl","start","irangate-pg-usage-tick.service").Run(); err!=nil {
+        sendError(w,"WireGuard selection saved; accounting tick failed. Repair accounting and retry without rotating credentials.",http.StatusServiceUnavailable)
+        return
+    }
+    if !getMasterWireGuardStatus().Running {
+        sendError(w,"WireGuard selection saved but listener is not running; repair accounting/runtime",http.StatusServiceUnavailable)
+        return
+    }
+    sendSuccess(w,"WireGuard enabled on existing account",map[string]interface{}{"name":name,"wireguard_enabled":true})
 }
 
 func prepareWireGuardClientDelete(name string) error {

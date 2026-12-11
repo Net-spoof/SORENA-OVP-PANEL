@@ -155,6 +155,8 @@
             <div class="client-quick-grid">
                 <button type="button" onclick="runClientExtraAction('details')">View details</button>
                 <button type="button" onclick="runClientExtraAction('download')">Download configs</button>
+                <button type="button" id="clientQuickActionsWireGuard" data-client-write="true"
+                        onclick="runClientExtraAction('wireguard')">Enable WireGuard</button>
                 <button type="button" id="clientQuickActionsToggle" data-client-write="true"
                         onclick="runClientExtraAction('toggle')">Activate / Deactivate</button>
                 <button type="button" data-client-write="true"
@@ -782,6 +784,8 @@
                     button.disabled = disableWrites;
                     button.title = disableWrites ? 'Panel is read-only until renewal' : '';
                 });
+            document.getElementById('clientQuickActionsWireGuard').hidden =
+                localStorage.getItem('role') === 'delegated_admin' || client.wireguard_enabled === true;
             document.getElementById('clientQuickActionsModal').classList.remove('hidden');
         }
 
@@ -804,7 +808,7 @@
         function runClientExtraAction(action) {
             const name = selectedClientActionsName;
             if (!name) return;
-            const writable = ['toggle', 'rework', 'remove'].includes(action);
+            const writable = ['toggle', 'rework', 'remove', 'wireguard'].includes(action);
             if (writable && window.surenaDelegatedReadOnly) {
                 showToast('Panel is read-only until renewal', 'error');
                 return;
@@ -813,11 +817,26 @@
             closeClientActions();
             if (action === 'details') showDetails(name);
             else if (action === 'download') window.downloadClientConfigs(name);
+            else if (action === 'wireguard') enableExistingWireGuard(name);
             else if (action === 'toggle') {
                 if (client && isClientAccountDisabled(client)) activateClient(name);
                 else deactivateClient(name);
             } else if (action === 'rework') reworkClient(name);
             else if (action === 'remove') removeClient(name);
+        }
+
+        async function enableExistingWireGuard(name) {
+            if (localStorage.getItem('role') === 'delegated_admin' || window.surenaDelegatedReadOnly) return;
+            if (!window.confirm('Enable WireGuard for this existing account? Traffic, expiry and current configs will not be reset.')) return;
+            try {
+                const result = await api.request('/clients/' + encodeURIComponent(name) + '/wireguard/enable','POST',{});
+                if (!result || result.success !== true) throw new Error(result?.message || 'WireGuard activation failed');
+                api.invalidateCache();
+                showToast('WireGuard enabled. Download it from the existing subscription link.', 'success');
+                await loadClients();
+            } catch (error) {
+                showToast(error.message || 'WireGuard activation failed', 'error');
+            }
         }
 
         const CLIENTS_PER_PAGE = 12;

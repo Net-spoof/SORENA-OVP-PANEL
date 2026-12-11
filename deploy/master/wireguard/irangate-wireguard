@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 import time
@@ -723,6 +724,69 @@ def enroll(state, name):
     save(state)
 
 
+def enroll_existing(state, name):
+    """Add primary WireGuard to an existing account, without provisioning or DB writes.
+
+    The WG lock covers this operation and sampling. Persist a never-enabled
+    pending credential first; if interrupted, retry reuses it, never rotates
+    keys or discards historical counters. Metadata remains the authorization
+    gate, so a pending peer is not usable until metadata commits.
+    """
+    validate_name(name)
+    if not iface_identity():
+        raise ValueError("Managed WireGuard is not running")
+    path = CLIENTS / (name + ".json")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Client metadata must be a regular file")
+    original = path.read_bytes()
+    data = json.loads(original)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid existing client metadata")
+    allowed = database_eligibility()
+    if not allowed.get(name, (False, 1, 0))[0] or not metadata_permits(name):
+        raise ValueError("Existing client is not eligible")
+    if (Path("/etc/openvpn/blocked-clients") / name).exists():
+        raise ValueError("Existing client is blocked")
+    peer = state["peers"].get(name)
+    if data.get("wireguard_enabled") is True:
+        if data.get("wireguard_primary", True) is not False and peer and metadata_selected(name, peer):
+            return False  # idempotent success, no key rotation
+        raise ValueError("Existing WireGuard selection inconsistent or location-only; reconcile explicitly")
+    if data.get("wireguard_credential_id") or data.get("wireguard_locations"):
+        raise ValueError("Existing WireGuard identity requires explicit reconciliation")
+    if any(name in loc.get("peers", {}) for loc in state.get("locations", {}).values()):
+        raise ValueError("Existing location peer requires explicit reconciliation")
+    if peer:
+        if (peer.get("pending_existing_enrollment") is not True or
+                any(peer.get(k, 0) != 0 for k in ("rx","tx","raw_rx","raw_tx")) or
+                not re.fullmatch(r"[0-9a-f]{32}", peer.get("id",""))):
+            raise ValueError("Existing peer history must not be overwritten")
+    else:
+        address = server_address(state)
+        used = {p["ip"] for p in state["peers"].values()}
+        ip = next((str(i) for i in address.network.hosts()
+                   if str(i) not in used and i != address.ip), None)
+        if not ip:
+            raise RuntimeError("WireGuard address pool exhausted")
+        private, public = keypair()
+        peer = dict(private=private, public=public, ip=ip, id=os.urandom(16).hex(),
+                    rx=0, tx=0, raw_rx=0, raw_tx=0, interface=None,
+                    pending_existing_enrollment=True)
+        state["peers"][name] = peer
+        save(state)
+    # No OpenVPN/PKI, subscription token, quota, expiration or PG writes.
+    # An external CLI must not race panel mutations.
+    if path.read_bytes() != original:
+        raise RuntimeError("Client metadata changed; retry after administrative edits finish")
+    data.update(wireguard_enabled=True, wireguard_primary=True,
+                wireguard_locations=[], wireguard_credential_id=peer["id"])
+    atomic(path, data, 0o600)
+    peer.pop("pending_existing_enrollment", None)
+    save(state)
+    return True
+
+
 def config(state, name):
     validate_name(name)
     if not state.get("enabled", True) or name not in state["peers"] or not metadata_selected(name, state["peers"][name]):
@@ -852,7 +916,7 @@ def self_test():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "check-setup", "start", "stop", "snapshot", "status",
-                                        "host", "settings", "enroll", "delete", "config", "block",
+                                        "host", "settings", "enroll", "enroll-existing", "delete", "config", "block",
                                         "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
@@ -943,6 +1007,10 @@ def main():
                 print(json.dumps(dict(ok=True, data=public_settings(updated))))
             except SettingsError as exc:
                 print(json.dumps(dict(ok=False, message=str(exc))))
+        elif action == "enroll-existing":
+            if len(values) != 1:
+                raise ValueError("One existing client required")
+            print(json.dumps({"enabled": True, "created": enroll_existing(state, values[0])}))
         elif action == "enroll":
             name = values[0]
             if selected_at_location(name):
