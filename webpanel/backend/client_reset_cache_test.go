@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"net/http/httptest"
+	"testing"
+)
 
 // A GET /clients that began before a reset must not restore its old values
 // after the reset invalidates the server cache.
@@ -46,4 +49,23 @@ func TestClientCacheGenerationAfterTrafficReset(t *testing.T) {
 
 	// Do not leave global cache content behind for other tests.
 	invalidateClientsCache()
+}
+
+func TestClientsRequestNeedsFreshData(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   bool
+	}{
+		{"", false},
+		{"max-age=20", false},
+		{"no-cache", true},
+		{"max-age=0, No-Cache", true},
+		{"x-no-cache", false},
+	} {
+		r := httptest.NewRequest("GET", "/api/clients", nil)
+		r.Header.Set("Cache-Control", tc.header)
+		if got := clientsRequestNeedsFreshData(r); got != tc.want {
+			t.Fatalf("Cache-Control %q: got %v, want %v", tc.header, got, tc.want)
+		}
+	}
 }

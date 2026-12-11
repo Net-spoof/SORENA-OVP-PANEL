@@ -477,9 +477,23 @@ func cacheClientsIfCurrent(generation uint64, clients []interface{}) bool {
 	return true
 }
 
+// Quota enforcement requests Cache-Control: no-cache. Do not serve it
+// stale UI data after an accounting commit.
+func clientsRequestNeedsFreshData(r *http.Request) bool {
+	for _, header := range r.Header.Values("Cache-Control") {
+		for _, directive := range strings.Split(header, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-cache") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func getClientsHandler(w http.ResponseWriter, r *http.Request) {
+	fresh := clientsRequestNeedsFreshData(r)
 	clientsCache.mutex.RLock()
-	cacheValid := time.Since(clientsCache.timestamp) < 20*time.Second && clientsCache.data != nil
+	cacheValid := !fresh && time.Since(clientsCache.timestamp) < 20*time.Second && clientsCache.data != nil
 	cachedClients := clientsCache.data
 	cacheGeneration := clientsCache.generation
 	clientsCache.mutex.RUnlock()
@@ -657,7 +671,10 @@ func getClientsHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	cacheClientsIfCurrent(cacheGeneration, clients)
+	// Fresh requests do not repopulate the shared UI cache.
+	if !fresh {
+		cacheClientsIfCurrent(cacheGeneration, clients)
+	}
 	sendSuccess(w, "Clients retrieved successfully", clients)
 }
 
