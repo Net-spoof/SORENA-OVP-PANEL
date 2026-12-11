@@ -1,0 +1,22 @@
+name: Legacy WireGuard real kernel collision guard
+on:
+  push:
+    paths:
+      - 'scripts/test-legacy-wireguard-network.py'
+      - 'deploy/master/wireguard/**'
+      - 'scripts/install-wireguard-master.sh'
+      - '.github/workflows/legacy-wireguard-kernel.yml'
+  pull_request:
+    paths:
+      - 'scripts/test-legacy-wireguard-network.py'
+      - 'deploy/master/wireguard/**'
+      - 'scripts/install-wireguard-master.sh'
+      - '.github/workflows/legacy-wireguard-kernel.yml'
+jobs:
+  isolated-network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y wireguard-tools iproute2
+      - run: sudo unshare --net python3 scripts/test-legacy-wireguard-network.py

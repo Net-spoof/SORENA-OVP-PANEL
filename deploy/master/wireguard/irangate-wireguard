@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 import time
@@ -22,10 +23,12 @@ from pathlib import Path
 
 STATE = Path("/etc/irangate/wireguard-master.json")
 LOCK = Path("/run/lock/irangate-wireguard.lock")
+ACCOUNTING_SUSPENDED = Path("/run/irangate-wireguard-accounting-suspended.json")
 STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
 OVPN_LOCATIONS = Path("/opt/irangate/routing/openvpn-port-locations.json")
 OVPN_CONFIG = Path("/etc/openvpn/server.conf")
+LEGACY_WG_CONFIG_DIR = Path("/etc/wireguard")
 ROUTING_RULES = Path("/opt/irangate/routing/rules.json")
 IFACE = "surena-wg"
 PRIMARY_IFACE = IFACE
@@ -213,6 +216,29 @@ def public_locations(root):
     return rows
 
 
+def check_initial_setup(port, address):
+    # All checks are read-only and precede key generation/state writes.
+    if run("ss", "-H", "-lun", "sport", "=", ":" + str(port)).stdout.strip():
+        raise SettingsError("WireGuard UDP port already in use")
+    if run("ip", "link", "show", "dev", IFACE, check=False).returncode == 0:
+        raise SettingsError("Managed interface name already exists")
+    check_openvpn_reservations(port, address)
+    validate_route_overlap(address)
+    # Reserve configured but currently stopped legacy wg-quick tunnels.
+    for path in LEGACY_WG_CONFIG_DIR.glob("*.conf"):
+        for line in path.read_text().splitlines():
+            key, sep, value = line.split("#", 1)[0].partition("=")
+            if not sep:
+                continue
+            if key.strip().lower() == "listenport" and int(value.strip()) == port:
+                raise SettingsError("UDP port reserved by legacy WireGuard config")
+            if key.strip().lower() in ("address", "allowedips"):
+                for item in value.split(","):
+                    net = ipaddress.ip_network(item.strip(), strict=False)
+                    if net.version == 4 and net.prefixlen and net.overlaps(address.network):
+                        raise SettingsError("Pool overlaps legacy WireGuard config")
+
+
 def check_openvpn_reservations(port, address):
     # Configured (even disabled) local OpenVPN locations reserve their ports
     # and subnets. An absent file is valid, a malformed file is not.
@@ -221,11 +247,18 @@ def check_openvpn_reservations(port, address):
     for network in ("10.8.0.0/24","10.10.0.0/24"):
         if address.network.overlaps(ipaddress.ip_network(network)):
             raise SettingsError("Subnet overlaps OpenVPN or IKEv2")
-    if OVPN_CONFIG.exists():
-        for line in OVPN_CONFIG.read_text().splitlines():
-            fields = line.split()
-            if len(fields) >= 2 and fields[0] == "port" and int(fields[1]) == port:
-                raise SettingsError("UDP port reserved by primary OpenVPN")
+    configs = {OVPN_CONFIG, *Path("/etc/openvpn/server").glob("*.conf")}
+    for config in configs:
+        if not config.is_file():
+            continue
+        for line in config.read_text().splitlines():
+            fields = line.split("#", 1)[0].split()
+            if len(fields) >= 2 and fields[0] in ("port", "lport") and int(fields[1]) == port:
+                raise SettingsError("UDP port reserved by OpenVPN")
+            if len(fields) >= 3 and fields[0] == "server":
+                net = ipaddress.IPv4Network(fields[1] + "/" + fields[2], strict=False)
+                if net.overlaps(address.network):
+                    raise SettingsError("Subnet reserved by configured OpenVPN")
     if OVPN_LOCATIONS.exists():
         data = json.loads(OVPN_LOCATIONS.read_text())
         for loc in data["locations"]:
@@ -692,6 +725,69 @@ def enroll(state, name):
     save(state)
 
 
+def enroll_existing(state, name):
+    """Add primary WireGuard to an existing account, without provisioning or DB writes.
+
+    The WG lock covers this operation and sampling. Persist a never-enabled
+    pending credential first; if interrupted, retry reuses it, never rotates
+    keys or discards historical counters. Metadata remains the authorization
+    gate, so a pending peer is not usable until metadata commits.
+    """
+    validate_name(name)
+    if not iface_identity():
+        raise ValueError("Managed WireGuard is not running")
+    path = CLIENTS / (name + ".json")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Client metadata must be a regular file")
+    original = path.read_bytes()
+    data = json.loads(original)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid existing client metadata")
+    allowed = database_eligibility()
+    if not allowed.get(name, (False, 1, 0))[0] or not metadata_permits(name):
+        raise ValueError("Existing client is not eligible")
+    if (Path("/etc/openvpn/blocked-clients") / name).exists():
+        raise ValueError("Existing client is blocked")
+    peer = state["peers"].get(name)
+    if data.get("wireguard_enabled") is True:
+        if data.get("wireguard_primary", True) is not False and peer and metadata_selected(name, peer):
+            return False  # idempotent success, no key rotation
+        raise ValueError("Existing WireGuard selection inconsistent or location-only; reconcile explicitly")
+    if data.get("wireguard_credential_id") or data.get("wireguard_locations"):
+        raise ValueError("Existing WireGuard identity requires explicit reconciliation")
+    if any(name in loc.get("peers", {}) for loc in state.get("locations", {}).values()):
+        raise ValueError("Existing location peer requires explicit reconciliation")
+    if peer:
+        if (peer.get("pending_existing_enrollment") is not True or
+                any(peer.get(k, 0) != 0 for k in ("rx","tx","raw_rx","raw_tx")) or
+                not re.fullmatch(r"[0-9a-f]{32}", peer.get("id",""))):
+            raise ValueError("Existing peer history must not be overwritten")
+    else:
+        address = server_address(state)
+        used = {p["ip"] for p in state["peers"].values()}
+        ip = next((str(i) for i in address.network.hosts()
+                   if str(i) not in used and i != address.ip), None)
+        if not ip:
+            raise RuntimeError("WireGuard address pool exhausted")
+        private, public = keypair()
+        peer = dict(private=private, public=public, ip=ip, id=os.urandom(16).hex(),
+                    rx=0, tx=0, raw_rx=0, raw_tx=0, interface=None,
+                    pending_existing_enrollment=True)
+        state["peers"][name] = peer
+        save(state)
+    # No OpenVPN/PKI, subscription token, quota, expiration or PG writes.
+    # An external CLI must not race panel mutations.
+    if path.read_bytes() != original:
+        raise RuntimeError("Client metadata changed; retry after administrative edits finish")
+    data.update(wireguard_enabled=True, wireguard_primary=True,
+                wireguard_locations=[], wireguard_credential_id=peer["id"])
+    atomic(path, data, 0o600)
+    peer.pop("pending_existing_enrollment", None)
+    save(state)
+    return True
+
+
 def config(state, name):
     validate_name(name)
     if not state.get("enabled", True) or name not in state["peers"] or not metadata_selected(name, state["peers"][name]):
@@ -731,6 +827,71 @@ def stop_interface(state, require_capture=False):
                 run("ip", "link", "del", IFACE)
                 firewall(state, False)
     atomic(STATS, [], 0o644)
+
+
+def start_all(state):
+    started = []
+    try:
+        start(state)
+        for ident in sorted(state.get("locations", {})):
+            with location_context(state, ident) as child:
+                if child.get("enabled", True) and not child.get("retired", False):
+                    start(child)
+                    started.append(ident)
+    except Exception:
+        for ident in started:
+            with location_context(state, ident) as child:
+                stop_interface(child)
+        stop_interface(state)
+        raise
+
+
+def stop_all(state):
+    errors = []
+    for ident in sorted(state.get("locations", {})):
+        with location_context(state, ident) as child:
+            try:
+                stop_interface(child)
+            except Exception:
+                errors.append(ident)
+    stop_interface(state)
+    if errors:
+        raise RuntimeError("Unable to stop all WireGuard interfaces")
+
+
+def accounting_service_wants_runtime():
+    # Keep systemd's explicit start/stop intent separate from kernel liveness.
+    # Called under the runtime lock; an administrator stop that races with
+    # recovery subsequently obtains this same lock and removes the interfaces.
+    return all(run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
+               for unit in ("irangate-wireguard.service", "irangate-pg-usage-tick.timer"))
+
+
+def accounting_failed(state):
+    if not accounting_service_wants_runtime():
+        return
+    atomic(ACCOUNTING_SUSPENDED, {"reason": "accounting_failure"}, 0o600)
+    stop_all(state)
+    print("WIREGUARD_ACCOUNTING_SUSPENDED")
+
+
+def accounting_recovered(state):
+    if not ACCOUNTING_SUSPENDED.is_file():
+        return
+    if not accounting_service_wants_runtime():
+        ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
+        return
+    try:
+        database_eligibility()
+    except Exception:
+        # Never reopen forwarding on a stale success from the previous tick.
+        print("WIREGUARD_RECOVERY_DEFERRED_DATABASE_UNAVAILABLE")
+        return
+    start_all(state)
+    # No peers are installed by start_all; the next normal accounting
+    # snapshot reattaches only currently eligible credentials.
+    ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
+    print("WIREGUARD_ACCOUNTING_RECOVERED")
 
 
 def update_settings(state, request):
@@ -815,14 +976,44 @@ def self_test():
             continue
         raise AssertionError(invalid)
     assert not NAME.fullmatch("../alice")
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        marker = Path(d) / "suspended.json"
+        with patch(__name__ + ".ACCOUNTING_SUSPENDED", marker), \
+             patch(__name__ + ".accounting_service_wants_runtime", return_value=True) as desired, \
+             patch(__name__ + ".stop_all") as stop_mock, \
+             patch(__name__ + ".start_all") as start_mock, \
+             patch(__name__ + ".database_eligibility") as database:
+            state = {}
+            accounting_recovered(state)
+            start_mock.assert_not_called()
+            accounting_failed(state)
+            assert marker.is_file()
+            stop_mock.assert_called_once_with(state)
+            database.side_effect = RuntimeError("database down")
+            accounting_recovered(state)
+            assert marker.is_file()
+            start_mock.assert_not_called()
+            database.side_effect = None
+            accounting_recovered(state)
+            assert not marker.exists()
+            start_mock.assert_called_once_with(state)
+            accounting_failed(state)
+            desired.return_value = False
+            accounting_recovered(state)
+            assert not marker.exists()
+            assert start_mock.call_count == 1
+            accounting_failed(state)
+            assert not marker.exists()
+    print("WIREGUARD_ACCOUNTING_RECOVERY_SELF_TEST=PASS")
     print("wireguard runtime unit tests PASS")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
-                                        "host", "settings", "enroll", "delete", "config", "block",
-                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
+    ap.add_argument("action", choices=("setup", "check-setup", "start", "stop", "snapshot", "status",
+                                        "host", "settings", "enroll", "enroll-existing", "delete", "config", "block",
+                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "accounting-failed", "accounting-recovered", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
@@ -833,16 +1024,23 @@ def main():
         raise PermissionError("root required")
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "setup":
+        if action in ("setup", "check-setup"):
+            if len(values) != 2:
+                raise ValueError("Host and UDP port required")
             host, port = validate_host(values[0]), int(values[1])
+            database_eligibility()  # actual DB query before creating any state
             if not 1 <= port <= 65535 or port in (500, 4500):
                 raise ValueError("Invalid or reserved UDP port")
             if STATE.exists():
                 existing = json.loads(STATE.read_text())
                 if existing["host"] == host and existing["port"] == port:
+                    if action == "check-setup" and not iface_identity():
+                        check_initial_setup(port, server_address(existing))
                     return
                 raise ValueError("Already configured; use host command for endpoint changes")
-            check_openvpn_reservations(port,validate_address(DEFAULT_ADDRESS))
+            check_initial_setup(port,validate_address(DEFAULT_ADDRESS))
+            if action == "check-setup":
+                return
             private, public = keypair()
             save(dict(host=host, port=port, private=private, public=public, peers={}, address=DEFAULT_ADDRESS, dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
             return
@@ -853,13 +1051,14 @@ def main():
             if action == "snapshot":
                 atomic(STATS, [], 0o644)
                 return
-            if action in ("block", "unblock", "kick", "kick-session", "delete", "stop"):
+            if action in ("block", "unblock", "kick", "kick-session", "delete", "stop", "accounting-failed", "accounting-recovered"):
                 return
             raise ValueError("Master WireGuard is not configured")
         state = json.loads(STATE.read_text())
         if action == "status":
             result = public_settings(state)
             result["locations"] = public_locations(state)
+            result["accounting_suspended"] = ACCOUNTING_SUSPENDED.is_file()
             print(json.dumps(result))
         elif action == "locations":
             print(json.dumps(public_locations(state)))
@@ -872,31 +1071,17 @@ def main():
         elif action == "location-delete":
             print(json.dumps(retire_location(state, values[0])))
         elif action == "start":
-            started = []
-            try:
-                start(state)
-                for ident in sorted(state.get("locations", {})):
-                    with location_context(state, ident) as child:
-                        if child.get("enabled", True):
-                            start(child)
-                            started.append(ident)
-            except Exception:
-                for ident in started:
-                    with location_context(state, ident) as child:
-                        stop_interface(child)
-                stop_interface(state)
-                raise
+            start_all(state)
+            ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
         elif action == "stop":
-            errors = []
-            for ident in sorted(state.get("locations", {})):
-                with location_context(state, ident) as child:
-                    try:
-                        stop_interface(child)
-                    except Exception:
-                        errors.append(ident)
-            stop_interface(state)
-            if errors:
-                raise RuntimeError("Unable to stop all WireGuard interfaces")
+            # An intentional stop cancels recovery even when the kernel is
+            # already down due to an accounting failure.
+            ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
+            stop_all(state)
+        elif action == "accounting-failed":
+            accounting_failed(state)
+        elif action == "accounting-recovered":
+            accounting_recovered(state)
         elif action == "snapshot":
             snapshot_all(state)
         elif action == "host":
@@ -908,6 +1093,10 @@ def main():
                 print(json.dumps(dict(ok=True, data=public_settings(updated))))
             except SettingsError as exc:
                 print(json.dumps(dict(ok=False, message=str(exc))))
+        elif action == "enroll-existing":
+            if len(values) != 1:
+                raise ValueError("One existing client required")
+            print(json.dumps({"enabled": True, "created": enroll_existing(state, values[0])}))
         elif action == "enroll":
             name = values[0]
             if selected_at_location(name):

@@ -60,3 +60,45 @@ for change in (
     change(bad)
     assert guard.compare(old,bad), "unsafe data change accepted"
 print("MASTER_WEB_ACCESS_AND_DATA_CONTINUITY_REGRESSION=PASS")
+
+# Legacy WG identity fixture: no private keys, no network mutation.
+import tempfile
+legacy = load("legacy-master-guard")
+with tempfile.TemporaryDirectory() as tmp:
+    cfgdir = Path(tmp)
+    (cfgdir/"wg-irangate.conf").write_text("[Interface]\nListenPort=51888\n")
+    def fake(*args):
+        if args == ("wg","show","interfaces"): return "wg-irangate surena-wg"
+        if args[-1] == "public-key": return "legacy-public-key"
+        if args[-1] == "listen-port": return "51888"
+        if args[-1] == "allowed-ips": return "peer 10.66.0.2/32"
+        if args[0] == "ip": return '[{"flags":["UP"],"addr_info":[{"family":"inet","local":"10.66.0.1","prefixlen":24}]}]'
+        raise AssertionError(args)
+    first = legacy.capture(fake,cfgdir,True)
+    assert set(first["interfaces"]) == {"wg-irangate"}
+    assert first["interfaces"]["wg-irangate"]["port"] == 51888
+    assert first == legacy.capture(fake,cfgdir,True)
+    (cfgdir/"wg-irangate.conf").write_text("changed")
+    assert first != legacy.capture(fake,cfgdir,True)
+print("LEGACY_WIREGUARD_IDENTITY_REGRESSION=PASS")
+
+# Legacy listener exception is specific to the old backend; strict post-upgrade
+# check never accepts it. The shell requires an independent external probe.
+legacy_listener = 'LISTEN 0 128 *:8080 *:* users:(("irangate-webpan",pid=1,fd=1))'
+web.check_listeners(legacy_listener,8080,8090,False,legacy_backend=True)
+for candidate, allow in [(legacy_listener,False),(legacy_listener.replace("irangate-webpan","nginx"),True),(legacy_listener+"\nLISTEN 0 128 *:8090 *:* users:((\"nginx\",pid=2,fd=2))",True)]:
+    try:
+        web.check_listeners(candidate,8080,8090,False,legacy_backend=allow)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsafe legacy listener accepted")
+print("LEGACY_WEB_ACCESS_REGRESSION=PASS")
+
+# Upgrade order and rollback accounting cutover guard.
+s=(ROOT/"upgrade-surena-master-safe.sh").read_text()
+assert s.index('bash "$SRC/scripts/legacy-master-offsite-backup.sh"') < s.index('CHANGED=1\nif')
+assert s.index('ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE') < s.index('LEGACY_ACCOUNTING_STARTED=1')
+assert 'elif rollback_code; then' in s
+assert 'LEGACY_ACCOUNTING_RECONCILIATION_REQUIRED: candidate retained' in s
+print("LEGACY_UPGRADE_ORDER_REGRESSION=PASS")

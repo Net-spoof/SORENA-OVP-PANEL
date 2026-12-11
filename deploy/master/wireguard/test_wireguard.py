@@ -201,3 +201,48 @@ with tempfile.TemporaryDirectory() as d:
     assert not wg.metadata_selected(name, peer), "same-name recreation must never inherit an old key"
     assert not wg.eligible(name,peer,{name:(True,2,0)})
 print("WireGuard simulated peer, replay, restart, quota count and config regression PASS")
+
+# Existing account opt-in: synthetic pre-WireGuard metadata; no reset/reissue.
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    wg.STATE = root / "state.json"
+    wg.CLIENTS = root / "clients"
+    wg.CLIENTS.mkdir()
+    client = wg.CLIENTS / "legacy-test.json"
+    original = dict(name="legacy-test", traffic_limit_bytes=987654321,
+                    expires_at="2099-01-01T00:00:00Z", connection_limit=3,
+                    subscription_token="synthetic-old-token", nodes=["local","node1"],
+                    custom={"integer":9007199254740993}, status="active")
+    client.write_text(json.dumps(original))
+    state = dict(host="wg.example.com",port=49500,private="synthetic",public="synthetic",peers={})
+    with patch.object(wg,"iface_identity",return_value="boot:1"), patch.object(wg,"database_eligibility",return_value={"legacy-test":(True,3,0)}), patch.object(wg,"keypair",return_value=("synthetic-private","synthetic-public")):
+        assert wg.enroll_existing(state,"legacy-test")
+        added = json.loads(client.read_text())
+        assert all(added[k] == v for k,v in original.items())
+        peer = state["peers"]["legacy-test"]
+        ident = peer["id"]
+        assert added["wireguard_credential_id"] == ident and peer["rx"] == 0
+        assert not wg.enroll_existing(state,"legacy-test")
+        assert state["peers"]["legacy-test"]["id"] == ident
+        assert json.loads(client.read_text()) == added
+    # Crash between peer persistence and metadata commit: retry reuses key/ID.
+    other = wg.CLIENTS / "legacy-other.json"
+    other.write_text(json.dumps(dict(original,name="legacy-other")))
+    with patch.object(wg,"iface_identity",return_value="boot:1"), patch.object(wg,"database_eligibility",return_value={"legacy-other":(True,3,0)}), patch.object(wg,"keypair",return_value=("private-2","public-2")):
+        real_atomic=wg.atomic
+        def fail_metadata(path,payload,mode):
+            if path == other: raise OSError("injected metadata failure")
+            return real_atomic(path,payload,mode)
+        with patch.object(wg,"atomic",side_effect=fail_metadata):
+            try: wg.enroll_existing(state,"legacy-other")
+            except OSError: pass
+            else: raise AssertionError("injected failure not detected")
+        pending=state["peers"]["legacy-other"]["id"]
+        assert not wg.metadata_selected("legacy-other",state["peers"]["legacy-other"])
+        assert wg.enroll_existing(state,"legacy-other")
+        assert state["peers"]["legacy-other"]["id"] == pending
+    with patch.object(wg,"iface_identity",return_value="boot:1"), patch.object(wg,"database_eligibility",return_value={}):
+        try: wg.enroll_existing(state,"legacy-other")
+        except ValueError: pass
+        else: raise AssertionError("ineligible client accepted")
+print("EXISTING_ACCOUNT_WIREGUARD_OPT_IN=PASS")

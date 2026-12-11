@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 import argparse
 import hashlib
 import fcntl
@@ -52,6 +53,37 @@ def load_fresh_node_json(path, max_age_seconds=90):
         print("NODE_SNAPSHOT_SKIPPED_STALE age_seconds=", round(age))
         return []
     return load_json(path)
+
+
+def load_ike_snapshot(path, max_age_seconds=90):
+    """Distinguish a verified empty inventory from missing/partial data."""
+    try:
+        with path.open("rb") as handle:
+            observed = os.fstat(handle.fileno()).st_mtime_ns
+            raw = handle.read()
+        age = time.time() - observed / 1e9
+        if age < -30 or age > max_age_seconds:
+            return [], False, None
+        rows = json.loads(raw)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return [], False, None
+    except (OSError, ValueError):
+        return [], False, None
+    sample_time = datetime.fromtimestamp(observed / 1e9, timezone.utc)
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text())
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        verified = (
+            isinstance(meta, dict) and meta.get("version") == 1
+            and meta.get("mtime_ns") == observed
+            and meta.get("sha256") == hashlib.sha256(raw).hexdigest()
+        )
+        if verified and meta.get("boot_id") != boot_id:
+            return [], False, None
+        complete = verified and meta.get("complete") is True
+    except (OSError, ValueError):
+        complete = False
+    return rows, complete, sample_time
 
 
 def v5_should_baseline_local(is_migration, source, historical_local, existing_total):
@@ -481,6 +513,21 @@ def self_test_accounting_identity():
         assert load_fresh_node_json(p) == []
         os.utime(p, (then, then))
         assert len(load_fresh_node_json(p)) == 1
+        p.write_text("[]")
+        proof=p.with_suffix(".meta.json")
+        assert load_ike_snapshot(p)[:2] == ([],False)
+        meta={"version":1,"complete":True,"mtime_ns":p.stat().st_mtime_ns,
+              "sha256":hashlib.sha256(p.read_bytes()).hexdigest(),
+              "boot_id":Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+        proof.write_text(json.dumps(meta))
+        assert load_ike_snapshot(p)[:2] == ([],True)
+        proof.write_text(json.dumps(dict(meta,complete=False)))
+        assert load_ike_snapshot(p)[:2] == ([],False)
+        proof.write_text(json.dumps(dict(meta,sha256="wrong")))
+        assert load_ike_snapshot(p)[:2] == ([],False)
+        proof.write_text(json.dumps(meta))
+        os.utime(p,(then-120,then-120))
+        assert load_ike_snapshot(p) == ([],False,None)
     assert tracked_local_delta(None,100,20)==(100,20,100,20,120)
     assert tracked_local_delta(("s",100,20,120),130,25)==(130,25,30,5,35)
     assert tracked_local_delta(("s",130,25,155),100,20)==(130,25,0,0,0)
@@ -507,8 +554,11 @@ if args.apply and WIREGUARD_TOOL.is_file():
     try:
         subprocess.run([str(WIREGUARD_TOOL), "snapshot"], check=True, timeout=90)
     except (OSError, subprocess.SubprocessError):
-        print("ACCOUNTING_WARNING WireGuard snapshot failed; stopping WireGuard")
-        subprocess.run(["systemctl", "stop", "irangate-wireguard.service"], check=False, timeout=30)
+        print("ACCOUNTING_WARNING WireGuard snapshot failed; suspending WireGuard")
+        try:
+            subprocess.run([str(WIREGUARD_TOOL), "accounting-failed"], check=True, timeout=90)
+        except (OSError, subprocess.SubprocessError):
+            subprocess.run(["systemctl", "--no-block", "stop", "irangate-wireguard.service"], check=False, timeout=30)
         raise
 
 local_snapshot_valid, local_rows, local_quarantined = read_snapshot(LOCAL)
@@ -528,8 +578,9 @@ for x in load_fresh_node_json(NODE):
     )
     items.append(x)
 
-for x in load_json(IKEV2):
-    x["_source_id"] = str(pick(x, "source_id") or "ikev2")
+ike_rows, ike_snapshot_complete, ike_sample_time = load_ike_snapshot(IKEV2)
+for x in ike_rows:
+    x["_source_id"] = "ikev2"
     items.append(x)
 
 if args.apply and WIREGUARD_TOOL.is_file():
@@ -601,9 +652,14 @@ with conn.cursor() as cur:
     # separate from these runtime source ids for IKEv2 session epochs.
     snapshot_sources = sorted(
         set(["local", "wireguard"])
-        | {str(x.get("_source_id")) for x in items if x.get("_source_id")}
+        | {str(x.get("_source_id")) for x in items if x.get("_source_id") and x.get("_source_id") != "ikev2"}
+        | ({"ikev2"} if ike_snapshot_complete else set())
     )
     cur.execute("DELETE FROM active_sessions WHERE source_id = ANY(%s)",(snapshot_sources,))
+    if ike_snapshot_complete:
+        # Only presence flags change. Reinsert observed live epochs below;
+        # historical counters and deduplication identities stay untouched.
+        cur.execute("UPDATE traffic_sources SET connected=false WHERE connected AND source_id LIKE 'ikev2@%'")
 
     # Session-scoped IKEv2 counter rows are durable for restart/replay
     # idempotency, but old epochs do not need to live forever.
@@ -834,10 +890,11 @@ with conn.cursor() as cur:
                 )
 
         ledger[(accounting_source,name)] = (session,rx,tx,total)
-        source_rows[(accounting_source,name)] = (accounting_source,name,session,rx,tx,total,connected,real_address,virtual_ip)
+        observed_at = ike_sample_time if source == "ikev2" else None
+        source_rows[(accounting_source,name)] = (accounting_source,name,session,rx,tx,total,connected,real_address,virtual_ip,observed_at)
         if connected:
             for presence_id,presence_remote,presence_vip,presence_since in active_presence_rows(source,x,session):
-                presence_rows[(source,name,presence_id)] = (source,name,presence_id,presence_remote,presence_vip,presence_since)
+                presence_rows[(source,name,presence_id)] = (source,name,presence_id,presence_remote,presence_vip,presence_since,observed_at)
         else:
             presence_rows.pop((source,name,session),None)
 
@@ -868,12 +925,12 @@ with conn.cursor() as cur:
                        sorted(last_seen_by_name.items()),template="(%s,%s::timestamptz)",page_size=500)
     if source_rows:
         execute_values(cur,"""INSERT INTO traffic_sources(source_id,client_name,session_fingerprint,rx_bytes,tx_bytes,total_bytes,connected,real_address,virtual_ip,updated_at) VALUES %s
-            ON CONFLICT(source_id,client_name) DO UPDATE SET session_fingerprint=EXCLUDED.session_fingerprint,rx_bytes=EXCLUDED.rx_bytes,tx_bytes=EXCLUDED.tx_bytes,total_bytes=EXCLUDED.total_bytes,connected=EXCLUDED.connected,real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,updated_at=now()""",
-            list(source_rows.values()),template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,now())",page_size=500)
+            ON CONFLICT(source_id,client_name) DO UPDATE SET session_fingerprint=EXCLUDED.session_fingerprint,rx_bytes=EXCLUDED.rx_bytes,tx_bytes=EXCLUDED.tx_bytes,total_bytes=EXCLUDED.total_bytes,connected=EXCLUDED.connected,real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,updated_at=EXCLUDED.updated_at""",
+            list(source_rows.values()),template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz,now()))",page_size=500)
     if presence_rows:
         execute_values(cur,"""INSERT INTO active_sessions(source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen) VALUES %s
-            ON CONFLICT(source_id,client_name,session_fingerprint) DO UPDATE SET real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,connected_since=COALESCE(active_sessions.connected_since,EXCLUDED.connected_since),last_seen=now()""",
-            list(presence_rows.values()),template="(%s,%s,%s,%s,%s,%s,now())",page_size=500)
+            ON CONFLICT(source_id,client_name,session_fingerprint) DO UPDATE SET real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,connected_since=COALESCE(active_sessions.connected_since,EXCLUDED.connected_since),last_seen=EXCLUDED.last_seen""",
+            list(presence_rows.values()),template="(%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz,now()))",page_size=500)
 
 # Accounting epochs remain durable, but a long-gone session is not connected.
 # Never delete its already-booked usage or its deduplication ledger here.

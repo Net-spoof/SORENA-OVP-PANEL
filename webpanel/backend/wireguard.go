@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -21,147 +22,210 @@ const masterWireGuardTool = "/usr/local/sbin/irangate-wireguard"
 var wireGuardClientName = regexp.MustCompile("^[A-Za-z0-9_-]{3,50}$")
 
 type masterWireGuardStatus struct {
-	Enabled bool   `json:"enabled"`
-	Running bool   `json:"running"`
-	Host    string `json:"host,omitempty"`
-	Port    int    `json:"port,omitempty"`
-	DNS []string `json:"dns,omitempty"`
-	MTU int `json:"mtu,omitempty"`
-	Address string `json:"address,omitempty"`
-	PeerCount int `json:"peer_count"`
+	Enabled   bool                `json:"enabled"`
+	Running   bool                `json:"running"`
+	Host      string              `json:"host,omitempty"`
+	Port      int                 `json:"port,omitempty"`
+	DNS       []string            `json:"dns,omitempty"`
+	MTU       int                 `json:"mtu,omitempty"`
+	Address   string              `json:"address,omitempty"`
+	PeerCount int                 `json:"peer_count"`
 	Locations []wireGuardLocation `json:"locations,omitempty"`
 }
 
 type wireGuardLocation struct {
-    ID string `json:"id"`
-    Name string `json:"name"`
-    Interface string `json:"interface"`
-    Host string `json:"host"`
-    Port int `json:"port"`
-    Address string `json:"address"`
-    Enabled bool `json:"enabled"`
-    Running bool `json:"running"`
-    PeerCount int `json:"peer_count"`
-    TProxyPort int `json:"tproxy_port"`
-    DNS []string `json:"dns"`
-    MTU int `json:"mtu"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Interface  string   `json:"interface"`
+	Host       string   `json:"host"`
+	Port       int      `json:"port"`
+	Address    string   `json:"address"`
+	Enabled    bool     `json:"enabled"`
+	Running    bool     `json:"running"`
+	PeerCount  int      `json:"peer_count"`
+	TProxyPort int      `json:"tproxy_port"`
+	DNS        []string `json:"dns"`
+	MTU        int      `json:"mtu"`
 }
 
 var wgLocationID = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,10}$")
 
 func validateWireGuardLocations(status masterWireGuardStatus, ids []string) bool {
-    seen := map[string]bool{}
-    for _, id := range ids {
-        if !wgLocationID.MatchString(id) || seen[id] { return false }
-        seen[id] = true
-        found := false
-        for _, loc := range status.Locations {
-            if loc.ID == id && loc.Enabled && loc.Running { found = true; break }
-        }
-        if !found { return false }
-    }
-    return true
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if !wgLocationID.MatchString(id) || seen[id] {
+			return false
+		}
+		seen[id] = true
+		found := false
+		for _, loc := range status.Locations {
+			if loc.ID == id && loc.Enabled && loc.Running {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func wireGuardPrimarySelected(data map[string]interface{}) bool {
-    primary, present := data["wireguard_primary"].(bool)
-    return wireGuardSelected(data) && (!present || primary)
+	primary, present := data["wireguard_primary"].(bool)
+	return wireGuardSelected(data) && (!present || primary)
 }
 
 func wireGuardLocationSelected(data map[string]interface{}, id string) bool {
-    if !wireGuardSelected(data) || !wgLocationID.MatchString(id) { return false }
-    switch ids := data["wireguard_locations"].(type) {
-    case []interface{}:
-        for _, v := range ids { if v == id { return true } }
-    case []string:
-        for _, v := range ids { if v == id { return true } }
-    }
-    return false
+	if !wireGuardSelected(data) || !wgLocationID.MatchString(id) {
+		return false
+	}
+	switch ids := data["wireguard_locations"].(type) {
+	case []interface{}:
+		for _, v := range ids {
+			if v == id {
+				return true
+			}
+		}
+	case []string:
+		for _, v := range ids {
+			if v == id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func subscriptionWireGuardLocations(data map[string]interface{}, token, version string) []map[string]interface{} {
-    result := []map[string]interface{}{}
-    if !wireGuardSelected(data) { return result }
-    for _, loc := range getMasterWireGuardStatus().Locations {
-        if loc.Enabled && loc.Running && wireGuardLocationSelected(data,loc.ID) {
-            result = append(result, map[string]interface{}{"Name":loc.Name,"Port":loc.Port,"URL":"/sub/"+token+"/wireguard/"+loc.ID+"/download?v="+version})
-        }
-    }
-    return result
+	result := []map[string]interface{}{}
+	if !wireGuardSelected(data) {
+		return result
+	}
+	for _, loc := range getMasterWireGuardStatus().Locations {
+		if loc.Enabled && loc.Running && wireGuardLocationSelected(data, loc.ID) {
+			result = append(result, map[string]interface{}{"Name": loc.Name, "Port": loc.Port, "URL": "/sub/" + token + "/wireguard/" + loc.ID + "/download?v=" + version})
+		}
+	}
+	return result
 }
 
-func createWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+func createWireGuardLocationHandler(w http.ResponseWriter, r *http.Request) {
 	openVPNPortLocationsMutex.Lock()
 	defer openVPNPortLocationsMutex.Unlock()
-    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
-    var req struct {
-        ID string `json:"id"`
-        Name string `json:"name"`
-        Host string `json:"host"`
-        Address string `json:"address"`
-        Port int `json:"port"`
-        DNS *[]string `json:"dns,omitempty"`
-        MTU *int `json:"mtu,omitempty"`
-    }
-    if err := json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req); err != nil || !wgLocationID.MatchString(req.ID) || req.ID == "primary" || !getMasterWireGuardStatus().Running {
-        sendError(w,"Invalid location or Master WireGuard not running",400); return
-    }
-    payload,err := json.Marshal(req)
-    if err != nil { sendError(w,"Invalid location",400); return }
-    out,err := runMasterWireGuard("location-add",string(payload))
-    var result []wireGuardLocation
-    if err != nil || json.Unmarshal(out,&result)!=nil { sendError(w,"Location creation failed; check UDP port, subnet overlap, DNS, MTU and listener status",400); return }
-    sendSuccess(w,"WireGuard location created",result)
+	if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
+		sendError(w, "Root administrator required", 403)
+		return
+	}
+	var req struct {
+		ID      string    `json:"id"`
+		Name    string    `json:"name"`
+		Host    string    `json:"host"`
+		Address string    `json:"address"`
+		Port    int       `json:"port"`
+		DNS     *[]string `json:"dns,omitempty"`
+		MTU     *int      `json:"mtu,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || !wgLocationID.MatchString(req.ID) || req.ID == "primary" || !getMasterWireGuardStatus().Running {
+		sendError(w, "Invalid location or Master WireGuard not running", 400)
+		return
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		sendError(w, "Invalid location", 400)
+		return
+	}
+	out, err := runMasterWireGuard("location-add", string(payload))
+	var result []wireGuardLocation
+	if err != nil || json.Unmarshal(out, &result) != nil {
+		sendError(w, "Location creation failed; check UDP port, subnet overlap, DNS, MTU and listener status", 400)
+		return
+	}
+	sendSuccess(w, "WireGuard location created", result)
 }
 
-func toggleWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+func toggleWireGuardLocationHandler(w http.ResponseWriter, r *http.Request) {
 	openVPNPortLocationsMutex.Lock()
 	defer openVPNPortLocationsMutex.Unlock()
-    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
-    id := mux.Vars(r)["id"]
-    var req struct { Enabled *bool `json:"enabled"` }
-    if !wgLocationID.MatchString(id) || json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req)!=nil || req.Enabled==nil || !getMasterWireGuardStatus().Running { sendError(w,"Invalid location state",400); return }
-    action:="off"
-    if *req.Enabled {action="on"}
-    out,err:=runMasterWireGuard("location-toggle",id,action)
-    var result []wireGuardLocation
-    if err!=nil || json.Unmarshal(out,&result)!=nil {sendError(w,"Location state change failed",400);return}
-    sendSuccess(w,"WireGuard location updated",result)
+	if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
+		sendError(w, "Root administrator required", 403)
+		return
+	}
+	id := mux.Vars(r)["id"]
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !wgLocationID.MatchString(id) || json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil || req.Enabled == nil || !getMasterWireGuardStatus().Running {
+		sendError(w, "Invalid location state", 400)
+		return
+	}
+	action := "off"
+	if *req.Enabled {
+		action = "on"
+	}
+	out, err := runMasterWireGuard("location-toggle", id, action)
+	var result []wireGuardLocation
+	if err != nil || json.Unmarshal(out, &result) != nil {
+		sendError(w, "Location state change failed", 400)
+		return
+	}
+	sendSuccess(w, "WireGuard location updated", result)
 }
 
-func editWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+func editWireGuardLocationHandler(w http.ResponseWriter, r *http.Request) {
 	openVPNPortLocationsMutex.Lock()
 	defer openVPNPortLocationsMutex.Unlock()
-    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
-    id := mux.Vars(r)["id"]
-    var req struct {
-        Name string `json:"name"`
-        Host string `json:"host"`
-        Address string `json:"address"`
-        Port int `json:"port"`
-        DNS []string `json:"dns"`
-        MTU int `json:"mtu"`
-        Confirm bool `json:"confirm_readdress"`
-    }
-    if !wgLocationID.MatchString(id) || json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req)!=nil { sendError(w,"Invalid location settings",400); return }
-    payload,err:=json.Marshal(req)
-    if err!=nil {sendError(w,"Invalid settings",400);return}
-    out,err:=runMasterWireGuard("location-edit",id,string(payload))
-    var result []wireGuardLocation
-    if err!=nil || json.Unmarshal(out,&result)!=nil {sendError(w,"Edit failed; check port, subnet, DNS, MTU and confirmation",400);return}
-    sendSuccess(w,"WireGuard location updated",result)
+	if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
+		sendError(w, "Root administrator required", 403)
+		return
+	}
+	id := mux.Vars(r)["id"]
+	var req struct {
+		Name    string   `json:"name"`
+		Host    string   `json:"host"`
+		Address string   `json:"address"`
+		Port    int      `json:"port"`
+		DNS     []string `json:"dns"`
+		MTU     int      `json:"mtu"`
+		Confirm bool     `json:"confirm_readdress"`
+	}
+	if !wgLocationID.MatchString(id) || json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil {
+		sendError(w, "Invalid location settings", 400)
+		return
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		sendError(w, "Invalid settings", 400)
+		return
+	}
+	out, err := runMasterWireGuard("location-edit", id, string(payload))
+	var result []wireGuardLocation
+	if err != nil || json.Unmarshal(out, &result) != nil {
+		sendError(w, "Edit failed; check port, subnet, DNS, MTU and confirmation", 400)
+		return
+	}
+	sendSuccess(w, "WireGuard location updated", result)
 }
 
-func deleteWireGuardLocationHandler(w http.ResponseWriter,r *http.Request) {
+func deleteWireGuardLocationHandler(w http.ResponseWriter, r *http.Request) {
 	openVPNPortLocationsMutex.Lock()
 	defer openVPNPortLocationsMutex.Unlock()
-    if currentDelegatedPrincipal(r).Role != delegatedRoleRoot { sendError(w,"Root administrator required",403); return }
-    id:=mux.Vars(r)["id"]
-    if !wgLocationID.MatchString(id) {sendError(w,"Invalid location",400);return}
-    out,err:=runMasterWireGuard("location-delete",id)
-    var result []wireGuardLocation
-    if err!=nil || json.Unmarshal(out,&result)!=nil {sendError(w,"Location deletion failed",400);return}
-    sendSuccess(w,"Location deleted; historical accounting retained",result)
+	if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
+		sendError(w, "Root administrator required", 403)
+		return
+	}
+	id := mux.Vars(r)["id"]
+	if !wgLocationID.MatchString(id) {
+		sendError(w, "Invalid location", 400)
+		return
+	}
+	out, err := runMasterWireGuard("location-delete", id)
+	var result []wireGuardLocation
+	if err != nil || json.Unmarshal(out, &result) != nil {
+		sendError(w, "Location deletion failed", 400)
+		return
+	}
+	sendSuccess(w, "Location deleted; historical accounting retained", result)
 }
 
 func validWireGuardClientName(name string) bool { return wireGuardClientName.MatchString(name) }
@@ -189,7 +253,9 @@ func runMasterWireGuard(args ...string) ([]byte, error) {
 }
 
 func runMasterWireGuardOptional(args ...string) ([]byte, error) {
-	if len(args) == 2 && !validWireGuardClientName(args[1]) { return nil, nil }
+	if len(args) == 2 && !validWireGuardClientName(args[1]) {
+		return nil, nil
+	}
 	if _, err := os.Stat(masterWireGuardTool); os.IsNotExist(err) {
 		return nil, nil
 	} else if err != nil {
@@ -220,84 +286,153 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Host string `json:"host"`
-		DNS *[]string `json:"dns,omitempty"`
-		MTU *int `json:"mtu,omitempty"`
-		Address *string `json:"address,omitempty"`
-		ConfirmReaddress bool `json:"confirm_readdress,omitempty"`
+		Host             string    `json:"host"`
+		DNS              *[]string `json:"dns,omitempty"`
+		MTU              *int      `json:"mtu,omitempty"`
+		Address          *string   `json:"address,omitempty"`
+		ConfirmReaddress bool      `json:"confirm_readdress,omitempty"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w,r.Body,4096)).Decode(&req); err != nil || strings.TrimSpace(req.Host) == "" {
-		sendError(w,"Invalid WireGuard settings",http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.Host) == "" {
+		sendError(w, "Invalid WireGuard settings", http.StatusBadRequest)
 		return
 	}
 	payload, err := json.Marshal(req)
 	if err != nil {
-		sendError(w,"Invalid WireGuard settings",http.StatusBadRequest)
+		sendError(w, "Invalid WireGuard settings", http.StatusBadRequest)
 		return
 	}
-	out, err := runMasterWireGuard("settings",string(payload))
+	out, err := runMasterWireGuard("settings", string(payload))
 	if err != nil {
-		sendError(w,"WireGuard settings operation failed; check service status",http.StatusInternalServerError)
+		sendError(w, "WireGuard settings operation failed; check service status", http.StatusInternalServerError)
 		return
 	}
 	var result struct {
-		OK bool `json:"ok"`
-		Message string `json:"message"`
-		Data masterWireGuardStatus `json:"data"`
+		OK      bool                  `json:"ok"`
+		Message string                `json:"message"`
+		Data    masterWireGuardStatus `json:"data"`
 	}
-	if err := json.Unmarshal(out,&result); err != nil {
-		sendError(w,"Invalid WireGuard runtime response",http.StatusInternalServerError)
+	if err := json.Unmarshal(out, &result); err != nil {
+		sendError(w, "Invalid WireGuard runtime response", http.StatusInternalServerError)
 		return
 	}
 	if !result.OK {
-		sendError(w,result.Message,http.StatusBadRequest)
+		sendError(w, result.Message, http.StatusBadRequest)
 		return
 	}
 	sendSuccess(w, "WireGuard settings saved", result.Data)
+}
+
+// Serialize panel-side client and delegated-admin mutations with the
+// existing-account opt-in. Administrative CLI operations must still be
+// excluded while making panel edits.
+var clientWriteGate sync.Mutex
+
+func serializeClientWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions &&
+			(p == "/api/clients" || strings.HasPrefix(p, "/api/clients/") ||
+				p == "/api/delegated-admins" || strings.HasPrefix(p, "/api/delegated-admins/")) {
+			clientWriteGate.Lock()
+			defer clientWriteGate.Unlock()
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func enableExistingClientWireGuardHandler(w http.ResponseWriter, r *http.Request) {
+	if currentDelegatedPrincipal(r).Role != delegatedRoleRoot {
+		sendError(w, "Root administrator required", http.StatusForbidden)
+		return
+	}
+	name := mux.Vars(r)["name"]
+	if !validWireGuardClientName(name) {
+		sendError(w, "Invalid existing client name", http.StatusBadRequest)
+		return
+	}
+	if !getMasterWireGuardStatus().Running {
+		sendError(w, "Master WireGuard is not running", http.StatusConflict)
+		return
+	}
+	if _, err := runMasterWireGuard("enroll-existing", name); err != nil {
+		sendError(w, "Existing account is ineligible or requires WireGuard reconciliation; no account was recreated", http.StatusConflict)
+		return
+	}
+	invalidateClientsCache()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-usage-tick.service").Run(); err != nil {
+		sendError(w, "WireGuard selection saved; accounting tick failed. Repair accounting and retry without rotating credentials.", http.StatusServiceUnavailable)
+		return
+	}
+	if !getMasterWireGuardStatus().Running {
+		sendError(w, "WireGuard selection saved but listener is not running; repair accounting/runtime", http.StatusServiceUnavailable)
+		return
+	}
+	sendSuccess(w, "WireGuard enabled on existing account", map[string]interface{}{"name": name, "wireguard_enabled": true})
 }
 
 func prepareWireGuardClientDelete(name string) error {
 	if !validWireGuardClientName(name) {
 		return nil // legacy names cannot own WireGuard credentials
 	}
-	data, err := os.ReadFile(filepath.Join(DataBaseDir,"database","clients",name+".json"))
+	data, err := os.ReadFile(filepath.Join(DataBaseDir, "database", "clients", name+".json"))
 	if err != nil {
-		if os.IsNotExist(err) { return nil }
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
 	var metadata map[string]interface{}
-	if err := json.Unmarshal(data,&metadata); err != nil { return err }
-	if !wireGuardSelected(metadata) { return nil }
-	if _, err := runMasterWireGuard("kick",name); err != nil { return err }
-	ctx,cancel := context.WithTimeout(context.Background(),90*time.Second)
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return err
+	}
+	if !wireGuardSelected(metadata) {
+		return nil
+	}
+	if _, err := runMasterWireGuard("kick", name); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	// Bill observable final counters while the client metadata is still present.
-	return exec.CommandContext(ctx,"/usr/local/bin/irangate-pg-usage-tick.py","--apply").Run()
+	return exec.CommandContext(ctx, "/usr/local/bin/irangate-pg-usage-tick.py", "--apply").Run()
 }
 
 func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control","no-store, no-cache, must-revalidate, max-age=0")
-	w.Header().Set("Pragma","no-cache")
-	w.Header().Set("Referrer-Policy","no-referrer")
-	w.Header().Set("X-Content-Type-Options","nosniff")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	name, data, err := findClientBySubscriptionToken(mux.Vars(r)["token"])
-	if err != nil { http.Error(w,"Subscription not found",http.StatusNotFound); return }
+	if err != nil {
+		http.Error(w, "Subscription not found", http.StatusNotFound)
+		return
+	}
 	if !validWireGuardClientName(name) || !wireGuardSelected(data) {
-		http.Error(w,"WireGuard not selected",http.StatusForbidden); return
+		http.Error(w, "WireGuard not selected", http.StatusForbidden)
+		return
 	}
 	location := mux.Vars(r)["location"]
-	args := []string{"config",name}
-	filename := name+"-wireguard.conf"
+	args := []string{"config", name}
+	filename := name + "-wireguard.conf"
 	if location != "" {
-		if !wireGuardLocationSelected(data,location) { http.Error(w,"Location not selected",403);return }
-		args = append(args,location)
-		filename = name+"-"+location+".conf"
-	} else if !wireGuardPrimarySelected(data) { http.Error(w,"Primary WireGuard not selected",403);return }
+		if !wireGuardLocationSelected(data, location) {
+			http.Error(w, "Location not selected", 403)
+			return
+		}
+		args = append(args, location)
+		filename = name + "-" + location + ".conf"
+	} else if !wireGuardPrimarySelected(data) {
+		http.Error(w, "Primary WireGuard not selected", 403)
+		return
+	}
 	out, err := runMasterWireGuard(args...)
 	if err != nil || len(out) == 0 {
-		http.Error(w,"WireGuard unavailable or subscription disabled",http.StatusForbidden); return
+		http.Error(w, "WireGuard unavailable or subscription disabled", http.StatusForbidden)
+		return
 	}
-	w.Header().Set("Content-Type","application/octet-stream")
-	w.Header().Set("Content-Disposition",fmt.Sprintf("attachment; filename=%q",filename))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	_, _ = w.Write(out)
 }

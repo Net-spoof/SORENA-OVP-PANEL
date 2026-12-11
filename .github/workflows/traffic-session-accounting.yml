@@ -4,6 +4,7 @@ on:
     paths:
       - 'deploy/master/scripts/irangate*'
       - 'deploy/master/wireguard/**'
+      - 'deploy/master/ikev2/**'
       - 'scripts/install-wireguard-master.sh'
       - 'webpanel/backend/wireguard.go'
       - 'webpanel/backend/routing_api.go'
@@ -42,6 +43,9 @@ on:
       - 'scripts/repair-local-web-access.py'
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
+      - 'scripts/legacy-master-guard.py'
+      - 'scripts/legacy-master-offsite-backup.sh'
+      - 'scripts/test-legacy-master-rehearsal.sh'
       - 'scripts/apply-panel-extras.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -49,6 +53,7 @@ on:
     paths:
       - 'deploy/master/scripts/irangate*'
       - 'deploy/master/wireguard/**'
+      - 'deploy/master/ikev2/**'
       - 'scripts/install-wireguard-master.sh'
       - 'webpanel/backend/wireguard.go'
       - 'webpanel/backend/routing_api.go'
@@ -87,6 +92,9 @@ on:
       - 'scripts/repair-local-web-access.py'
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
+      - 'scripts/legacy-master-guard.py'
+      - 'scripts/legacy-master-offsite-backup.sh'
+      - 'scripts/test-legacy-master-rehearsal.sh'
       - 'scripts/apply-panel-extras.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -107,10 +115,13 @@ jobs:
           bash scripts/test-upgrade-runtime-gates.sh
           python3 scripts/test-logrotate-access.py
           python3 scripts/test-master-upgrade-safety.py
+          bash -n scripts/legacy-master-offsite-backup.sh
+          bash -n scripts/test-legacy-master-rehearsal.sh
           python3 -m py_compile scripts/repair-local-web-access.py
       - name: IKEv2 credential integrity and backup guard
         run: |
           bash scripts/test-ikev2-credential-integrity.sh
+          python3 deploy/master/ikev2/irangate-ikev2-stats-snapshot.py --self-test
           python3 scripts/backup-v2/ikev2-credential-guard.py --self-test
           bash scripts/test-ikev2-backup-import-preflight.sh
       - name: Session format and migration regression

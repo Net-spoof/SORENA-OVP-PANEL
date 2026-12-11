@@ -24,6 +24,7 @@ b = 'USERS_CONF="/etc/swanctl/conf.d/irangate-ikev2-users.conf"'
 assert content.count(a) == 1 and content.count(b) == 1
 content = content.replace(a, f'BASE_DIR="{root}/ikev2"')
 content = content.replace(b, f'USERS_CONF="{root}/swan/users.conf"')
+content = content.replace('STATS_TOOL="/usr/local/sbin/irangate-ikev2-stats-snapshot"', f'STATS_TOOL="{root}/bin/stats"')
 (root / 'manager').write_text(content)
 PY
 chmod 700 "$TEMP/manager"
@@ -35,6 +36,8 @@ fi
 exit 0
 SH
 chmod 700 "$TEMP/bin/swanctl"
+printf '#!/bin/bash\nexit 0\n' > "$TEMP/bin/stats"
+chmod 700 "$TEMP/bin/stats"
 export PATH="$TEMP/bin:$PATH"
 MANAGER="$TEMP/manager"
 TSV="$TEMP/ikev2/users.tsv"

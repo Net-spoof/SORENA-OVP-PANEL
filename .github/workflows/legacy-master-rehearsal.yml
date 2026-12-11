@@ -1,0 +1,13 @@
+name: Legacy master isolated real upgrade and restore
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  destructive-disposable-vm-only:
+    runs-on: [self-hosted, surena-legacy-disposable]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore synthetic legacy backup, inject rollback failure, upgrade, and verify real VPN accounting
+        run: sudo -n bash scripts/test-legacy-master-rehearsal.sh

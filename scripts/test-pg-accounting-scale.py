@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable PostgreSQL integration test. No live VPN services or files."""
 import json
+import hashlib
 import os
 import sys
 import tempfile
@@ -72,6 +73,30 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT count(*) FROM active_sessions WHERE client_name='alive'")==[(6,)]
     apply()
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
+    ike_path=traffic/"ikev2_current_stats.json"
+    proof=ike_path.with_suffix(".meta.json")
+    old_seen=query("SELECT last_seen FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")
+    apply()
+    assert query("SELECT last_seen FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")==old_seen
+    ike_path.write_text("[]")
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")==[(1,)]
+    meta={"version":1,"complete":False,"mtime_ns":ike_path.stat().st_mtime_ns,
+          "sha256":hashlib.sha256(ike_path.read_bytes()).hexdigest(),
+          "boot_id":Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+    proof.write_text(json.dumps(meta))
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")==[(1,)]
+    proof.write_text(json.dumps(dict(meta,complete=True)))
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")==[(0,)]
+    assert query("SELECT connected,total_bytes FROM traffic_sources WHERE source_id LIKE 'ikev2@%' AND client_name='alive'")==[(False,50)]
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
+    ike_path.write_text(json.dumps(ike))
+    apply()
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
+    assert query("SELECT count(*) FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")==[(1,)]
+    print("IKEV2_AUTHORITATIVE_EMPTY_POSTGRES_PASS")
     # Load the actual retirement helper with isolated config.
     import importlib.util
     old_argv=sys.argv[:];sys.argv.append("--self-test")

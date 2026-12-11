@@ -4,6 +4,7 @@ import argparse
 import json
 import time
 import subprocess
+import socket
 import urllib.request
 import urllib.parse
 import base64
@@ -91,10 +92,48 @@ def local_management_ports():
 
 
 def management_response(port, command):
-    proc = subprocess.run(["nc", "-w", "3", "127.0.0.1", str(port)],
-                          input=command+"\nquit\n", text=True,
-                          capture_output=True, timeout=6)
-    return proc.returncode == 0, proc.stdout
+    # The management interface is asynchronous. Sending "quit" together
+    # with a request (or closing stdin immediately) can discard its reply.
+    # Wait for the complete status terminator or command acknowledgement.
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False, ""
+    if not isinstance(command, str) or "\n" in command or "\r" in command:
+        return False, ""
+    status = command == "status 3"
+    if not status and not command.startswith("kill "):
+        return False, ""
+    deadline = time.monotonic() + 6
+    received = bytearray()
+    pending = bytearray()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.settimeout(max(0.001, deadline - time.monotonic()))
+            sock.sendall((command + "\n").encode("utf-8"))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+                if len(received) > 8 * 1024 * 1024:
+                    return False, ""
+                pending.extend(chunk)
+                while b"\n" in pending:
+                    line, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    line = line.rstrip(b"\r")
+                    if status and line == b"END":
+                        return True, received.decode("utf-8", "replace")
+                    if line.startswith(b"ERROR:"):
+                        return not status, received.decode("utf-8", "replace")
+                    if not status and line.startswith(b"SUCCESS:"):
+                        return True, received.decode("utf-8", "replace")
+    except OSError:
+        pass
+    return False, ""
 
 
 def local_block(name):
@@ -193,25 +232,31 @@ def local_kill_session(real_address, name, fingerprint, virtual_ip):
 
 
 def ikev2_kick_session(name, fingerprint):
-    # The usage producer reports a stable strongSwan SA id. Revalidate it
-    # against live VICI output before killing exactly that SA.
-    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?:\||$)",str(fingerprint))
+    # Reuse the collector's authenticated identity parser. strongSwan omits
+    # EAP when remote-id equals remote-eap-id; an EAP-only check misses it.
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", name):
+        return False, "invalid IKE account identity"
+    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?:\||$)", str(fingerprint))
     if not match:
-        return False,"missing IKE session identity"
+        return False, "missing IKE session identity"
     wanted = match.group(1)
     try:
-        listing = subprocess.run(["swanctl","--list-sas"],capture_output=True,text=True,timeout=10,check=True).stdout
-        current = None
-        for line in listing.splitlines():
-            header = re.match(r"^\S.*#([0-9]+),",line)
-            if header:
-                current = header.group(1)
-            if current==wanted and ("EAP: '"+name+"'") in line:
-                proc = subprocess.run(["swanctl","--terminate","--ike-id",wanted],capture_output=True,text=True,timeout=12)
-                return proc.returncode==0,"IKE SA termination"
-    except (OSError,subprocess.SubprocessError):
-        return False,"IKE session verification failed"
-    return False,"IKE session no longer present"
+        listing = subprocess.run(
+            ["/usr/local/sbin/irangate-ikev2-stats-snapshot", "--session-ids", name],
+            capture_output=True, text=True, timeout=12, check=True,
+        ).stdout
+        ids = listing.splitlines()
+        if any(not re.fullmatch(r"[0-9]+", ident) for ident in ids) or len(ids) != len(set(ids)):
+            return False, "invalid IKE session verification response"
+        if wanted not in ids:
+            return False, "IKE session no longer present"
+        proc = subprocess.run(
+            ["swanctl", "--terminate", "--ike-id", wanted],
+            capture_output=True, text=True, timeout=12,
+        )
+        return proc.returncode == 0, "IKE SA termination"
+    except (OSError, subprocess.SubprocessError):
+        return False, "IKE session verification or termination failed"
 
 
 def node_kick_exact(source_id,name,remote,vip):
@@ -687,6 +732,57 @@ def guard_enforcer_self_test():
     assert not valid_remote_endpoint("192.0.2.1:99999")
     assert live_openvpn_match("CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
     assert not live_openvpn_match("CLIENT_LIST\tbob\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
+    # Session termination must share the collector's identity resolution and
+    # never fall back to killing a different SA of the same (or another) user.
+    from unittest.mock import patch
+    fp = "session_id=ike:9"
+    query = ["/usr/local/sbin/irangate-ikev2-stats-snapshot", "--session-ids", "alice"]
+    terminate = ["swanctl", "--terminate", "--ike-id", "9"]
+    def result(stdout="", code=0):
+        return subprocess.CompletedProcess([], code, stdout, "")
+    with patch.object(subprocess, "run", side_effect=[result("9\n12\n"), result()]) as run:
+        assert ikev2_kick_session("alice", fp)[0]
+        assert [c.args[0] for c in run.call_args_list] == [query, terminate]
+    for output in ("", "12\n", "9\n9\n", "9\nunexpected\n"):
+        with patch.object(subprocess, "run", return_value=result(output)) as run:
+            assert not ikev2_kick_session("alice", fp)[0]
+            assert run.call_count == 1
+    with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, query)) as run:
+        assert not ikev2_kick_session("alice", fp)[0]
+        assert run.call_count == 1
+    with patch.object(subprocess, "run", side_effect=[result("9\n"), result(code=1)]) as run:
+        assert not ikev2_kick_session("alice", fp)[0]
+        assert run.call_count == 2
+    with patch.object(subprocess, "run") as run:
+        assert not ikev2_kick_session("alice", "unrecognized")[0]
+        assert not ikev2_kick_session("alice\n", fp)[0]
+        run.assert_not_called()
+    print("IKEV2_TARGETED_SESSION_KICK_SELF_TEST=PASS")
+    # Fragmented status and kill responses must be fully consumed without
+    # issuing quit before the daemon has acknowledged the command.
+    with patch.object(socket, "create_connection") as connect:
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.side_effect = [
+            b">INFO:OpenVPN Management Interface\r\n",
+            b"CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2\r\nE",
+            b"ND\r\n",
+        ]
+        ok, output = management_response(7505, "status 3")
+        assert ok and live_openvpn_match(output, "alice", "192.0.2.1:443", "10.8.0.2")
+        sock.sendall.assert_called_once_with(b"status 3\n")
+    with patch.object(socket, "create_connection") as connect:
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.side_effect = [b">INFO:hello\n", b"SUCCESS: client killed\r\n"]
+        ok, output = management_response(7505, "kill 192.0.2.1:443")
+        assert ok and "SUCCESS:" in output
+        sock.sendall.assert_called_once_with(b"kill 192.0.2.1:443\n")
+    for fragments in ([b"CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2\n", b""],
+                      [b"ERROR: bad command\n"], [socket.timeout("timeout")]):
+        with patch.object(socket, "create_connection") as connect:
+            sock = connect.return_value.__enter__.return_value
+            sock.recv.side_effect = fragments
+            assert not management_response(7505, "status 3")[0]
+    print("OPENVPN_MANAGEMENT_RESPONSE_SELF_TEST=PASS")
     print("guarded_enforcer_self_test = PASS")
 
 
