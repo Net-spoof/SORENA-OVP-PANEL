@@ -81,3 +81,16 @@ with tempfile.TemporaryDirectory() as tmp:
     (cfgdir/"wg-irangate.conf").write_text("changed")
     assert first != legacy.capture(fake,cfgdir,True)
 print("LEGACY_WIREGUARD_IDENTITY_REGRESSION=PASS")
+
+# Legacy listener exception is specific to the old backend; strict post-upgrade
+# check never accepts it. The shell requires an independent external probe.
+legacy_listener = 'LISTEN 0 128 *:8080 *:* users:(("irangate-webpan",pid=1,fd=1))'
+web.check_listeners(legacy_listener,8080,8090,False,legacy_backend=True)
+for candidate, allow in [(legacy_listener,False),(legacy_listener.replace("irangate-webpan","nginx"),True),(legacy_listener+"\nLISTEN 0 128 *:8090 *:* users:((\"nginx\",pid=2,fd=2))",True)]:
+    try:
+        web.check_listeners(candidate,8080,8090,False,legacy_backend=allow)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsafe legacy listener accepted")
+print("LEGACY_WEB_ACCESS_REGRESSION=PASS")

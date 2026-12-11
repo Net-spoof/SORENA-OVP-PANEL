@@ -28,6 +28,9 @@ WG_EXPECTED=0
 WG_STATE=/etc/irangate/wireguard-master.json
 WG_TOOL=/usr/local/sbin/irangate-wireguard
 WG_PROBE="${SURENA_WG_PROBE:-}"
+LEGACY=0
+LEGACY_REV=85933a229c78eace8e98271fd4838c03cef99c8e
+LEGACY_ACCOUNTING_STARTED=0
 
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
@@ -169,6 +172,33 @@ restore_runtime() {
     return 0
 }
 # END RUNTIME GATES
+# The installed source checkout may not prove installed binary provenance.
+# Recognize the old runtime and require explicit exact source confirmation.
+if ! grep -q 'WIREGUARD_TOOL' /usr/local/bin/irangate-pg-usage-tick.py; then
+    LEGACY=1
+    log "LEGACY_MASTER_DETECTED: pre-WireGuard accounting runtime; supported source $LEGACY_REV"
+    [[ "${SURENA_LEGACY_SOURCE_REV:-}" == "$LEGACY_REV" ]] || die "Confirm installed source revision with SURENA_LEGACY_SOURCE_REV=$LEGACY_REV after read-only audit"
+    [[ ! -e "$WG_STATE" && ! -L "$WG_STATE" ]] || die "Unexpected managed WireGuard state on legacy accounting runtime"
+fi
+legacy_external_probe() {
+    local phase="$1" probe="${SURENA_LEGACY_WEB_PROBE:-}" mode uid
+    (( LEGACY )) || return 0
+    [[ "$probe" == /* && -f "$probe" && ! -L "$probe" && -x "$probe" ]] || return 1
+    read -r uid mode < <(stat -c '%u %a' "$probe") || return 1
+    [[ "$uid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 0022) == 0 )) || return 1
+    timeout 120 "$probe" "$phase" "$PORT" >/dev/null 2>&1 || return 1
+    log "LEGACY_EXTERNAL_WEB_PROBE_PASS phase=$phase"
+}
+check_web_access() {
+    local script="$1" phase="$2"
+    if (( LEGACY )) && [[ "$phase" != post-upgrade ]]; then
+        python3 -I "$script" --legacy-backend || return 1
+        legacy_external_probe "$phase" || return 1
+    else
+        python3 -I "$script" || return 1
+    fi
+}
 health || die "Panel must be healthy before upgrade"
 # Do not silently strand administrators when the new server binds loopback only.
 PANEL_DOMAIN="$(sed -n 's/^PANEL_DOMAIN=//p' /etc/irangate/webpanel.env | tail -1)"
@@ -187,6 +217,11 @@ backup_key=/etc/irangate/backup-encryption.passphrase
 exec 9>/run/surena-code-upgrade.lock
 flock -n 9 || die "Concurrent upgrade detected"
 runtime_baseline || die "Configured WireGuard/accounting/database unhealthy; repair and verify before upgrade (no code changed)"
+if (( LEGACY )); then
+    (( TICK_TIMER_WAS_ACTIVE )) || die "Legacy accounting timer must be active"
+    for cmd in ssh unshare mount wg; do command -v "$cmd" >/dev/null || die "Missing legacy upgrade prerequisite $cmd"; done
+    log "Legacy apply requires offsite SSH storage and an independently rehearsed restore"
+fi
 run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
@@ -227,9 +262,19 @@ rollback_code() {
         if health; then break; fi
         sleep 1
     done
+    # After the first new accounting tick, an old v5 consumer may replay
+    # bytes against old identities. Never blindly restart it or overwrite DB.
+    if (( LEGACY && LEGACY_ACCOUNTING_STARTED )); then
+        log "LEGACY_ACCOUNTING_RECONCILIATION_REQUIRED: prior code restored; old timer not restarted" >&2
+        return 1
+    fi
     restore_runtime rollback || return 1
     check_data_continuity || return 1
-    python3 -I "$BACK/check-master-web-access.py" || return 1
+    check_web_access "$BACK/check-master-web-access.py" rollback || return 1
+    if (( LEGACY )); then
+        "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/legacy-wg.dump.enc" |
+            python3 -I "$BACK/legacy-master-guard.py" check || return 1
+    fi
     if [[ -n "$PANEL_DOMAIN" ]]; then
         curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || return 1
     fi
@@ -262,7 +307,12 @@ tar -tzf "$WORK/source.tar.gz" >/dev/null || die "Invalid source archive"
 tar -xzf "$WORK/source.tar.gz" --strip-components=1 -C "$WORK/source"
 SRC="$WORK/source"
 [[ -s "$SRC/webpanel/backend/go.mod" ]] || die "Incomplete backend"
-python3 -I "$SRC/scripts/check-master-web-access.py" || die "Unsafe web access; fix HTTP/TLS exposure before upgrade"
+check_web_access "$SRC/scripts/check-master-web-access.py" preflight || die "Unsafe web access; fix HTTP/TLS or supply verified legacy backend external probe before upgrade"
+if (( LEGACY )); then
+    python3 -I "$SRC/scripts/legacy-master-guard.py" capture > "$WORK/legacy-wg.json"
+    bash -n "$SRC/scripts/legacy-master-offsite-backup.sh"
+    log "LEGACY_WIREGUARD_BASELINE_CAPTURED (no configuration changed)"
+fi
 python3 "$SRC/scripts/test-master-upgrade-safety.py"
 python3 -m py_compile "$SRC/deploy/master/scripts/irangate_local_snapshot.py" "$SRC/deploy/master/scripts/irangate-pg-sync-sessions.py"
 if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
@@ -315,6 +365,11 @@ mkdir -p "$BACK/bin" "$BACK/sbin" "$BACK/units"
 install -m 0700 "$WORK/build/webpanel" "$BACK/recovery-webpanel"
 install -m 0700 "$SRC/scripts/upgrade-data-guard.py" "$BACK/upgrade-data-guard.py"
 install -m 0700 "$SRC/scripts/check-master-web-access.py" "$BACK/check-master-web-access.py"
+if (( LEGACY )); then
+    install -m 0700 "$SRC/scripts/legacy-master-guard.py" "$BACK/legacy-master-guard.py"
+    "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/legacy-wg.dump.enc" < "$WORK/legacy-wg.json"
+    "$BACK/recovery-webpanel" --verify-rollback "$BACK/legacy-wg.dump.enc"
+fi
 for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
@@ -372,6 +427,12 @@ fi
 "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/.pending.dump.enc" | (pg_restore --list >/dev/null && cat >/dev/null)
 mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"
 sync -f "$BACK"
+if (( LEGACY )); then
+    [[ -n "${SURENA_OFFSITE_SSH:-}" ]] || die "Set SURENA_OFFSITE_SSH to independent SSH backup storage"
+    # Mandatory operator confirmation: not automatic proof of a real rehearsal.
+    [[ "${SURENA_LEGACY_REHEARSED_SHA:-}" == "$REV" ]] || die "Rehearse exact candidate on an isolated legacy VM and confirm SURENA_LEGACY_REHEARSED_SHA"
+    bash "$SRC/scripts/legacy-master-offsite-backup.sh" "$SRC" "$BACK/recovery-webpanel" "$BACK" "$REV" || die "Full offsite encrypted backup failed; live code unchanged"
+fi
 ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
 ORIG_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 # Recheck after the potentially lengthy backup, just before touching code.
@@ -382,7 +443,7 @@ previous_timer="$TICK_TIMER_WAS_ACTIVE"
 runtime_baseline || die "Runtime became unhealthy during staging; no code changed"
 [[ "$WG_EXPECTED" == "$previous_wg" && "$TICK_TIMER_WAS_ACTIVE" == "$previous_timer" ]] || die "Runtime configuration changed during staging"
 run_wg_probe before-apply || die "WireGuard client probe failed before code changes"
-python3 -I "$BACK/check-master-web-access.py" || die "Web access became unsafe during staging"
+check_web_access "$BACK/check-master-web-access.py" before-apply || die "Web access became unsafe during staging"
 if (( TICK_TIMER_WAS_ACTIVE )); then
     systemctl start irangate-pg-usage-tick.service || die "Accounting tick failed before code changes"
 fi
@@ -474,9 +535,18 @@ done
 python3 "$SRC/deploy/master/scripts/irangate-install-logrotate-access" || die "OpenVPN logrotate access repair failed"
 mkdir -p "/opt/surena-releases/$REV"
 cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
+if (( LEGACY )); then
+    "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/legacy-wg.dump.enc" |
+        python3 -I "$BACK/legacy-master-guard.py" check || die "Legacy WireGuard changed before accounting restart"
+    LEGACY_ACCOUNTING_STARTED=1
+fi
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; code rollback required"
 check_data_continuity || die "Data continuity failed; do not overwrite live database automatically"
-python3 -I "$BACK/check-master-web-access.py" || die "Final web access check failed"
+check_web_access "$BACK/check-master-web-access.py" post-upgrade || die "Final web access check failed"
+if (( LEGACY )); then
+    "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/legacy-wg.dump.enc" |
+        python3 -I "$BACK/legacy-master-guard.py" check || die "Legacy WireGuard changed after upgrade"
+fi
 if [[ -n "$PANEL_DOMAIN" ]]; then
     curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "Final HTTPS health check failed"
 fi

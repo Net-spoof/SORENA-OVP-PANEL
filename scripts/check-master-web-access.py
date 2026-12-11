@@ -49,14 +49,16 @@ def listeners(output):
         yield int(p), local, fields[5] if len(fields) > 5 else ""
 
 
-def check_listeners(output, panel, sub, tls):
+def check_listeners(output, panel, sub, tls, legacy_backend=False):
     rows = list(listeners(output))
-    if not any(p == panel and local for p, local, _ in rows):
+    if not any(p == panel and (local or legacy_backend) for p, local, _ in rows):
         raise ValueError("panel backend is not listening on loopback")
     for p, local, owner in rows:
         if local:
             continue
         if p == panel:
+            if legacy_backend and re.search(r'"(?:irangate-webpan(?:el)?|webpanel)"', owner):
+                continue
             raise ValueError("public panel backend listener on TCP " + str(p))
         if not tls and (p in {80, 443, sub} or re.search(r'"(?:nginx|apache2|httpd|caddy|haproxy|traefik)"', owner)):
             raise ValueError("local-only mode has a public web listener on TCP " + str(p))
@@ -82,13 +84,13 @@ def redirect_ok(result, host, path):
     return url.scheme == "https" and url.hostname == host.lower() and url.port in (None, 443) and url.path == path and not url.username and not url.password
 
 
-def check(config, runner=run):
+def check(config, runner=run, legacy_backend=False):
     panel = port(config.get("WEBPANEL_PORT", ""))
     sub = port(config.get("SUBSCRIPTION_PORT", ""))
     host = config.get("PANEL_DOMAIN", "")
-    check_listeners(runner("ss", "-H", "-ltnp"), panel, sub, bool(host))
+    check_listeners(runner("ss", "-H", "-ltnp"), panel, sub, bool(host), legacy_backend)
     if not host:
-        print("WEB_ACCESS_LOCAL_ONLY_PASS (local listener check; external reachability not tested)")
+        print("LEGACY_WEB_LISTENER_CHECK_PASS (external firewall proof required)" if legacy_backend else "WEB_ACCESS_LOCAL_ONLY_PASS (local listener check; external reachability not tested)")
         return
     host = domain(host)
     if config.get("SUBSCRIPTION_SCHEME") != "https":
@@ -105,7 +107,7 @@ def check(config, runner=run):
     result = probe(subhost, sub, "/sub/surena-invalid-probe", True, runner)
     if not result or result[0] not in {"400", "401", "403", "404", "410"}:
         raise ValueError("trusted HTTPS subscription rejection check failed")
-    print("WEB_ACCESS_TLS_PASS (local proxy check; external reachability not tested)")
+    print("LEGACY_TLS_PROXY_CHECK_PASS (external firewall proof required)" if legacy_backend else "WEB_ACCESS_TLS_PASS (local proxy check; external reachability not tested)")
 
 
 if __name__ == "__main__":
@@ -114,7 +116,9 @@ if __name__ == "__main__":
         # Nginx reload may finish just before old worker sockets close.
         for attempt in range(4):
             try:
-                check(config)
+                if sys.argv[1:] not in ([], ["--legacy-backend"]):
+                    raise ValueError("invalid access check arguments")
+                check(config, legacy_backend=bool(sys.argv[1:]))
                 break
             except (ValueError, subprocess.SubprocessError, OSError):
                 if attempt == 3:

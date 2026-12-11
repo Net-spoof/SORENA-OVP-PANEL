@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Before any live code changes: independent encrypted full backup and readback.
+set -Eeuo pipefail
+umask 077
+SRC="$1"
+BIN="$2"
+BACK="$3"
+REV="$4"
+DEST="$SURENA_OFFSITE_SSH"
+[[ $EUID -eq 0 && "$DEST" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127}$ && "$REV" =~ ^[a-f0-9]{40}$ ]] || exit 1
+opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+remote_id="$(ssh "${opts[@]}" "$DEST" 'cat /etc/machine-id')"
+[[ "$remote_id" =~ ^[a-f0-9]{32}$ && "$remote_id" != "$(cat /etc/machine-id)" ]] || { echo "Offsite host must be independent" >&2; exit 1; }
+# The new full exporter/validator run in an isolated mount namespace over the
+# existing executable paths, without replacing the old live panel binaries.
+for path in /usr/local/bin/irangate-backup-v2-export /usr/local/bin/irangate-backup-v2-export.py /usr/local/bin/irangate-backup-v2-import /usr/local/bin/irangate-backup-v2-import.py /usr/local/sbin/irangate-ikev2-backup-guard; do
+    [[ -f "$path" && ! -L "$path" ]] || { echo "Legacy backup component missing or symlink: $path" >&2; exit 1; }
+done
+export IRANGATE_NODE_BACKUP_ALLOW_PARTIAL=0
+archive="$(unshare --mount --propagation private bash -Eeuo pipefail -c '
+    src="$1"; bin="$2"
+    mount --bind "$src/scripts/backup-v2/irangate-backup-v2-export-wrapper" /usr/local/bin/irangate-backup-v2-export
+    mount --bind "$src/deploy/master/scripts/irangate-backup-v2-export.py" /usr/local/bin/irangate-backup-v2-export.py
+    mount --bind "$src/scripts/backup-v2/irangate-backup-v2-import-wrapper" /usr/local/bin/irangate-backup-v2-import
+    mount --bind "$src/deploy/master/scripts/irangate-backup-v2-import.py" /usr/local/bin/irangate-backup-v2-import.py
+    mount --bind "$src/scripts/backup-v2/ikev2-credential-guard.py" /usr/local/sbin/irangate-ikev2-backup-guard
+    exec "$bin" --export-encrypted-backup
+' _ "$SRC" "$BIN")"
+[[ "$archive" == /opt/irangate/backups/v2/*.tar.gz.enc && -f "$archive" && ! -L "$archive" ]] || { echo "Full encrypted backup missing" >&2; exit 1; }
+"$BIN" --verify-rollback "$archive"
+# Supplemental host-specific HTTPS, Backhaul, legacy WG, units and executables.
+# Custom deployment paths must be listed explicitly; this is not a disk image.
+paths=(etc usr/local opt/irangate)
+for path in opt/backhaul root/backhaul root/Backhaul var/lib/surena-openvpn-accounting; do
+    [[ ! -e "/$path" ]] || paths+=("$path")
+done
+if [[ -n "${SURENA_LEGACY_EXTRA_PATHS_FILE:-}" ]]; then
+    f="$SURENA_LEGACY_EXTRA_PATHS_FILE"
+    [[ -f "$f" && ! -L "$f" && "$(stat -c '%u:%a' "$f")" == 0:600 ]] || exit 1
+    while IFS= read -r path; do
+        [[ -z "$path" ]] && continue
+        [[ "$path" == /* && "$path" != / && "$path" != *..* && -e "$path" ]] || exit 1
+        case "$path" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/var/lib/postgresql|/var/lib/postgresql/*|/opt/irangate/backups|/opt/irangate/backups/*|/etc/irangate/backup-encryption.passphrase) exit 1;; esac
+        paths+=("${path#/}")
+    done < "$f"
+fi
+supp="$BACK/host-config.tar.gz.enc"
+if ! tar --numeric-owner --acls --xattrs -C / -czf - \
+    --exclude=etc/irangate/backup-encryption.passphrase \
+    --exclude=opt/irangate/backups --exclude=opt/irangate/webpanel/backups \
+    "${paths[@]}" | "$BIN" --seal-rollback-stream "$BACK/.pending-host.tar.gz.enc"; then
+    rm -f "$BACK/.pending-host.tar.gz.enc"
+    echo "Host configuration archive failed; no code changed" >&2; exit 1
+fi
+"$BIN" --verify-rollback "$BACK/.pending-host.tar.gz.enc"
+mv -T "$BACK/.pending-host.tar.gz.enc" "$supp"
+# New private destination; never overwrite existing recovery material.
+remote="$(ssh "${opts[@]}" "$DEST" 'umask 077; mkdir -p "$HOME/surena-offsite"; chmod 700 "$HOME/surena-offsite"; mktemp -d "$HOME/surena-offsite/upgrade.XXXXXXXX"')"
+[[ "$remote" =~ ^/[a-zA-Z0-9_./-]+/upgrade\.[a-zA-Z0-9]+$ && "$remote" != *..* ]] || exit 1
+for path in "$archive" "$supp" "$BACK/postgresql.dump.enc" "$BACK/private-files.tar.gz.enc"; do
+    "$BIN" --verify-rollback "$path"
+    name="$(basename "$path")"
+    [[ "$name" =~ ^[a-zA-Z0-9_.-]+$ ]] || exit 1
+    local_hash="$(sha256sum "$path" | cut -d' ' -f1)"
+    ssh "${opts[@]}" "$DEST" "umask 077; set -C; cat > '$remote/$name'; chmod 600 '$remote/$name'; sync -f '$remote/$name'" < "$path"
+    remote_hash="$(ssh "${opts[@]}" "$DEST" "cat '$remote/$name'" | sha256sum | cut -d' ' -f1)"
+    [[ "$remote_hash" == "$local_hash" ]] || { echo "Offsite readback mismatch" >&2; exit 1; }
+    printf '%s  %s\n' "$local_hash" "$name" >> "$BACK/offsite-sha256.txt"
+done
+printf '%s\n' "$DEST:$remote" > "$BACK/offsite-location.txt"
+printf '%s\n' "$REV" > "$BACK/offsite-candidate.txt"
+echo "LEGACY_OFFSITE_BACKUP_VERIFIED (full Backup V2, host config, database, readback; not a restore rehearsal)"
