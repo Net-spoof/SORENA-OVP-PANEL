@@ -385,8 +385,8 @@ for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate
 done
 # Both modules require the security-patched Go version. Let the Go command
 # obtain the exact signed toolchain without modifying /usr/local/go.
-export GOTOOLCHAIN=go1.26.11
-[[ "$(go env GOVERSION)" == go1.26.11 ]] || die "Required patched Go toolchain unavailable"
+export GOTOOLCHAIN=go1.26.12
+[[ "$(go env GOVERSION)" == go1.26.12 ]] || die "Required patched Go toolchain unavailable"
 log "Compiling SURENA Master and CLI without installing them (Go $(go env GOVERSION))"
 (cd "$SRC/webpanel/backend" && go mod verify && go test -mod=readonly -count=1 ./... && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$WORK/build/webpanel" .)
 (cd "$SRC" && go mod verify && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$WORK/build/cli" ./main.go)
