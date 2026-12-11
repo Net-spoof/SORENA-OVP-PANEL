@@ -23,6 +23,7 @@ from pathlib import Path
 
 STATE = Path("/etc/irangate/wireguard-master.json")
 LOCK = Path("/run/lock/irangate-wireguard.lock")
+ACCOUNTING_SUSPENDED = Path("/run/irangate-wireguard-accounting-suspended.json")
 STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
 OVPN_LOCATIONS = Path("/opt/irangate/routing/openvpn-port-locations.json")
@@ -828,6 +829,71 @@ def stop_interface(state, require_capture=False):
     atomic(STATS, [], 0o644)
 
 
+def start_all(state):
+    started = []
+    try:
+        start(state)
+        for ident in sorted(state.get("locations", {})):
+            with location_context(state, ident) as child:
+                if child.get("enabled", True) and not child.get("retired", False):
+                    start(child)
+                    started.append(ident)
+    except Exception:
+        for ident in started:
+            with location_context(state, ident) as child:
+                stop_interface(child)
+        stop_interface(state)
+        raise
+
+
+def stop_all(state):
+    errors = []
+    for ident in sorted(state.get("locations", {})):
+        with location_context(state, ident) as child:
+            try:
+                stop_interface(child)
+            except Exception:
+                errors.append(ident)
+    stop_interface(state)
+    if errors:
+        raise RuntimeError("Unable to stop all WireGuard interfaces")
+
+
+def accounting_service_wants_runtime():
+    # Keep systemd's explicit start/stop intent separate from kernel liveness.
+    # Called under the runtime lock; an administrator stop that races with
+    # recovery subsequently obtains this same lock and removes the interfaces.
+    return all(run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
+               for unit in ("irangate-wireguard.service", "irangate-pg-usage-tick.timer"))
+
+
+def accounting_failed(state):
+    if not accounting_service_wants_runtime():
+        return
+    atomic(ACCOUNTING_SUSPENDED, {"reason": "accounting_failure"}, 0o600)
+    stop_all(state)
+    print("WIREGUARD_ACCOUNTING_SUSPENDED")
+
+
+def accounting_recovered(state):
+    if not ACCOUNTING_SUSPENDED.is_file():
+        return
+    if not accounting_service_wants_runtime():
+        ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
+        return
+    try:
+        database_eligibility()
+    except Exception:
+        # Never reopen forwarding on a stale success from the previous tick.
+        print("WIREGUARD_RECOVERY_DEFERRED_DATABASE_UNAVAILABLE")
+        return
+    start_all(state)
+    # No peers are installed by start_all; the next normal accounting
+    # snapshot reattaches only currently eligible credentials.
+    ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
+    print("WIREGUARD_ACCOUNTING_RECOVERED")
+
+
 def update_settings(state, request):
     if not isinstance(request, dict):
         raise SettingsError("Invalid settings request")
@@ -910,6 +976,36 @@ def self_test():
             continue
         raise AssertionError(invalid)
     assert not NAME.fullmatch("../alice")
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        marker = Path(d) / "suspended.json"
+        with patch(__name__ + ".ACCOUNTING_SUSPENDED", marker), \
+             patch(__name__ + ".accounting_service_wants_runtime", return_value=True) as desired, \
+             patch(__name__ + ".stop_all") as stop_mock, \
+             patch(__name__ + ".start_all") as start_mock, \
+             patch(__name__ + ".database_eligibility") as database:
+            state = {}
+            accounting_recovered(state)
+            start_mock.assert_not_called()
+            accounting_failed(state)
+            assert marker.is_file()
+            stop_mock.assert_called_once_with(state)
+            database.side_effect = RuntimeError("database down")
+            accounting_recovered(state)
+            assert marker.is_file()
+            start_mock.assert_not_called()
+            database.side_effect = None
+            accounting_recovered(state)
+            assert not marker.exists()
+            start_mock.assert_called_once_with(state)
+            accounting_failed(state)
+            desired.return_value = False
+            accounting_recovered(state)
+            assert not marker.exists()
+            assert start_mock.call_count == 1
+            accounting_failed(state)
+            assert not marker.exists()
+    print("WIREGUARD_ACCOUNTING_RECOVERY_SELF_TEST=PASS")
     print("wireguard runtime unit tests PASS")
 
 
@@ -917,7 +1013,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=("setup", "check-setup", "start", "stop", "snapshot", "status",
                                         "host", "settings", "enroll", "enroll-existing", "delete", "config", "block",
-                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
+                                        "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "accounting-failed", "accounting-recovered", "self-test"))
     ap.add_argument("values", nargs="*")
     args = ap.parse_args()
     action, values = args.action, args.values
@@ -955,13 +1051,14 @@ def main():
             if action == "snapshot":
                 atomic(STATS, [], 0o644)
                 return
-            if action in ("block", "unblock", "kick", "kick-session", "delete", "stop"):
+            if action in ("block", "unblock", "kick", "kick-session", "delete", "stop", "accounting-failed", "accounting-recovered"):
                 return
             raise ValueError("Master WireGuard is not configured")
         state = json.loads(STATE.read_text())
         if action == "status":
             result = public_settings(state)
             result["locations"] = public_locations(state)
+            result["accounting_suspended"] = ACCOUNTING_SUSPENDED.is_file()
             print(json.dumps(result))
         elif action == "locations":
             print(json.dumps(public_locations(state)))
@@ -974,31 +1071,17 @@ def main():
         elif action == "location-delete":
             print(json.dumps(retire_location(state, values[0])))
         elif action == "start":
-            started = []
-            try:
-                start(state)
-                for ident in sorted(state.get("locations", {})):
-                    with location_context(state, ident) as child:
-                        if child.get("enabled", True):
-                            start(child)
-                            started.append(ident)
-            except Exception:
-                for ident in started:
-                    with location_context(state, ident) as child:
-                        stop_interface(child)
-                stop_interface(state)
-                raise
+            start_all(state)
+            ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
         elif action == "stop":
-            errors = []
-            for ident in sorted(state.get("locations", {})):
-                with location_context(state, ident) as child:
-                    try:
-                        stop_interface(child)
-                    except Exception:
-                        errors.append(ident)
-            stop_interface(state)
-            if errors:
-                raise RuntimeError("Unable to stop all WireGuard interfaces")
+            # An intentional stop cancels recovery even when the kernel is
+            # already down due to an accounting failure.
+            ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
+            stop_all(state)
+        elif action == "accounting-failed":
+            accounting_failed(state)
+        elif action == "accounting-recovered":
+            accounting_recovered(state)
         elif action == "snapshot":
             snapshot_all(state)
         elif action == "host":

@@ -6,5 +6,7 @@ After=postgresql.service irangate-webpanel.service
 Type=oneshot
 ExecStart=/bin/bash -lc '/usr/local/bin/irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply'
 
-# Never leave the new tunnel forwarding indefinitely after an accounting failure.
-ExecStopPost=/bin/bash -c 'if [ "$SERVICE_RESULT" != success ]; then systemctl --no-block stop irangate-wireguard.service || true; fi'
+# Fail closed on accounting errors. Preserve explicit systemd start/stop intent
+# while suspending the kernel runtime; a successful tick may recover it.
+# A broken suspension helper falls back to stopping the unit completely.
+ExecStopPost=/bin/bash -c 'if [ "$SERVICE_RESULT" != success ]; then /usr/local/sbin/irangate-wireguard accounting-failed || systemctl --no-block stop irangate-wireguard.service; elif [ -f /run/irangate-wireguard-accounting-suspended.json ]; then /usr/local/sbin/irangate-wireguard accounting-recovered; fi'

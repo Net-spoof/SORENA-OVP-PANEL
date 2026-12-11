@@ -554,8 +554,11 @@ if args.apply and WIREGUARD_TOOL.is_file():
     try:
         subprocess.run([str(WIREGUARD_TOOL), "snapshot"], check=True, timeout=90)
     except (OSError, subprocess.SubprocessError):
-        print("ACCOUNTING_WARNING WireGuard snapshot failed; stopping WireGuard")
-        subprocess.run(["systemctl", "stop", "irangate-wireguard.service"], check=False, timeout=30)
+        print("ACCOUNTING_WARNING WireGuard snapshot failed; suspending WireGuard")
+        try:
+            subprocess.run([str(WIREGUARD_TOOL), "accounting-failed"], check=True, timeout=90)
+        except (OSError, subprocess.SubprocessError):
+            subprocess.run(["systemctl", "--no-block", "stop", "irangate-wireguard.service"], check=False, timeout=30)
         raise
 
 local_snapshot_valid, local_rows, local_quarantined = read_snapshot(LOCAL)
