@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import hashlib
 import ipaddress
 import sys
 import os
@@ -145,6 +146,8 @@ def parse_sas(text, users):
             m = header.match(line)
             if m and m[1] == CONNECTION and m[3] == "ESTABLISHED":
                 cur = {"ike_id": m[2], "children": [], "child": None}
+            elif line.startswith(CONNECTION + ":") and not m:
+                skipped += 1
             continue
         if cur is None:
             continue
@@ -203,6 +206,7 @@ def parse():
     if skipped:
         print("IKEV2_UNATTRIBUTED_ESTABLISHED_SESSIONS =", skipped, file=sys.stderr)
     items = []
+    complete_snapshot = skipped == 0
     active_keys = set()
     cur = None
 
@@ -278,6 +282,7 @@ def parse():
         if len(complete) != 1 or len(cur["children"]) != 1:
             # Do not publish a fake zero or switch existing counter semantics
             # mid-rekey. Full multi-CHILD accounting needs its own migration.
+            complete_snapshot = False
             print("IKEV2_AMBIGUOUS_CHILD_COUNTERS: skipping sample", file=sys.stderr)
             key = f'{cur["ike_id"]}:{cur["user"]}'
             active_keys.add(key)
@@ -293,16 +298,30 @@ def parse():
     save_state(state)
     save_history(history)
 
-    return items
+    return items, complete_snapshot
 
 def main():
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    data = parse()
+    data, complete = parse()
     tmp = OUT.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp.write_bytes(raw)
     os.replace(tmp, OUT)
+    # Keep the legacy list format for existing web-panel readers. Bind the
+    # completeness proof to this exact published file and current boot.
+    # A missing/mismatched proof must never authorize removal of live SAs.
+    proof = OUT.with_suffix(".meta.json")
+    proof_tmp = proof.with_suffix(".tmp")
+    proof_tmp.write_text(json.dumps({
+        "version": 1,
+        "complete": complete,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "mtime_ns": OUT.stat().st_mtime_ns,
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    }))
+    os.replace(proof_tmp, proof)
 
-    print("ikev2_clients =", len(data))
+    print("ikev2_clients =", len(data), "complete_snapshot =", complete)
     # Aggregate only; do not put account names or IP addresses in the journal.
 
 def self_test():
@@ -346,12 +365,28 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
             assert first[0]["session_id"] == second[0]["session_id"] == "ike:11"
             assert first[0]["connected_since"] == second[0]["connected_since"]
             assert first[0]["current_total"] == second[0]["current_total"] == 3072
+            proof=OUT.with_suffix(".meta.json")
+            assert json.loads(proof.read_text())["complete"] is False
+            with patch(__name__+".known_users",return_value={"alice"}), patch(__name__+".run_swanctl",return_value=""):
+                main()
+            assert json.loads(OUT.read_text()) == []
+            meta=json.loads(proof.read_text())
+            assert meta["complete"] is True
+            assert meta["sha256"] == hashlib.sha256(OUT.read_bytes()).hexdigest()
+            assert meta["mtime_ns"] == OUT.stat().st_mtime_ns
+            # A real established SA with incomplete CHILD counters is not empty.
+            incomplete=sample.split("irangate-ikev2-mschapv2: #12")[0].replace("    out def, 2048 bytes, 4 packets\n","")
+            with patch(__name__+".known_users",return_value={"alice"}), patch(__name__+".run_swanctl",return_value=incomplete):
+                main()
+            assert json.loads(OUT.read_text()) == []
+            assert json.loads(proof.read_text())["complete"] is False
             old=OUT.read_bytes()
+            old_proof=proof.read_bytes()
             with patch(__name__+".run_swanctl",side_effect=subprocess.CalledProcessError(1,"swanctl")):
                 try: main()
                 except subprocess.CalledProcessError: pass
                 else: raise AssertionError("query failure accepted")
-            assert OUT.read_bytes()==old
+            assert OUT.read_bytes()==old and proof.read_bytes()==old_proof
     finally:
         OUT,STATE,HISTORY=old_paths
     print("IKEV2_IDENTITY_AND_SNAPSHOT_REGRESSION=PASS")
