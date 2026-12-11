@@ -89,6 +89,7 @@ PY_HOST
 BASE_DIR="/opt/irangate/ikev2"
 USERS_DB="$BASE_DIR/users.tsv"
 USERS_CONF="/etc/swanctl/conf.d/irangate-ikev2-users.conf"
+STATS_TOOL="/usr/local/sbin/irangate-ikev2-stats-snapshot"
 
 mkdir -p "$BASE_DIR"
 touch "$USERS_DB"
@@ -197,27 +198,14 @@ terminate_user() {
   [ -n "$target" ] || die "usage: irangate-ikev2 terminate USER"
   valid_user "$target" || die "invalid username"
 
-  local out
-  out="$(swanctl --list-sas 2>/dev/null || true)"
-
-  local ike_id=""
-  local found=0
-
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^[^[:space:]].*#([0-9]+), ]]; then
-      ike_id="${BASH_REMATCH[1]}"
-    fi
-
-    if [[ "$line" == *"EAP: '$target'"* ]]; then
-      found=1
-      echo "terminating user=$target ike_id=$ike_id"
-      swanctl --terminate --ike-id "$ike_id" 2>&1 || true
-    fi
-  done <<< "$out"
-
-  if [ "$found" -eq 0 ]; then
-    echo "no active session for $target"
-  fi
+  local ids ike_id rc=0
+  ids="$("$STATS_TOOL" --session-ids "$target")" || { echo "IKEv2 session query failed" >&2; return 1; }
+  [ -n "$ids" ] || { echo "no active session for $target"; return 0; }
+  while IFS= read -r ike_id; do
+    [[ "$ike_id" =~ ^[0-9]+$ ]] || return 1
+    swanctl --terminate --ike-id "$ike_id" || rc=1
+  done <<< "$ids"
+  return "$rc"
 }
 
 set_status() {

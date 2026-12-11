@@ -4,6 +4,7 @@ on:
     paths:
       - 'deploy/master/scripts/irangate*'
       - 'deploy/master/wireguard/**'
+      - 'deploy/master/ikev2/**'
       - 'scripts/install-wireguard-master.sh'
       - 'webpanel/backend/wireguard.go'
       - 'webpanel/backend/routing_api.go'
@@ -52,6 +53,7 @@ on:
     paths:
       - 'deploy/master/scripts/irangate*'
       - 'deploy/master/wireguard/**'
+      - 'deploy/master/ikev2/**'
       - 'scripts/install-wireguard-master.sh'
       - 'webpanel/backend/wireguard.go'
       - 'webpanel/backend/routing_api.go'
@@ -119,6 +121,7 @@ jobs:
       - name: IKEv2 credential integrity and backup guard
         run: |
           bash scripts/test-ikev2-credential-integrity.sh
+          python3 deploy/master/ikev2/irangate-ikev2-stats-snapshot.py --self-test
           python3 scripts/backup-v2/ikev2-credential-guard.py --self-test
           bash scripts/test-ikev2-backup-import-preflight.sh
       - name: Session format and migration regression

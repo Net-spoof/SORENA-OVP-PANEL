@@ -398,6 +398,7 @@ bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-export-wrapper"
 python3 -m py_compile "$SRC/deploy/master/scripts/irangate-backup-v2-export.py" "$SRC/deploy/master/scripts/irangate-backup-v2-import.py" "$SRC/scripts/backup-v2/ikev2-credential-guard.py"
 python3 "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --self-test
 python3 "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --live
+python3 "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" --self-test
 log "IKEV2_CREDENTIAL_AND_BACKUP_TESTS=PASS"
 log "Current then proposed webpanel SHA256:"
 sha256sum "$BIN" "$WORK/build/webpanel"

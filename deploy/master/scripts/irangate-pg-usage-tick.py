@@ -528,7 +528,7 @@ for x in load_fresh_node_json(NODE):
     )
     items.append(x)
 
-for x in load_json(IKEV2):
+for x in load_fresh_node_json(IKEV2):
     x["_source_id"] = str(pick(x, "source_id") or "ikev2")
     items.append(x)
 
