@@ -4,6 +4,7 @@ import argparse
 import json
 import time
 import subprocess
+import socket
 import urllib.request
 import urllib.parse
 import base64
@@ -91,10 +92,48 @@ def local_management_ports():
 
 
 def management_response(port, command):
-    proc = subprocess.run(["nc", "-w", "3", "127.0.0.1", str(port)],
-                          input=command+"\nquit\n", text=True,
-                          capture_output=True, timeout=6)
-    return proc.returncode == 0, proc.stdout
+    # The management interface is asynchronous. Sending "quit" together
+    # with a request (or closing stdin immediately) can discard its reply.
+    # Wait for the complete status terminator or command acknowledgement.
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False, ""
+    if not isinstance(command, str) or "\n" in command or "\r" in command:
+        return False, ""
+    status = command == "status 3"
+    if not status and not command.startswith("kill "):
+        return False, ""
+    deadline = time.monotonic() + 6
+    received = bytearray()
+    pending = bytearray()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.settimeout(max(0.001, deadline - time.monotonic()))
+            sock.sendall((command + "\n").encode("utf-8"))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+                if len(received) > 8 * 1024 * 1024:
+                    return False, ""
+                pending.extend(chunk)
+                while b"\n" in pending:
+                    line, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    line = line.rstrip(b"\r")
+                    if status and line == b"END":
+                        return True, received.decode("utf-8", "replace")
+                    if line.startswith(b"ERROR:"):
+                        return not status, received.decode("utf-8", "replace")
+                    if not status and line.startswith(b"SUCCESS:"):
+                        return True, received.decode("utf-8", "replace")
+    except OSError:
+        pass
+    return False, ""
 
 
 def local_block(name):
@@ -719,6 +758,31 @@ def guard_enforcer_self_test():
         assert not ikev2_kick_session("alice\n", fp)[0]
         run.assert_not_called()
     print("IKEV2_TARGETED_SESSION_KICK_SELF_TEST=PASS")
+    # Fragmented status and kill responses must be fully consumed without
+    # issuing quit before the daemon has acknowledged the command.
+    with patch.object(socket, "create_connection") as connect:
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.side_effect = [
+            b">INFO:OpenVPN Management Interface\r\n",
+            b"CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2\r\nE",
+            b"ND\r\n",
+        ]
+        ok, output = management_response(7505, "status 3")
+        assert ok and live_openvpn_match(output, "alice", "192.0.2.1:443", "10.8.0.2")
+        sock.sendall.assert_called_once_with(b"status 3\n")
+    with patch.object(socket, "create_connection") as connect:
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.side_effect = [b">INFO:hello\n", b"SUCCESS: client killed\r\n"]
+        ok, output = management_response(7505, "kill 192.0.2.1:443")
+        assert ok and "SUCCESS:" in output
+        sock.sendall.assert_called_once_with(b"kill 192.0.2.1:443\n")
+    for fragments in ([b"CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2\n", b""],
+                      [b"ERROR: bad command\n"], [socket.timeout("timeout")]):
+        with patch.object(socket, "create_connection") as connect:
+            sock = connect.return_value.__enter__.return_value
+            sock.recv.side_effect = fragments
+            assert not management_response(7505, "status 3")[0]
+    print("OPENVPN_MANAGEMENT_RESPONSE_SELF_TEST=PASS")
     print("guarded_enforcer_self_test = PASS")
 
 
