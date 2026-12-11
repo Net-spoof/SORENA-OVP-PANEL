@@ -60,3 +60,24 @@ for change in (
     change(bad)
     assert guard.compare(old,bad), "unsafe data change accepted"
 print("MASTER_WEB_ACCESS_AND_DATA_CONTINUITY_REGRESSION=PASS")
+
+# Legacy WG identity fixture: no private keys, no network mutation.
+import tempfile
+legacy = load("legacy-master-guard")
+with tempfile.TemporaryDirectory() as tmp:
+    cfgdir = Path(tmp)
+    (cfgdir/"wg-irangate.conf").write_text("[Interface]\nListenPort=51888\n")
+    def fake(*args):
+        if args == ("wg","show","interfaces"): return "wg-irangate surena-wg"
+        if args[-1] == "public-key": return "legacy-public-key"
+        if args[-1] == "listen-port": return "51888"
+        if args[-1] == "allowed-ips": return "peer 10.66.0.2/32"
+        if args[0] == "ip": return '[{"flags":["UP"],"addr_info":[{"family":"inet","local":"10.66.0.1","prefixlen":24}]}]'
+        raise AssertionError(args)
+    first = legacy.capture(fake,cfgdir,True)
+    assert set(first["interfaces"]) == {"wg-irangate"}
+    assert first["interfaces"]["wg-irangate"]["port"] == 51888
+    assert first == legacy.capture(fake,cfgdir,True)
+    (cfgdir/"wg-irangate.conf").write_text("changed")
+    assert first != legacy.capture(fake,cfgdir,True)
+print("LEGACY_WIREGUARD_IDENTITY_REGRESSION=PASS")

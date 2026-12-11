@@ -213,6 +213,29 @@ def public_locations(root):
     return rows
 
 
+def check_initial_setup(port, address):
+    # All checks are read-only and precede key generation/state writes.
+    if run("ss", "-H", "-lun", "sport", "=", ":" + str(port)).stdout.strip():
+        raise SettingsError("WireGuard UDP port already in use")
+    if run("ip", "link", "show", "dev", IFACE, check=False).returncode == 0:
+        raise SettingsError("Managed interface name already exists")
+    check_openvpn_reservations(port, address)
+    validate_route_overlap(address)
+    # Reserve configured but currently stopped legacy wg-quick tunnels.
+    for path in Path("/etc/wireguard").glob("*.conf"):
+        for line in path.read_text().splitlines():
+            key, sep, value = line.split("#", 1)[0].partition("=")
+            if not sep:
+                continue
+            if key.strip().lower() == "listenport" and int(value.strip()) == port:
+                raise SettingsError("UDP port reserved by legacy WireGuard config")
+            if key.strip().lower() in ("address", "allowedips"):
+                for item in value.split(","):
+                    net = ipaddress.ip_network(item.strip(), strict=False)
+                    if net.version == 4 and net.prefixlen and net.overlaps(address.network):
+                        raise SettingsError("Pool overlaps legacy WireGuard config")
+
+
 def check_openvpn_reservations(port, address):
     # Configured (even disabled) local OpenVPN locations reserve their ports
     # and subnets. An absent file is valid, a malformed file is not.
@@ -820,7 +843,7 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=("setup", "start", "stop", "snapshot", "status",
+    ap.add_argument("action", choices=("setup", "check-setup", "start", "stop", "snapshot", "status",
                                         "host", "settings", "enroll", "delete", "config", "block",
                                         "unblock", "kick", "kick-session", "rotate", "locations", "location-add", "location-toggle", "location-edit", "location-delete", "self-test"))
     ap.add_argument("values", nargs="*")
@@ -833,16 +856,20 @@ def main():
         raise PermissionError("root required")
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "setup":
+        if action in ("setup", "check-setup"):
             host, port = validate_host(values[0]), int(values[1])
             if not 1 <= port <= 65535 or port in (500, 4500):
                 raise ValueError("Invalid or reserved UDP port")
             if STATE.exists():
                 existing = json.loads(STATE.read_text())
                 if existing["host"] == host and existing["port"] == port:
+                    if action == "check-setup" and not iface_identity():
+                        check_initial_setup(port, server_address(existing))
                     return
                 raise ValueError("Already configured; use host command for endpoint changes")
-            check_openvpn_reservations(port,validate_address(DEFAULT_ADDRESS))
+            check_initial_setup(port,validate_address(DEFAULT_ADDRESS))
+            if action == "check-setup":
+                return
             private, public = keypair()
             save(dict(host=host, port=port, private=private, public=public, peers={}, address=DEFAULT_ADDRESS, dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
             return
