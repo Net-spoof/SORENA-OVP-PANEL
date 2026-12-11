@@ -26,6 +26,7 @@ STATS = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 CLIENTS = Path("/opt/irangate/database/clients")
 OVPN_LOCATIONS = Path("/opt/irangate/routing/openvpn-port-locations.json")
 OVPN_CONFIG = Path("/etc/openvpn/server.conf")
+LEGACY_WG_CONFIG_DIR = Path("/etc/wireguard")
 ROUTING_RULES = Path("/opt/irangate/routing/rules.json")
 IFACE = "surena-wg"
 PRIMARY_IFACE = IFACE
@@ -222,7 +223,7 @@ def check_initial_setup(port, address):
     check_openvpn_reservations(port, address)
     validate_route_overlap(address)
     # Reserve configured but currently stopped legacy wg-quick tunnels.
-    for path in Path("/etc/wireguard").glob("*.conf"):
+    for path in LEGACY_WG_CONFIG_DIR.glob("*.conf"):
         for line in path.read_text().splitlines():
             key, sep, value = line.split("#", 1)[0].partition("=")
             if not sep:
@@ -244,11 +245,18 @@ def check_openvpn_reservations(port, address):
     for network in ("10.8.0.0/24","10.10.0.0/24"):
         if address.network.overlaps(ipaddress.ip_network(network)):
             raise SettingsError("Subnet overlaps OpenVPN or IKEv2")
-    if OVPN_CONFIG.exists():
-        for line in OVPN_CONFIG.read_text().splitlines():
-            fields = line.split()
-            if len(fields) >= 2 and fields[0] == "port" and int(fields[1]) == port:
-                raise SettingsError("UDP port reserved by primary OpenVPN")
+    configs = {OVPN_CONFIG, *Path("/etc/openvpn/server").glob("*.conf")}
+    for config in configs:
+        if not config.is_file():
+            continue
+        for line in config.read_text().splitlines():
+            fields = line.split("#", 1)[0].split()
+            if len(fields) >= 2 and fields[0] in ("port", "lport") and int(fields[1]) == port:
+                raise SettingsError("UDP port reserved by OpenVPN")
+            if len(fields) >= 3 and fields[0] == "server":
+                net = ipaddress.IPv4Network(fields[1] + "/" + fields[2], strict=False)
+                if net.overlaps(address.network):
+                    raise SettingsError("Subnet reserved by configured OpenVPN")
     if OVPN_LOCATIONS.exists():
         data = json.loads(OVPN_LOCATIONS.read_text())
         for loc in data["locations"]:

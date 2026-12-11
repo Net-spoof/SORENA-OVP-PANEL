@@ -94,3 +94,11 @@ for candidate, allow in [(legacy_listener,False),(legacy_listener.replace("irang
     else:
         raise AssertionError("unsafe legacy listener accepted")
 print("LEGACY_WEB_ACCESS_REGRESSION=PASS")
+
+# Upgrade order and rollback accounting cutover guard.
+s=(ROOT/"upgrade-surena-master-safe.sh").read_text()
+assert s.index('bash "$SRC/scripts/legacy-master-offsite-backup.sh"') < s.index('CHANGED=1\nif')
+assert s.index('ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE') < s.index('LEGACY_ACCOUNTING_STARTED=1')
+assert 'elif rollback_code; then' in s
+assert 'LEGACY_ACCOUNTING_RECONCILIATION_REQUIRED: candidate retained' in s
+print("LEGACY_UPGRADE_ORDER_REGRESSION=PASS")

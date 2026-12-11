@@ -31,6 +31,9 @@ WG_PROBE="${SURENA_WG_PROBE:-}"
 LEGACY=0
 LEGACY_REV=85933a229c78eace8e98271fd4838c03cef99c8e
 LEGACY_ACCOUNTING_STARTED=0
+LEGACY_TIMERS=()
+LEGACY_QUIESCED=0
+STAGING_FAULT=0
 
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
@@ -178,6 +181,9 @@ if ! grep -q 'WIREGUARD_TOOL' /usr/local/bin/irangate-pg-usage-tick.py; then
     LEGACY=1
     log "LEGACY_MASTER_DETECTED: pre-WireGuard accounting runtime; supported source $LEGACY_REV"
     [[ "${SURENA_LEGACY_SOURCE_REV:-}" == "$LEGACY_REV" ]] || die "Confirm installed source revision with SURENA_LEGACY_SOURCE_REV=$LEGACY_REV after read-only audit"
+    command -v git >/dev/null || die "git required to identify installed legacy accounting"
+    [[ "$(git hash-object /usr/local/bin/irangate-pg-usage-tick.py)" == 342cc54a9482e8fc5220b2afd7400c5a8c76136c ]] ||
+        die "Installed legacy usage-tick differs from 85933a2; audit local modifications before upgrading"
     [[ ! -e "$WG_STATE" && ! -L "$WG_STATE" ]] || die "Unexpected managed WireGuard state on legacy accounting runtime"
 fi
 legacy_external_probe() {
@@ -221,6 +227,15 @@ if (( LEGACY )); then
     (( TICK_TIMER_WAS_ACTIVE )) || die "Legacy accounting timer must be active"
     for cmd in ssh unshare mount wg; do command -v "$cmd" >/dev/null || die "Missing legacy upgrade prerequisite $cmd"; done
     log "Legacy apply requires offsite SSH storage and an independently rehearsed restore"
+    for unit in irangate-pg-sync-clients irangate-pg-enforcer irangate-node-usage-sync irangate-ikev2-stats; do
+        if systemctl is-active --quiet "$unit.timer"; then LEGACY_TIMERS+=("$unit"); fi
+    done
+    if [[ "${SURENA_STAGING_FAIL_AFTER_CODE:-0}" == 1 || "${SURENA_LEGACY_REHEARSAL:-0}" == 1 ]]; then
+        marker=/etc/surena-isolated-test
+        [[ -f "$marker" && ! -L "$marker" && "$(stat -c "%u:%a" "$marker")" == 0:600 && "$(cat "$marker")" == "$(cat /etc/machine-id)" ]] || die "Rehearsal/fault injection requires dedicated isolated VM marker bound to machine-id"
+        [[ "${SURENA_LEGACY_REHEARSAL:-0}" == 1 ]] || die "Fault injection only in explicit rehearsal"
+        STAGING_FAULT="${SURENA_STAGING_FAIL_AFTER_CODE:-0}"
+    fi
 fi
 run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
 
@@ -228,6 +243,14 @@ WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
 check_data_continuity() {
     "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/data-continuity.json.dump.enc" |
         python3 -I "$BACK/upgrade-data-guard.py" check
+}
+restart_legacy_timers() {
+    (( LEGACY_QUIESCED )) || return 0
+    local unit
+    for unit in "${LEGACY_TIMERS[@]}"; do
+        systemctl start "$unit.timer" || return 1
+        systemctl is-active --quiet "$unit.timer" || return 1
+    done
 }
 rollback_code() {
     local unit file loaded
@@ -256,19 +279,25 @@ rollback_code() {
     for file in "$BACK"/sbin/*; do
         if [[ -e "$file" ]]; then cp -a "$file" "/usr/local/sbin/$(basename "$file")" || return 1; fi
     done
+    # Remove only newly introduced files that did not exist before the upgrade.
+    if [[ -f "$BACK/absent-code.txt" ]]; then
+        while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            rm -f -- "$file" || return 1
+        done < "$BACK/absent-code.txt"
+    fi
+    systemctl daemon-reload || return 1
     systemctl start irangate-webpanel || return 1
     local n
     for n in $(seq 1 45); do
         if health; then break; fi
         sleep 1
     done
-    # After the first new accounting tick, an old v5 consumer may replay
-    # bytes against old identities. Never blindly restart it or overwrite DB.
-    if (( LEGACY && LEGACY_ACCOUNTING_STARTED )); then
-        log "LEGACY_ACCOUNTING_RECONCILIATION_REQUIRED: prior code restored; old timer not restarted" >&2
-        return 1
-    fi
     restore_runtime rollback || return 1
+    restart_legacy_timers || return 1
+    # Failure before capture has not installed new code. Restore service
+    # availability but do not claim a verified continuity check.
+    [[ -f "$BACK/data-continuity.json.dump.enc" ]] || return 1
     check_data_continuity || return 1
     check_web_access "$BACK/check-master-web-access.py" rollback || return 1
     if (( LEGACY )); then
@@ -284,8 +313,15 @@ on_exit() {
     local rc=$?
     trap - EXIT
     if [[ "$CHANGED" -eq 1 && "$DONE" -ne 1 ]]; then
-        log "Restoring prior code from $BACK"
-        if rollback_code; then
+        log "Recovery requested using $BACK"
+        if (( LEGACY && LEGACY_ACCOUNTING_STARTED )); then
+            # The new consumer may already have committed different epoch
+            # identities. Preserve it and the live DB; do not revert to v5
+            # or stop a functioning accounting pipeline after that boundary.
+            log "LEGACY_ACCOUNTING_RECONCILIATION_REQUIRED: candidate retained; do not restore old dump or restart v5" >&2
+            restart_legacy_timers || log "MANUAL SERVICE RECOVERY REQUIRED" >&2
+            rc=1
+        elif rollback_code; then
             log "CODE_ROLLBACK_RUNTIME_AND_DATA_CONTINUITY_PASS (not a full data restore)"
         else
             log "MANUAL RECOVERY REQUIRED: $BACK" >&2
@@ -379,10 +415,18 @@ for f in irangate-webpanel irangate ovp-panel irangate-routing \
          irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
-    [[ ! -f "/usr/local/bin/$f" ]] || cp -a "/usr/local/bin/$f" "$BACK/bin/"
+    if [[ -e "/usr/local/bin/$f" || -L "/usr/local/bin/$f" ]]; then
+        cp -a "/usr/local/bin/$f" "$BACK/bin/"
+    else
+        printf "%s\n" "/usr/local/bin/$f" >> "$BACK/absent-code.txt"
+    fi
 done
 for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard irangate-openvpn-port-locations; do
-    [[ ! -f "/usr/local/sbin/$f" ]] || cp -a "/usr/local/sbin/$f" "$BACK/sbin/"
+    if [[ -e "/usr/local/sbin/$f" || -L "/usr/local/sbin/$f" ]]; then
+        cp -a "/usr/local/sbin/$f" "$BACK/sbin/"
+    else
+        printf "%s\n" "/usr/local/sbin/$f" >> "$BACK/absent-code.txt"
+    fi
 done
 cp -a "$FRONT" "$BACK/frontend"
 # Code rollback files above are not user data. Sensitive data is streamed
@@ -430,7 +474,7 @@ sync -f "$BACK"
 if (( LEGACY )); then
     [[ -n "${SURENA_OFFSITE_SSH:-}" ]] || die "Set SURENA_OFFSITE_SSH to independent SSH backup storage"
     # Mandatory operator confirmation: not automatic proof of a real rehearsal.
-    [[ "${SURENA_LEGACY_REHEARSED_SHA:-}" == "$REV" ]] || die "Rehearse exact candidate on an isolated legacy VM and confirm SURENA_LEGACY_REHEARSED_SHA"
+    [[ "${SURENA_LEGACY_REHEARSAL:-0}" == 1 || "${SURENA_LEGACY_REHEARSED_SHA:-}" == "$REV" ]] || die "Rehearse exact candidate on an isolated legacy VM and confirm SURENA_LEGACY_REHEARSED_SHA"
     bash "$SRC/scripts/legacy-master-offsite-backup.sh" "$SRC" "$BACK/recovery-webpanel" "$BACK" "$REV" || die "Full offsite encrypted backup failed; live code unchanged"
 fi
 ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
@@ -451,6 +495,13 @@ if (( WG_EXPECTED )); then wg_runtime_health || die "WireGuard stopped before co
 log "Backups verified. Applying code files only; no user/usage writes."
 CHANGED=1
 if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl stop irangate-wireguard.service; fi
+if (( LEGACY )); then
+    LEGACY_QUIESCED=1
+    for unit in "${LEGACY_TIMERS[@]}"; do
+        systemctl stop "$unit.timer"
+        systemctl stop "$unit.service"
+    done
+fi
 # A 20-second accounting timer must not execute during a mixed-version install.
 # Restore only an already-active timer; never silently enable a disabled timer.
 if (( TICK_TIMER_WAS_ACTIVE )); then
@@ -508,6 +559,7 @@ install -m 0755 "$SRC/scripts/backup-v2/irangate-backup-v2-import-wrapper" \
 rm -rf -- "$FRONT"
 cp -a "$SRC/webpanel/frontend" "$FRONT"
 ln -sfn /usr/local/bin/ovp-panel /usr/local/bin/surena-panel
+if (( STAGING_FAULT )); then die "ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE"; fi
 systemctl start irangate-webpanel
 OK=0
 for n in $(seq 1 45); do
@@ -540,7 +592,8 @@ if (( LEGACY )); then
         python3 -I "$BACK/legacy-master-guard.py" check || die "Legacy WireGuard changed before accounting restart"
     LEGACY_ACCOUNTING_STARTED=1
 fi
-restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; code rollback required"
+restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; recovery required"
+restart_legacy_timers || die "Legacy synchronization timers failed to resume"
 check_data_continuity || die "Data continuity failed; do not overwrite live database automatically"
 check_web_access "$BACK/check-master-web-access.py" post-upgrade || die "Final web access check failed"
 if (( LEGACY )); then

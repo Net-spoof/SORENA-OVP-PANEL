@@ -15,7 +15,7 @@ while (($#)); do
         --no-packages) NO_PACKAGES=1; shift ;;
         --host) HOST="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
-        *) echo "Usage: $0 [--install-only] [--no-packages] [--host DNS_OR_IPV4 --port UDP_PORT]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--install-only|--check-only] [--no-packages] [--host DNS_OR_IPV4 --port UDP_PORT]" >&2; exit 2 ;;
     esac
 done
 [[ "$EUID" -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
@@ -56,7 +56,10 @@ if ! systemctl start irangate-wireguard.service; then
     echo "WireGuard start failed; state retained for diagnosis, no auto-enable" >&2; exit 1
 fi
 systemctl is-active --quiet irangate-pg-usage-tick.timer
-systemctl start irangate-pg-usage-tick.service
+if ! systemctl start irangate-pg-usage-tick.service; then
+    systemctl stop irangate-wireguard.service || true
+    echo "Accounting failed after activation; managed WireGuard stopped" >&2; exit 1
+fi
 "$TOOL" status | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s.get("running") is True; print("WIREGUARD_RUNTIME_PASS")'
 systemctl enable irangate-wireguard.service
 "$TOOL" status
