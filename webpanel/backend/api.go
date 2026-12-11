@@ -111,13 +111,17 @@ func validateJWTSecret(secret string) error {
 		return fmt.Errorf("JWT_SECRET must be a unique cryptographically random secret of at least 32 bytes")
 	}
 	distinct := make(map[byte]bool)
-	for i := 0; i < len(secret); i++ { distinct[secret[i]] = true }
-	if len(distinct) < 8 { return fmt.Errorf("JWT_SECRET has insufficient diversity") }
+	for i := 0; i < len(secret); i++ {
+		distinct[secret[i]] = true
+	}
+	if len(distinct) < 8 {
+		return fmt.Errorf("JWT_SECRET has insufficient diversity")
+	}
 	return nil
 }
 
 func validateAdminPassword(username, password string) error {
-	if len(password) < 12 || len(password) > 72 || strings.EqualFold(username,password) {
+	if len(password) < 12 || len(password) > 72 || strings.EqualFold(username, password) {
 		return fmt.Errorf("admin password must be unique and contain 12–72 bytes")
 	}
 	switch strings.ToLower(password) {
@@ -131,7 +135,9 @@ func panelCORSOrigins(raw string) ([]string, error) {
 	var origins []string
 	for _, value := range strings.Split(raw, ",") {
 		value = strings.TrimSpace(value)
-		if value == "" { continue }
+		if value == "" {
+			continue
+		}
 		u, err := url.Parse(value)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.Contains(value, "*") {
@@ -149,7 +155,9 @@ func syncAdminCredentialsFromEnv() error {
 	)
 
 	password := os.Getenv("WEBPANEL_ADMIN_PASS")
-	if err := validateAdminPassword(username, password); err != nil { return err }
+	if err := validateAdminPassword(username, password); err != nil {
+		return err
+	}
 
 	emailFromEnv := strings.TrimSpace(
 		os.Getenv("WEBPANEL_ADMIN_EMAIL"),
@@ -268,7 +276,9 @@ func initDatabases() error {
 	if _, err := os.Stat(AdminDBPath); os.IsNotExist(err) {
 		initialUser := readEnvOrDefault("WEBPANEL_ADMIN_USER", "admin")
 		initialPass := os.Getenv("WEBPANEL_ADMIN_PASS")
-		if err := validateAdminPassword(initialUser, initialPass); err != nil { return err }
+		if err := validateAdminPassword(initialUser, initialPass); err != nil {
+			return err
+		}
 		initialEmail := readEnvOrDefault("WEBPANEL_ADMIN_EMAIL", "admin@irangate.local")
 		passwordHash := hashPassword(initialPass)
 		admin := Admin{
@@ -344,6 +354,7 @@ func generateToken(username string) (string, time.Time, error) {
 	tokenString, err := token.SignedString([]byte(JWTSecret))
 	return tokenString, expirationTime, err
 }
+
 const panelJWTMaxBytes = 4096
 
 func parsePanelJWT(raw string) (*Claims, error) {
@@ -815,7 +826,7 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		Nodes                []string `json:"nodes,omitempty"`
 		OpenVPNPortLocations []string `json:"openvpn_port_locations,omitempty"`
 		WireGuardEnabled     bool     `json:"wireguard_enabled,omitempty"`
-		WireGuardLocations []string `json:"wireguard_locations,omitempty"`
+		WireGuardLocations   []string `json:"wireguard_locations,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		sendError(w, "Invalid request body", http.StatusBadRequest)
@@ -995,9 +1006,10 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		"openvpn_port_locations": selectedPortLocationIDs,
 		"ikev2":                  ikev2Result,
 		"wireguard_enabled":      req.WireGuardEnabled || len(req.WireGuardLocations) > 0,
-		"wireguard_locations": req.WireGuardLocations,
+		"wireguard_locations":    req.WireGuardLocations,
 	})
 }
+
 var clientRetirementNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.@+-]{1,128}$`)
 
 func runClientRetirementCommand(action, name string) ([]byte, error) {
@@ -1894,7 +1906,10 @@ func changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Incorrect old password", http.StatusUnauthorized)
 		return
 	}
-	if err := validateAdminPassword(admin.Username, req.NewPassword); err != nil { sendError(w, err.Error(), http.StatusBadRequest); return }
+	if err := validateAdminPassword(admin.Username, req.NewPassword); err != nil {
+		sendError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	admin.PasswordHash = hashPassword(req.NewPassword)
 	data, err = json.MarshalIndent(admin, "", "  ")
 	if err != nil {
@@ -4148,10 +4163,10 @@ func subscriptionPageHandler(w http.ResponseWriter, r *http.Request) {
 		"SubscriptionURL":       subURL,
 		"IKEv2":                 ikev2Cfg,
 		"IKEv2DownloadURL":      ikev2DownloadURL,
-		"WireGuardAllowed":       wireGuardSelected(clientData),
-		"WireGuardPrimary": wireGuardPrimarySelected(clientData),
-		"WireGuardLocations": subscriptionWireGuardLocations(clientData, token, downloadCacheVersion),
-		"WireGuardDownloadURL":   "/sub/" + template.URLQueryEscaper(token) + "/wireguard.conf?v=" + downloadCacheVersion,
+		"WireGuardAllowed":      wireGuardSelected(clientData),
+		"WireGuardPrimary":      wireGuardPrimarySelected(clientData),
+		"WireGuardLocations":    subscriptionWireGuardLocations(clientData, token, downloadCacheVersion),
+		"WireGuardDownloadURL":  "/sub/" + template.URLQueryEscaper(token) + "/wireguard.conf?v=" + downloadCacheVersion,
 	}
 
 	tpl := template.Must(template.New("sub").Parse(`<!doctype html>
@@ -4604,8 +4619,12 @@ func subscriptionNodeDownloadHandler(w http.ResponseWriter, r *http.Request) {
 func main() {
 	if backupCommandMode() && os.Args[1] != "--sync-admin-from-env" {
 		result, err := backupCLI(os.Args[1:])
-		if err != nil { log.Fatal(err) }
-		if result != "" { fmt.Println(result) }
+		if err != nil {
+			log.Fatal(err)
+		}
+		if result != "" {
+			fmt.Println(result)
+		}
 		return
 	}
 	if len(os.Args) > 1 &&
@@ -4629,10 +4648,14 @@ func main() {
 		return
 	}
 
-	if err := validateJWTSecret(JWTSecret); err != nil { log.Fatal(err) }
+	if err := validateJWTSecret(JWTSecret); err != nil {
+		log.Fatal(err)
+	}
 	startBackupWorkspaceCleanup()
 	origins, err := panelCORSOrigins(os.Getenv("WEBPANEL_CORS_ORIGINS"))
-	if err != nil { log.Fatal(err) }
+	if err != nil {
+		log.Fatal(err)
+	}
 	if err := initDatabases(); err != nil {
 		log.Fatal("Failed to initialize databases:", err)
 	}
