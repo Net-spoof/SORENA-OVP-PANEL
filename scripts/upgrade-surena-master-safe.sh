@@ -225,6 +225,7 @@ flock -n 9 || die "Concurrent upgrade detected"
 runtime_baseline || die "Configured WireGuard/accounting/database unhealthy; repair and verify before upgrade (no code changed)"
 if (( LEGACY )); then
     (( TICK_TIMER_WAS_ACTIVE )) || die "Legacy accounting timer must be active"
+    [[ -f /etc/systemd/system/irangate-pg-usage-tick.service && ! -L /etc/systemd/system/irangate-pg-usage-tick.service ]] || die "Legacy accounting unit layout requires manual audit"
     for cmd in ssh unshare mount wg; do command -v "$cmd" >/dev/null || die "Missing legacy upgrade prerequisite $cmd"; done
     log "Legacy apply requires offsite SSH storage and an independently rehearsed restore"
     for unit in irangate-pg-sync-clients irangate-pg-enforcer irangate-node-usage-sync irangate-ikev2-stats; do
@@ -274,10 +275,10 @@ rollback_code() {
         cp -a "$BACK/frontend" "$FRONT" || return 1
     fi
     for file in "$BACK"/bin/*; do
-        if [[ -e "$file" ]]; then cp -a "$file" "/usr/local/bin/$(basename "$file")" || return 1; fi
+        if [[ -e "$file" || -L "$file" ]]; then cp -a --remove-destination "$file" "/usr/local/bin/$(basename "$file")" || return 1; fi
     done
     for file in "$BACK"/sbin/*; do
-        if [[ -e "$file" ]]; then cp -a "$file" "/usr/local/sbin/$(basename "$file")" || return 1; fi
+        if [[ -e "$file" || -L "$file" ]]; then cp -a --remove-destination "$file" "/usr/local/sbin/$(basename "$file")" || return 1; fi
     done
     # Remove only newly introduced files that did not exist before the upgrade.
     if [[ -f "$BACK/absent-code.txt" ]]; then
@@ -347,6 +348,20 @@ check_web_access "$SRC/scripts/check-master-web-access.py" preflight || die "Uns
 if (( LEGACY )); then
     python3 -I "$SRC/scripts/legacy-master-guard.py" capture > "$WORK/legacy-wg.json"
     bash -n "$SRC/scripts/legacy-master-offsite-backup.sh"
+    # Exercise the new read-only OpenVPN parser against the old live status
+    # without publishing or altering accounting files.
+    python3 -I - "$SRC/deploy/master/scripts" <<'PY_LEGACY_STATUS'
+import importlib.util,sys
+from pathlib import Path
+directory=Path(sys.argv[1]);sys.path.insert(0,str(directory))
+spec=importlib.util.spec_from_file_location("legacy_snapshot_probe",directory/"irangate-local-status-snapshot.py")
+module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+rows=module.read_status_files()
+payload,rejected,origin=module.choose_snapshot(rows)
+if rejected or len(payload["sessions"])<len(rows):
+    raise SystemExit("Legacy local OpenVPN sessions cannot be identified safely by the new collector")
+print("LEGACY_OPENVPN_STATUS_PROBE", "PASS" if payload["sessions"] else "NO_ACTIVE_SESSION_NOT_PROOF")
+PY_LEGACY_STATUS
     log "LEGACY_WIREGUARD_BASELINE_CAPTURED (no configuration changed)"
 fi
 python3 "$SRC/scripts/test-master-upgrade-safety.py"
@@ -410,7 +425,7 @@ for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
 log "Backup and database export: $BACK"
-for f in irangate-webpanel irangate ovp-panel irangate-routing \
+for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
          irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \

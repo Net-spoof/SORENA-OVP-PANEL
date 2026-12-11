@@ -44,6 +44,7 @@ on:
       - 'scripts/test-master-upgrade-safety.py'
       - 'scripts/legacy-master-guard.py'
       - 'scripts/legacy-master-offsite-backup.sh'
+      - 'scripts/test-legacy-master-rehearsal.sh'
       - 'scripts/apply-panel-extras.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -91,6 +92,7 @@ on:
       - 'scripts/test-master-upgrade-safety.py'
       - 'scripts/legacy-master-guard.py'
       - 'scripts/legacy-master-offsite-backup.sh'
+      - 'scripts/test-legacy-master-rehearsal.sh'
       - 'scripts/apply-panel-extras.sh'
       - 'deploy/master/systemd/irangate-pg-usage-tick.service'
       - '.github/workflows/traffic-session-accounting.yml'
@@ -112,6 +114,7 @@ jobs:
           python3 scripts/test-logrotate-access.py
           python3 scripts/test-master-upgrade-safety.py
           bash -n scripts/legacy-master-offsite-backup.sh
+          bash -n scripts/test-legacy-master-rehearsal.sh
           python3 -m py_compile scripts/repair-local-web-access.py
       - name: IKEv2 credential integrity and backup guard
         run: |

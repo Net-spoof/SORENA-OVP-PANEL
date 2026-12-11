@@ -929,7 +929,10 @@ def main():
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if action in ("setup", "check-setup"):
+            if len(values) != 2:
+                raise ValueError("Host and UDP port required")
             host, port = validate_host(values[0]), int(values[1])
+            database_eligibility()  # actual DB query before creating any state
             if not 1 <= port <= 65535 or port in (500, 4500):
                 raise ValueError("Invalid or reserved UDP port")
             if STATE.exists():

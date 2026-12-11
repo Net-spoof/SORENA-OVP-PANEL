@@ -48,6 +48,9 @@ done
 [[ -s /etc/irangate-db.env ]] || { echo "Master DB not configured" >&2; exit 1; }
 grep -q 'WIREGUARD_TOOL' /usr/local/bin/irangate-pg-usage-tick.py || { echo "WireGuard-aware usage tick required; upgrade panel first" >&2; exit 1; }
 systemctl is-active --quiet irangate-pg-usage-tick.timer || { echo "Accounting timer inactive; refusing unmetered tunnel" >&2; exit 1; }
+legacy_snapshot="$(mktemp /run/surena-legacy-wg.XXXXXXXX)"
+trap 'rm -f -- "$legacy_snapshot"' EXIT
+python3 -I "$ROOT/scripts/legacy-master-guard.py" capture > "$legacy_snapshot"
 "$TOOL" check-setup "$HOST" "$PORT"
 # Ensure accounting can commit before creating state or touching the network.
 systemctl start irangate-pg-usage-tick.service
@@ -61,5 +64,8 @@ if ! systemctl start irangate-pg-usage-tick.service; then
     echo "Accounting failed after activation; managed WireGuard stopped" >&2; exit 1
 fi
 "$TOOL" status | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s.get("running") is True; print("WIREGUARD_RUNTIME_PASS")'
+if ! python3 -I "$ROOT/scripts/legacy-master-guard.py" check < "$legacy_snapshot"; then
+    echo "Legacy WireGuard changed unexpectedly; managed listener requires operator review" >&2; exit 1
+fi
 systemctl enable irangate-wireguard.service
 "$TOOL" status
