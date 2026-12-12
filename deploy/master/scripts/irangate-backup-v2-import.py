@@ -2815,6 +2815,7 @@ def restore_final_accounting_spool(root):
         path=target/name
         os.chown(path,0,0);path.chmod(0o600)
     (target/"done").mkdir(mode=0o711,exist_ok=True)
+    (target/"done").chmod(0o711)
 
 
 def restore_wireguard_routing_data(root):
@@ -2900,6 +2901,12 @@ def restore_from_archive_root(
     result = post_restore_check()
     result.update(connection_result)
     result.update(port_location_result)
+    # A legacy archive lacks the proof required for V7. Preserve its
+    # accounting baseline and make the required maintenance visible.
+    result["openvpn_final_accounting_restored"] = (Path("/var/lib/surena-openvpn-accounting")/"enabled").is_file()
+    if not result["openvpn_final_accounting_restored"]:
+        result["openvpn_final_accounting_warning"] = "maintenance-activation-required"
+        log("OPENVPN_V7_MAINTENANCE_REQUIRED: legacy archive; reconcile accounting and activate in an idle maintenance window")
 
     return result
 

@@ -112,3 +112,22 @@ gate=s.split('# Explicit fault injection on the dedicated modern lab only.',1)[1
 for guard_text in ('SURENA_STAGING_ROLLBACK_REHEARSAL','$(hostname)" == jsjss','-z "$PANEL_DOMAIN"','SURENA_CONFIRM_LOCAL_ONLY','cmp -s "$marker" /etc/machine-id','0:600','STAGING_FAULT=1'):
     assert guard_text in gate
 print("HOURLY_MIGRATION_UPGRADE_ORDER_AND_LAB_ROLLBACK_GATE=PASS")
+
+# Verify strict management idle proof and idempotent activation planning.
+v7=load("enable-openvpn-final-accounting")
+empty="TITLE\tOpenVPN 2.5\nHEADER\tCLIENT_LIST\tCommon Name\tReal Address\nEND\n"
+assert v7.verified_idle_response(empty)
+for invalid in ("", "ENTER PASSWORD:", empty.replace("END\n",""),
+                empty.replace("END","CLIENT_LIST\talice\t192.0.2.1:1234\nEND")):
+    assert not v7.verified_idle_response(invalid)
+with tempfile.TemporaryDirectory() as tmp:
+    v7.ROOT=Path(tmp)
+    conf=v7.ROOT/"server.conf"
+    status=v7.ROOT/"openvpn-status.log"
+    conf.write_text(f"status {status}\nmanagement 127.0.0.1 7505\nuser nobody\ngroup nogroup\n")
+    configured,key,path=v7.plan(conf)
+    assert key=="management:7505" and path==str(status)
+    conf.write_text(configured)
+    assert v7.plan(conf)[0]==configured
+assert "OPENVPN_V7_MAINTENANCE_REQUIRED" in s
+print("OPENVPN_V7_IDLE_AND_IDEMPOTENCE_REGRESSION=PASS")

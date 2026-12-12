@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit staging activation. Restarts supported local OpenVPN instances."""
+"""Explicit maintenance activation. Restarts only changed, verified idle listeners."""
 import argparse
 import grp
 import json
@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 from datetime import datetime
@@ -51,6 +52,7 @@ def plan(conf):
     if not 1<=port<=65535: raise RuntimeError("Invalid management port")
     original=one("client-connect")
     disconnect=one("client-disconnect")
+    existing_connect=list(original)
     if original and len(original)==1 and original[0].startswith(HOOK+" connect "):
         original=[shlex.split(original[0])[-1]]
     if len(original)>1 or (original and original[0]!="-" and (not original[0].startswith("/etc/openvpn/") or not Path(original[0]).is_file())):
@@ -58,9 +60,40 @@ def plan(conf):
     if disconnect and disconnect!=[f"{HOOK} disconnect {path}"]:
         raise RuntimeError(f"Existing custom disconnect hook requires manual integration: {conf}")
     guard=original[0] if original else "-"
+    connect=f"{HOOK} connect {path} {guard}"
+    close=f"{HOOK} disconnect {path}"
+    # A previous activation must not cause another restart just because
+    # whitespace differs. Preserve an already correct configuration exactly.
+    if (existing_connect==[connect] and disconnect==[close]
+            and one("status-version")==["3"] and one("script-security")==["2"]):
+        return content,f"management:{port}",str(path)
     lines=[line for line,fields in parsed if not fields or fields[0] not in ("client-connect","client-disconnect","status-version","script-security")]
-    lines += ["","status-version 3","script-security 2",f'client-connect "{HOOK} connect {path} {guard}"',f'client-disconnect "{HOOK} disconnect {path}"',""]
+    lines += ["","status-version 3","script-security 2",f'client-connect "{connect}"',f'client-disconnect "{close}"',""]
     return "\n".join(lines),f"management:{port}",str(path)
+
+def verified_idle_response(text):
+    # A timeout, authentication prompt, incomplete or malformed status
+    # must never be treated as an empty listener.
+    rows=text.splitlines()
+    return (any(row.startswith("HEADER\tCLIENT_LIST\t") for row in rows)
+            and any(row=="END" for row in rows)
+            and not any(row.startswith("CLIENT_LIST\t") for row in rows))
+
+def require_idle(port):
+    with socket.create_connection(("127.0.0.1",port),timeout=5) as conn:
+        conn.settimeout(5)
+        conn.sendall(b"status 3\n")
+        data=b""
+        while len(data)<4*1024*1024:
+            chunk=conn.recv(65536)
+            if not chunk:
+                break
+            data+=chunk
+            if b"\nEND\r\n" in data or b"\nEND\n" in data:
+                break
+    if not verified_idle_response(data.decode("utf-8",errors="replace")):
+        raise RuntimeError(f"Management port {port}: active sessions or unverified status; activation refused")
+
 
 def replace_file(path,content):
     fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".surena-accounting-")
@@ -95,8 +128,13 @@ def main():
     if not args.apply:
         print("Preflight only; no changes made")
         return
-    backup=Path("/root")/("surena-openvpn-accounting-"+datetime.now().strftime("%Y%m%d-%H%M%S"))
-    backup.mkdir(mode=0o700)
+    # Check every changed listener before any mutation, not just DB presence.
+    # This is an idle check, not an admission lock: operators must arrange a
+    # maintenance window without new connections for a populated installation.
+    for unit,conf,new in plans:
+        if new!=conf.read_text():
+            require_idle(int(plan(conf)[1].split(":")[1]))
+    backup=Path(tempfile.mkdtemp(prefix="surena-openvpn-accounting-",dir="/root"))
     for _,conf,_ in plans: shutil.copy2(conf,backup/conf.name)
     SPOOL.mkdir(mode=0o750,exist_ok=True)
     gid=grp.getgrnam("nogroup").gr_gid
@@ -114,12 +152,14 @@ def main():
         replace_file(SPOOL/"listener-map.json",json.dumps(mapping))
         for unit,conf,new in plans:
             if new==conf.read_text(): continue
+            require_idle(int(plan(conf)[1].split(":")[1]))
             changed.append((unit,conf))
             run("systemctl","stop",unit)
             replace_file(conf,new)
             run("systemctl","start",unit)
             run("systemctl","is-active","--quiet",unit)
         (SPOOL/"enabled").touch(mode=0o600)
+        print("OPENVPN_V7_ACTIVATION=PASS")
     except BaseException:
         for unit,conf in reversed(changed):
             subprocess.run(["systemctl","stop",unit],check=False)

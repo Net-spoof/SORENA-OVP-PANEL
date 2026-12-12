@@ -642,3 +642,8 @@ log "SUCCESS: SURENA Master code updated to $REV"
 log "Rollback data retained: $BACK"
 log "Existing quotas and usage were NOT reset."
 log "Inactive traffic timers were intentionally NOT auto-enabled; reconcile accounting first."
+if [[ -f /var/lib/surena-openvpn-accounting/enabled ]]; then
+    log "OPENVPN_V7_MARKER_PRESENT: existing final accounting configuration preserved"
+else
+    log "OPENVPN_V7_MAINTENANCE_REQUIRED: after reconciling accounting markers, run python3 -I /opt/surena-releases/$REV/scripts/enable-openvpn-final-accounting.py --apply in an idle maintenance window"
+fi
