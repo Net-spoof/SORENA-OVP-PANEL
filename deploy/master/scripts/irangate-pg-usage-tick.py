@@ -943,10 +943,14 @@ with conn.cursor() as cur:
         ) ON COMMIT DROP""")
         execute_values(cur,"INSERT INTO pg_temp.surena_tick_deltas(name,rx,tx,total) VALUES %s",
                        [(n,*v) for n,v in sorted(deltas.items())],page_size=500)
+        # Legacy trigger functions ignore this opt-in and keep raw audit.
+        # The migration changes only routine monotonic accounting writes.
+        cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
         cur.execute("""UPDATE traffic_totals t SET rx_bytes=t.rx_bytes+v.rx,
             tx_bytes=t.tx_bytes+v.tx,total_bytes=t.total_bytes+v.total,
             updated_at=now() FROM pg_temp.surena_tick_deltas v
             WHERE t.client_name=v.name""")
+        cur.execute("SET LOCAL surena.audit_mode = 'raw'")
     if last_seen_by_name:
         execute_values(cur,"""UPDATE clients c SET last_seen=GREATEST(c.last_seen,v.seen),updated_at=now() FROM (VALUES %s) AS v(name,seen) WHERE c.client_name=v.name AND c.block_reason IS DISTINCT FROM 'deleted'""",
                        sorted(last_seen_by_name.items()),template="(%s,%s::timestamptz)",page_size=500)

@@ -201,6 +201,51 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
     print("PRESENCE_RECONCILIATION_PASS remove, restore, metadata replacement, unchanged usage")
 
+    # Apply the real additive migration to a populated legacy fixture.
+    import importlib.util
+    migration_spec=importlib.util.spec_from_file_location("hourly_audit",REPO/"scripts/migrate-hourly-audit.py")
+    migration=importlib.util.module_from_spec(migration_spec)
+    migration_spec.loader.exec_module(migration)
+    raw_before=query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        assert migration.migrate(cur)=="ENABLED"
+        assert migration.migrate(cur)=="ALREADY_ENABLED"
+    assert query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")==raw_before
+    # Verify a reset in the middle of an hour is still detailed, while
+    # positive accounting deltas remain exact. Roll back the fixture.
+    db=psycopg2.connect(dsn)
+    try:
+        with db.cursor() as cur:
+            cur.execute("INSERT INTO clients(client_name) VALUES('hourly-audit-fixture')")
+            cur.execute("INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes) VALUES('hourly-audit-fixture',60,40,100)")
+            for rx,tx in [(5,7),(2,3)]:
+                cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
+                cur.execute("UPDATE traffic_totals SET rx_bytes=rx_bytes+%s,tx_bytes=tx_bytes+%s,total_bytes=total_bytes+%s WHERE client_name='hourly-audit-fixture'",(rx,tx,rx+tx))
+            cur.execute("SET LOCAL surena.audit_mode = 'raw'")
+            cur.execute("UPDATE traffic_totals SET rx_bytes=0,tx_bytes=0,total_bytes=0 WHERE client_name='hourly-audit-fixture'")
+            cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
+            cur.execute("UPDATE traffic_totals SET rx_bytes=4,tx_bytes=1,total_bytes=5 WHERE client_name='hourly-audit-fixture'")
+            cur.execute("SET LOCAL surena.audit_mode = 'raw'")
+            cur.execute("UPDATE traffic_totals SET rx_bytes=6,tx_bytes=1,total_bytes=7 WHERE client_name='hourly-audit-fixture'")
+            cur.execute("SELECT hourly_event_count,hourly_rx_delta,hourly_tx_delta,delta_total,old_total,new_total FROM traffic_totals_audit WHERE client_name='hourly-audit-fixture' AND hourly_bucket IS NOT NULL")
+            assert cur.fetchall()==[(3,11,11,22,None,None)]
+            cur.execute("SELECT old_total,new_total,delta_total FROM traffic_totals_audit WHERE client_name='hourly-audit-fixture' AND hourly_bucket IS NULL ORDER BY id")
+            assert cur.fetchall()==[(117,0,-117),(5,7,2)]
+    finally:
+        db.rollback()
+        db.close()
+    assert query("SELECT count(*) FROM traffic_totals_audit WHERE client_name='hourly-audit-fixture'")==[(0,)]
+    # Real tick with the migrated trigger, followed by a duplicate snapshot.
+    changed=[node_row(row["name"],150) for row in rows]
+    write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    apply()
+    apply()
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*150,)]
+    assert query("SELECT count(*),sum(hourly_event_count),sum(delta_total) FROM traffic_totals_audit WHERE client_name LIKE 'load-%' AND hourly_bucket IS NOT NULL")==[(n,n,n*25)]
+    assert query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit WHERE hourly_bucket IS NULL ORDER BY id")==raw_before
+    print("HOURLY_AUDIT_MIGRATION_PASS raw history preserved; reset/correction detailed; transactional rollup and replay exact")
+
+
     # Optional sustained synthetic workload. Keep CI's normal regression fast.
     # No production database, services or client inventory are used.
     soak_cycles=int(os.environ.get("SURENA_SOAK_CYCLES","0"))
@@ -214,8 +259,10 @@ with tempfile.TemporaryDirectory() as tmp:
         replay_times=[]
         cycle_times=[]
         missed=0
-        amount=125
-        baseline_audit=query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        amount=150
+        baseline_audit=query("SELECT COALESCE(sum(COALESCE(hourly_event_count,1)),0) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        baseline_audit_rows=query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        baseline_audit_delta=query("SELECT sum(delta_total) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
         audit_size_before=query("SELECT pg_total_relation_size('traffic_totals_audit')")[0][0]
         db_size_before=query("SELECT pg_database_size(current_database())")[0][0]
         expected_events=0
@@ -239,7 +286,10 @@ with tempfile.TemporaryDirectory() as tmp:
             assert size-db_size_before < 1024**3, "Disposable soak database growth exceeded 1 GiB"
             if cycle<soak_cycles:
                 time.sleep(max(0,period-(time.monotonic()-started)))
-        assert query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")==[(baseline_audit+expected_events,)]
+        assert query("SELECT sum(COALESCE(hourly_event_count,1)),sum(delta_total) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")==[(baseline_audit+expected_events,baseline_audit_delta+expected_events*25)]
+        new_physical_rows=query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]-baseline_audit_rows
+        assert new_physical_rows<=n*2,"More than two new UTC hourly buckets in a <=20 minute soak"
+        print(f"SOAK_HOURLY_AUDIT_PASS logical_events={expected_events} new_physical_rows={new_physical_rows}")
         audit_growth=query("SELECT pg_total_relation_size('traffic_totals_audit')")[0][0]-audit_size_before
         def timing_summary(label,values):
             if values:
@@ -248,7 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
         timing_summary("SOAK_CHANGED",changed_times)
         timing_summary("SOAK_REPLAY",replay_times)
         timing_summary("SOAK_CYCLE_TIME",cycle_times)
-        print(f"SOAK_AUDIT_GROWTH bytes={audit_growth} new_records={expected_events}")
+        print(f"SOAK_AUDIT_GROWTH bytes={audit_growth} new_records={new_physical_rows} logical_events={expected_events}")
         print(f"SOAK_CHILD_MAX_RSS_KIB={resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}")
         print(f"SOAK_CORRECTNESS_PASS cycles={soak_cycles} missed_10s_deadlines={missed}",flush=True)
         assert missed==0,"Accounting/verification cycle exceeded its 10-second budget"
