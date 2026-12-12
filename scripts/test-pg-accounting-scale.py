@@ -36,7 +36,16 @@ with tempfile.TemporaryDirectory() as tmp:
     tick=root/"tick.py"; tick.write_text(code)
     spool=root/"journal";spool.mkdir()
     for sub in ("starts","finals"): (spool/sub).mkdir()
-    (root/"irangate_local_snapshot.py").write_text((SCRIPTS/"irangate_local_snapshot.py").read_text().replace("/var/lib/surena-openvpn-accounting",str(spool)))
+    # The monitor subprocess must read the fixture journal, not the
+    # installed production hook or its root-owned journal.
+    monitor=root/"irangate-openvpn-accounting-hook.py"
+    monitor.write_text((SCRIPTS/monitor.name).read_text().replace(
+        "/var/lib/surena-openvpn-accounting",str(spool)))
+    monitor.chmod(0o700)
+    (root/"irangate_local_snapshot.py").write_text(
+        (SCRIPTS/"irangate_local_snapshot.py").read_text()
+        .replace("/var/lib/surena-openvpn-accounting",str(spool))
+        .replace("/usr/local/bin/irangate-openvpn-accounting-hook.py",str(monitor)))
     wg=root/"wg"; wg.write_text("#!/bin/sh\nexit 0\n"); wg.chmod(0o700)
     stamp=datetime.now(timezone.utc).isoformat()
     def account(name):
@@ -56,8 +65,15 @@ with tempfile.TemporaryDirectory() as tmp:
         (traffic/"ikev2_current_stats.json").write_text(json.dumps(ike))
     def apply():
         start=time.monotonic()
-        subprocess.run([sys.executable,str(tick),"--apply"],env=dict(os.environ,PYTHONPATH=str(SCRIPTS)),check=True,timeout=120)
-        return time.monotonic()-start
+        result=subprocess.run([sys.executable,str(tick),"--apply"],env=dict(os.environ,PYTHONPATH=str(SCRIPTS)),
+                              capture_output=True,text=True,timeout=120)
+        elapsed=time.monotonic()-start
+        print(result.stdout,end="")
+        if result.stderr:
+            print(result.stderr,file=sys.stderr,end="")
+        result.check_returncode()
+        assert "SURENA_OPENVPN_QUARANTINE_MONITOR_FAILED" not in result.stdout
+        return elapsed
     def query(sql,args=()):
         with psycopg2.connect(dsn) as db:
             with db.cursor() as cur:
@@ -142,16 +158,256 @@ with tempfile.TemporaryDirectory() as tmp:
     apply()
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("long",))==[(180,)]
     print("OPENVPN_FINAL_POSTGRES_PASS short, live/final delta, stale presence, replay")
-    # 3,000 synthetic accounts, two remote sessions each, plus mixed protocols.
+    # Synthetic accounts, two remote sessions each, plus mixed protocols.
+    n=int(os.environ.get("SURENA_SCALE_USERS","3000"))
+    assert 1 <= n <= 20000
     rows=[]
-    for i in range(3000):
+    for i in range(n):
         name=f"load-{i:04d}";account(name);rows.append(node_row(name,100))
     write_snapshots(rows+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
     elapsed=apply()
-    assert query("SELECT count(*),sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(3000,300000)]
-    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(6000,)]
+    assert query("SELECT count(*),sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n,n*100)]
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
     replay=apply()
-    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(300000,)]
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*100,)]
+    # All active users gain traffic simultaneously. Replay must not bill twice.
+    changed=[node_row(row["name"],125) for row in rows]
+    write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    delta_elapsed=apply()
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
+    apply()
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
+    print(f"ALL_USERS_DELTA_PASS users={n} elapsed={delta_elapsed:.3f}s")
+    audit_count, audit_max, audit_delta = query(
+        "SELECT count(*),max(length(query_text)),sum(delta_total) FROM traffic_totals_audit "
+        "WHERE client_name LIKE 'load-%' AND delta_total=25"
+    )[0]
+    assert audit_count==n and audit_delta==n*25 and audit_max<512
+    print(f"COMPACT_AUDIT_PASS records={audit_count} max_query_chars={audit_max}")
+
+    # An authoritative remote snapshot must remove exactly the missing
+    # presence key and replace metadata even when a session id is retained.
+    reduced=[dict(row) for row in changed]
+    replacement=dict(reduced[0]["node_sessions"][0],connected_since="2026-01-01T00:00:00+00:00")
+    reduced[0]["node_sessions"]=[replacement]
+    write_snapshots(reduced+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2-1,)]
+    assert query("SELECT session_fingerprint,connected_since FROM active_sessions WHERE source_id='remote1' AND client_name='load-0000'")==[(
+        replacement["session_id"],datetime.fromisoformat(replacement["connected_since"]))]
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
+    write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
+    print("PRESENCE_RECONCILIATION_PASS remove, restore, metadata replacement, unchanged usage")
+
+    # Apply the real additive migration to a populated legacy fixture.
+    import importlib.util
+    migration_spec=importlib.util.spec_from_file_location("hourly_audit",REPO/"scripts/migrate-hourly-audit.py")
+    migration=importlib.util.module_from_spec(migration_spec)
+    migration_spec.loader.exec_module(migration)
+    # Optional real pg_dump / pg_restore rehearsal. Only the disposable
+    # loopback test database is ever passed to the actual backup helpers.
+    backup_rehearsal=os.environ.get("SURENA_BACKUP_ROUNDTRIP","0")=="1"
+    if backup_rehearsal:
+        from unittest.mock import patch
+        from psycopg2.extensions import parse_dsn
+        cfg=parse_dsn(dsn)
+        assert cfg["dbname"]=="surena_test" and cfg["host"]=="127.0.0.1"
+        assert set(cfg)<= {"dbname","host","port","user","password"}
+        settings={"IRANGATE_DB_NAME":cfg["dbname"],"IRANGATE_DB_HOST":cfg["host"],
+                  "IRANGATE_DB_PORT":cfg.get("port","5432"),"IRANGATE_DB_USER":cfg["user"],
+                  "IRANGATE_DB_PASSWORD":cfg["password"]}
+        def load_backup_module(name):
+            spec=importlib.util.spec_from_file_location(name,SCRIPTS/name)
+            module=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        backup_export=load_backup_module("irangate-backup-v2-export.py")
+        backup_import=load_backup_module("irangate-backup-v2-import.py")
+        essential_tables=("clients","traffic_totals","traffic_sources","quota_blocks")
+        history_tables=("traffic_totals_audit","enforcement_events","active_sessions")
+        def fingerprint(tables):
+            return {table:query("SELECT count(*),md5(COALESCE(string_agg(h,',' ORDER BY h),'')) "
+                "FROM (SELECT md5(to_jsonb(t)::text) AS h FROM public."+table+" t) AS rows")[0]
+                for table in tables}
+        def dump_fixture(label,profile):
+            stage=root/label
+            stage.mkdir()
+            with patch.object(backup_export,"read_env_file",return_value=settings),patch.dict(os.environ,{"IRANGATE_BACKUP_PROFILE":profile}):
+                backup_export.run_pg_dump(stage)
+            assert backup_import.validate_pg_dump(stage)>0
+            return stage
+        def restore_fixture(stage):
+            with patch.object(backup_import,"db_settings",return_value=settings):
+                backup_import.restore_postgres(stage)
+        def activate_restored_fixture():
+            with patch.object(backup_import,"db_settings",return_value=settings):
+                return backup_import.migrate_restored_hourly_audit()
+        legacy_fingerprint=fingerprint(essential_tables+history_tables)
+        legacy_dump=dump_fixture("legacy-full","full")
+    raw_before=query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        assert migration.migrate(cur)=="ENABLED"
+        assert migration.migrate(cur)=="ALREADY_ENABLED"
+    assert query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")==raw_before
+    # Verify a reset in the middle of an hour is still detailed, while
+    # positive accounting deltas remain exact. Roll back the fixture.
+    db=psycopg2.connect(dsn)
+    try:
+        with db.cursor() as cur:
+            cur.execute("INSERT INTO clients(client_name) VALUES('hourly-audit-fixture')")
+            cur.execute("INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes) VALUES('hourly-audit-fixture',60,40,100)")
+            for rx,tx in [(5,7),(2,3)]:
+                cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
+                cur.execute("UPDATE traffic_totals SET rx_bytes=rx_bytes+%s,tx_bytes=tx_bytes+%s,total_bytes=total_bytes+%s WHERE client_name='hourly-audit-fixture'",(rx,tx,rx+tx))
+            cur.execute("SET LOCAL surena.audit_mode = 'raw'")
+            cur.execute("UPDATE traffic_totals SET rx_bytes=0,tx_bytes=0,total_bytes=0 WHERE client_name='hourly-audit-fixture'")
+            cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
+            cur.execute("UPDATE traffic_totals SET rx_bytes=4,tx_bytes=1,total_bytes=5 WHERE client_name='hourly-audit-fixture'")
+            cur.execute("SET LOCAL surena.audit_mode = 'raw'")
+            cur.execute("UPDATE traffic_totals SET rx_bytes=6,tx_bytes=1,total_bytes=7 WHERE client_name='hourly-audit-fixture'")
+            cur.execute("SELECT hourly_event_count,hourly_rx_delta,hourly_tx_delta,delta_total,old_total,new_total FROM traffic_totals_audit WHERE client_name='hourly-audit-fixture' AND hourly_bucket IS NOT NULL")
+            assert cur.fetchall()==[(3,11,11,22,None,None)]
+            cur.execute("SELECT old_total,new_total,delta_total FROM traffic_totals_audit WHERE client_name='hourly-audit-fixture' AND hourly_bucket IS NULL ORDER BY id")
+            assert cur.fetchall()==[(117,0,-117),(5,7,2)]
+    finally:
+        db.rollback()
+        db.close()
+    assert query("SELECT count(*) FROM traffic_totals_audit WHERE client_name='hourly-audit-fixture'")==[(0,)]
+    # Real tick with the migrated trigger, followed by a duplicate snapshot.
+    changed=[node_row(row["name"],150) for row in rows]
+    write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    apply()
+    apply()
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*150,)]
+    assert query("SELECT count(*),sum(hourly_event_count),sum(delta_total) FROM traffic_totals_audit WHERE client_name LIKE 'load-%' AND hourly_bucket IS NOT NULL")==[(n,n,n*25)]
+    assert query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit WHERE hourly_bucket IS NULL ORDER BY id")==raw_before
+    print("HOURLY_AUDIT_MIGRATION_PASS raw history preserved; reset/correction detailed; transactional rollup and replay exact")
+
+
+    # Optional sustained synthetic workload. Keep CI's normal regression fast.
+    # No production database, services or client inventory are used.
+    soak_cycles=int(os.environ.get("SURENA_SOAK_CYCLES","0"))
+    assert 0 <= soak_cycles <= 120
+    if soak_cycles:
+        import math
+        import resource
+        import statistics
+        period=10.0
+        changed_times=[]
+        replay_times=[]
+        cycle_times=[]
+        missed=0
+        amount=150
+        baseline_audit=query("SELECT COALESCE(sum(COALESCE(hourly_event_count,1)),0) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        baseline_audit_rows=query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        baseline_audit_delta=query("SELECT sum(delta_total) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        audit_size_before=query("SELECT pg_total_relation_size('traffic_totals_audit')")[0][0]
+        db_size_before=query("SELECT pg_database_size(current_database())")[0][0]
+        expected_events=0
+        for cycle in range(1,soak_cycles+1):
+            started=time.monotonic()
+            # Five changing snapshots followed by one identical counter replay.
+            if cycle % 6:
+                amount+=25
+                expected_events+=n
+                changed=[node_row(row["name"],amount) for row in rows]
+            write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+            duration=apply()
+            (changed_times if cycle % 6 else replay_times).append(duration)
+            assert query("SELECT count(*),sum(total_bytes),min(total_bytes),max(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n,n*amount,amount,amount)]
+            assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
+            elapsed_cycle=time.monotonic()-started
+            cycle_times.append(elapsed_cycle)
+            missed+=int(elapsed_cycle>period)
+            size=query("SELECT pg_database_size(current_database())")[0][0]
+            print(f"SOAK_CYCLE={cycle} tick_seconds={duration:.3f} cycle_seconds={elapsed_cycle:.3f} db_bytes={size}",flush=True)
+            assert size-db_size_before < 1024**3, "Disposable soak database growth exceeded 1 GiB"
+            if cycle<soak_cycles:
+                time.sleep(max(0,period-(time.monotonic()-started)))
+        assert query("SELECT sum(COALESCE(hourly_event_count,1)),sum(delta_total) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")==[(baseline_audit+expected_events,baseline_audit_delta+expected_events*25)]
+        new_physical_rows=query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]-baseline_audit_rows
+        assert new_physical_rows<=n*2,"More than two new UTC hourly buckets in a <=20 minute soak"
+        print(f"SOAK_HOURLY_AUDIT_PASS logical_events={expected_events} new_physical_rows={new_physical_rows}")
+        audit_growth=query("SELECT pg_total_relation_size('traffic_totals_audit')")[0][0]-audit_size_before
+        def timing_summary(label,values):
+            if values:
+                ordered=sorted(values)
+                print(f"{label} median={statistics.median(values):.3f}s p95={ordered[math.ceil(0.95*len(values))-1]:.3f}s max={max(values):.3f}s")
+        timing_summary("SOAK_CHANGED",changed_times)
+        timing_summary("SOAK_REPLAY",replay_times)
+        timing_summary("SOAK_CYCLE_TIME",cycle_times)
+        print(f"SOAK_AUDIT_GROWTH bytes={audit_growth} new_records={new_physical_rows} logical_events={expected_events}")
+        print(f"SOAK_CHILD_MAX_RSS_KIB={resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}")
+        print(f"SOAK_CORRECTNESS_PASS cycles={soak_cycles} missed_10s_deadlines={missed}",flush=True)
+        assert missed==0,"Accounting/verification cycle exceeded its 10-second budget"
+
+
+    # Run production metadata sync against the disposable DB, with only
+    # the canonical API boundary mocked. Include a retired name and a new user.
+    from unittest.mock import patch
+    metadata_names=[r[0] for r in query("SELECT client_name FROM clients WHERE block_reason IS DISTINCT FROM 'deleted' ORDER BY client_name")]
+    account("sync-new")
+    records=[dict(name=name,traffic_limit_bytes=0,connection_limit=1,expires_at=None)
+             for name in metadata_names+["victim","sync-new"]]
+    # Keep the no-violation fixture valid even after long soak runs.
+    fixture_used=query("SELECT total_bytes FROM traffic_totals WHERE client_name='load-0000'")[0][0]
+    fixture_quota=max(1234,fixture_used+1000)
+    records[metadata_names.index("load-0000")]["traffic_limit_bytes"]=fixture_quota
+    before=query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")
+    with patch.object(sync,"api_clients",return_value=records), patch.object(sync,"build_local_api_token",return_value="test"):
+        started=time.monotonic()
+        sync.main(apply=True)
+        print(f"METADATA_BATCH_PASS users={len(records)} elapsed={time.monotonic()-started:.3f}s")
+        sync.main(apply=True)
+    assert query("SELECT traffic_limit_bytes FROM clients WHERE client_name='load-0000'")==[(fixture_quota,)]
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='sync-new'")==[(0,)]
+    assert query("SELECT block_reason FROM clients WHERE client_name='victim'")==[("deleted",)]
+    assert query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")==before
+
+    # Exercise the real guarded enforcer with PostgreSQL and no canonical
+    # API configured. No actions are necessary when all limits allow usage.
+    enforcer=root/"enforcer.py"
+    enforcer.write_text((SCRIPTS/"irangate-pg-enforcer.py").read_text()
+        .replace("/opt/irangate",str(root))
+        .replace("/etc/irangate-db.env",str(root/"db.env"))
+        .replace("/etc/irangate/webpanel.env",str(root/"absent-webpanel.env"))
+        .replace("/etc/openvpn/blocked-clients",str(root/"blocked-clients")))
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        cur.execute("UPDATE clients SET max_connections=10 WHERE block_reason IS DISTINCT FROM 'deleted'")
+    try:
+        started=time.monotonic()
+        result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
+                              capture_output=True,text=True,timeout=120)
+        assert result.returncode==0,result.stdout+"\n"+result.stderr
+        assert "guarded_panel_inventory = NOT_REQUIRED" in result.stdout,result.stdout
+        assert "events_now = 0" in result.stdout
+        print(f"ENFORCER_IDLE_PASS elapsed={time.monotonic()-started:.3f}s")
+        # A real violation MUST require the API, fail closed when unavailable,
+        # and leave database policy unchanged.
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET max_connections=1 WHERE client_name='load-0000'")
+        result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
+                              capture_output=True,text=True,timeout=120)
+        assert result.returncode != 0 and "absent-webpanel.env" in result.stderr,result.stdout+result.stderr
+        assert query("SELECT max_connections,is_blocked FROM clients WHERE client_name='load-0000'")==[(1,False)]
+        print("ENFORCER_API_FAIL_CLOSED_PASS")
+        # A quota violation must also load the canonical API, even when
+        # there is no connection-limit violation. Never change live policy.
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET max_connections=10,traffic_limit_bytes=1 WHERE client_name='load-0000'")
+        result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
+                              capture_output=True,text=True,timeout=120)
+        assert result.returncode != 0 and "absent-webpanel.env" in result.stderr,result.stdout+result.stderr
+        assert query("SELECT traffic_limit_bytes,is_blocked FROM clients WHERE client_name='load-0000'")==[(1,False)]
+        print("ENFORCER_QUOTA_API_FAIL_CLOSED_PASS")
+    finally:
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET traffic_limit_bytes=%s WHERE client_name='load-0000'",(fixture_quota,))
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET max_connections=1 WHERE block_reason IS DISTINCT FROM 'deleted'")
+
     # Execute the actual production ranking SQL over every ordered pair of
     # protocol/listener sources; no privileged VPN services are required.
     import ast
@@ -217,8 +473,41 @@ with tempfile.TemporaryDirectory() as tmp:
             assert cur.fetchone()==prior
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='long'")==[(0,)]
     print("RESET_BLOCK_PRESERVATION_PASS")
+    if backup_rehearsal:
+        full_fingerprint=fingerprint(essential_tables+history_tables)
+        full_dump=dump_fixture("hourly-full","full")
+        compact_dump=dump_fixture("hourly-compact","compact")
+        restore_fixture(compact_dump)
+        assert fingerprint(essential_tables)=={t:full_fingerprint[t] for t in essential_tables}
+        assert all(v[0]==0 for v in fingerprint(history_tables).values())
+        assert activate_restored_fixture()=="ALREADY_ENABLED"
+        print("HOURLY_COMPACT_RESTORE_PASS essential state exact; historical data intentionally omitted")
+        restore_fixture(legacy_dump)
+        assert fingerprint(essential_tables+history_tables)==legacy_fingerprint
+        assert query("SELECT to_regclass('public.surena_hourly_audit_uidx')") == [(None,)]
+        legacy_raw=query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")
+        assert activate_restored_fixture()=="ENABLED"
+        assert activate_restored_fixture()=="ALREADY_ENABLED"
+        assert fingerprint(essential_tables)=={t:legacy_fingerprint[t] for t in essential_tables}
+        assert query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")==legacy_raw
+        print("LEGACY_BACKUP_REMIGRATION_PASS automatic restore helper; prior usage and audit preserved")
+        restore_fixture(full_dump)
+        assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        assert activate_restored_fixture()=="ALREADY_ENABLED"
+        assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        # An old code writer does not opt in to hourly rollups. It must
+        # remain usable after a code-only rollback. Roll back this fixture
+        # transaction so the full-backup fingerprint stays exact.
+        with psycopg2.connect(dsn) as db,db.cursor() as cur:
+            cur.execute("UPDATE traffic_totals SET rx_bytes=rx_bytes+1,total_bytes=total_bytes+1 WHERE client_name='load-0000'")
+            cur.execute("SELECT hourly_bucket,delta_total FROM traffic_totals_audit WHERE client_name='load-0000' ORDER BY id DESC LIMIT 1")
+            assert cur.fetchone()==(None,1)
+            db.rollback()
+        assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        print("LEGACY_WRITER_AFTER_MIGRATION_PASS")
+        print("HOURLY_FULL_RESTORE_PASS essential state and complete audit history exact")
     print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
-    print(f"POSTGRES_INTEGRATION_PASS 3000 accounts / 6000 node sessions: first={elapsed:.2f}s replay={replay:.2f}s")
+    print(f"POSTGRES_INTEGRATION_PASS {n} accounts / {n*2} node sessions: first={elapsed:.2f}s replay={replay:.2f}s")
 
 # Actual PostgreSQL continuity guard, using only this disposable database.
 import importlib.util as _importlib

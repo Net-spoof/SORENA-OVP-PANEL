@@ -1549,6 +1549,7 @@ install_master_postgres_stack() {
     local db_name="irangate"
     local db_user="irangate"
     local db_password=""
+    local fresh_schema=0
 
     if [[ ! -d "$deploy_dir" ]]; then
         log_error "Master deploy directory not found: $deploy_dir"
@@ -1663,6 +1664,7 @@ EOF
             -U "$db_user" \
             -d "$db_name" \
             -f "$deploy_dir/postgres/schema.sql"
+        fresh_schema=1
     else
         log_info "PostgreSQL schema already exists; skipping initial schema import"
     fi
@@ -1674,6 +1676,14 @@ EOF
             "$script" \
             "/usr/local/bin/$(basename "$script")"
     done
+
+    # Existing populated installations must use the backup-verified upgrader.
+    # A fresh schema contains no history, so migration is safe before timers.
+    if (( fresh_schema )); then
+        python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply || return 1
+    else
+        log_info "Existing schema retained; use safe code upgrade for hourly audit activation"
+    fi
 
     log_info "Installing Backup v2 command runtimes..."
 

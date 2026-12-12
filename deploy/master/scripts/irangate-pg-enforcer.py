@@ -687,9 +687,44 @@ def guard_metadata(name, db_limit, db_expiry, live_clients):
     return True, "OK"
 
 
+class LazyPanelClients:
+    """One validated canonical API snapshot, only if a guard needs it.
+
+    A failed load propagates before a guarded runtime action; never substitute
+    an empty inventory or a stale snapshot. A new process starts a new cache.
+    """
+    def __init__(self, loader):
+        self._loader = loader
+        self._clients = None
+
+    @property
+    def loaded(self):
+        return self._clients is not None
+
+    def get(self, name, default=None):
+        if self._clients is None:
+            self._clients = self._loader()
+        return self._clients.get(name, default)
+
+
 def guard_enforcer_self_test():
     now = datetime.now(timezone.utc)
     live = {"a": {"traffic_limit_bytes": 100, "expires_at": now.isoformat()}}
+    calls = []
+    lazy = LazyPanelClients(lambda: (calls.append(True), live)[1])
+    assert not lazy.loaded and not calls
+    assert guard_metadata("a", 100, now, lazy) == (True, "OK")
+    assert guard_metadata("missing", 100, now, lazy)[0] is False
+    assert lazy.loaded and len(calls) == 1
+    def unavailable():
+        raise RuntimeError("canonical API unavailable")
+    failed = LazyPanelClients(unavailable)
+    try:
+        guard_metadata("a", 100, now, failed)
+    except RuntimeError:
+        assert not failed.loaded
+    else:
+        raise AssertionError("guard accepted a failed canonical API load")
     assert guard_metadata("a", 100, now, live) == (True, "OK")
     assert guard_metadata("a", 99, now, live)[0] is False
     assert guard_metadata("missing", 100, now, live)[0] is False
@@ -804,7 +839,7 @@ mode = ("GUARDED-APPLY" if args.guarded_apply else
         "GUARDED-DRY-RUN" if args.guarded_dry_run else
         "APPLY" if args.apply else "DRY-RUN")
 print("mode =", mode)
-panel_clients = load_live_panel_clients() if guarded else {}
+panel_clients = LazyPanelClients(load_live_panel_clients) if guarded else {}
 max_guarded_actions = guarded_budget(os.environ.get('SURENA_ENFORCER_ACTION_BUDGET','12'))
 applied_guarded_actions = 0
 guarded_eligible_blocks = 0
@@ -843,6 +878,10 @@ with conn.cursor() as cur:
         print(f"{action} name={name} reason={reason} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
 
         if guarded and not is_blocked:
+            if applied_guarded_actions >= max_guarded_actions:
+                print("GUARDED_DEFER_BLOCK", name, "PER_RUN_LIMIT")
+                guarded_skipped += 1
+                continue
             cur.execute("SELECT is_enabled FROM clients WHERE client_name=%s", (name,))
             enabled_row = cur.fetchone()
             if not enabled_row or not enabled_row[0]:
@@ -857,10 +896,6 @@ with conn.cursor() as cur:
             # of allowing connected clients to use expired/over-quota plans.
             if not allowed:
                 print("GUARDED_SKIP_BLOCK", name, why)
-                guarded_skipped += 1
-                continue
-            if applied_guarded_actions >= max_guarded_actions:
-                print("GUARDED_DEFER_BLOCK", name, "PER_RUN_LIMIT")
                 guarded_skipped += 1
                 continue
             guarded_eligible_blocks += 1
@@ -939,15 +974,16 @@ with conn.cursor() as cur:
         print(f"WOULD_UNBLOCK name={name} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
 
         if guarded:
-            allowed, why = guard_metadata(name, limitb, expire_at, panel_clients)
-            if allowed:
-                allowed, why = guard_quota_unblock(block_reason, quota_reason)
-            if not allowed:
-                print("GUARDED_SKIP_UNBLOCK", name, why)
-                guarded_skipped += 1
-                continue
             if applied_guarded_actions >= max_guarded_actions:
                 print("GUARDED_DEFER_UNBLOCK", name, "PER_RUN_LIMIT")
+                guarded_skipped += 1
+                continue
+            # A manual/non-quota block can be rejected without an API call.
+            allowed, why = guard_quota_unblock(block_reason, quota_reason)
+            if allowed:
+                allowed, why = guard_metadata(name, limitb, expire_at, panel_clients)
+            if not allowed:
+                print("GUARDED_SKIP_UNBLOCK", name, why)
                 guarded_skipped += 1
                 continue
             guarded_eligible_unblocks += 1
@@ -1153,6 +1189,9 @@ with conn.cursor() as cur:
         print(f"WOULD_KILL_OLD_SESSIONS name={name} active={active_conn} limit={max_conn} extra={extra} sessions={sessions}")
 
         if guarded:
+            if applied_connection_actions >= max_guarded_actions:
+                print("GUARDED_SKIP_CONNECTION_KILL", name, "ACTION_LIMIT")
+                continue
             cur.execute("SELECT traffic_limit_bytes, expire_at FROM clients WHERE client_name=%s",(name,))
             limits = cur.fetchone()
             verified = limits and guard_metadata(name,limits[0],limits[1],panel_clients)[0]
@@ -1265,6 +1304,7 @@ print("blocked_now =", blocked_now)
 print("unblocked_now =", unblocked_now)
 print("events_now =", events_now)
 if guarded:
+    print("guarded_panel_inventory =", "LOADED" if panel_clients.loaded else "NOT_REQUIRED")
     print("guarded_eligible_blocks =", guarded_eligible_blocks)
     print("guarded_eligible_unblocks =", guarded_eligible_unblocks)
     print("guarded_skipped =", guarded_skipped)

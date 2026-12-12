@@ -9,6 +9,7 @@ import ipaddress
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -2022,6 +2023,23 @@ def restore_postgres(
         )
 
 
+def migrate_restored_hourly_audit() -> str:
+    """Migrate the restored destination only; never modify the safety archive."""
+    import psycopg2
+    path = Path(__file__).resolve().with_name("irangate-pg-hourly-audit.py")
+    spec = importlib.util.spec_from_file_location("surena_hourly_audit", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    db = db_settings()
+    with psycopg2.connect(host=db["IRANGATE_DB_HOST"], port=db["IRANGATE_DB_PORT"],
+                          dbname=db["IRANGATE_DB_NAME"], user=db["IRANGATE_DB_USER"],
+                          password=db["IRANGATE_DB_PASSWORD"], connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            status = migration.migrate(cur)
+    log("HOURLY_AUDIT_MIGRATION_" + status)
+    return status
+
+
 def remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink(
@@ -2845,11 +2863,17 @@ def activate_restored_wireguard(root, start=True, state_path=Path("/etc/irangate
 def restore_from_archive_root(
     root: Path,
     node_connection_overrides: list[dict] | None = None,
+    *,
+    activate_hourly_audit: bool = True,
 ) -> dict:
 
     restore_postgres(
         root
     )
+    # Pipeline is quiesced and the encrypted safety backup is validated.
+    # On rollback restore the original schema exactly, not a new migration.
+    if activate_hourly_audit:
+        migrate_restored_hourly_audit()
 
     restore_filesystem(
         root
@@ -3034,7 +3058,7 @@ def perform_restore(
                         if is_active(wg_unit):
                             subprocess.run(["systemctl","stop",wg_unit],check=True)
                         restore_from_archive_root(
-                            rollback_root
+                            rollback_root, activate_hourly_audit=False
                         )
                         activate_restored_wireguard(rollback_root,start=wg_active)
 
