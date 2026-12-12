@@ -52,7 +52,7 @@ signal.signal(signal.SIGTERM,stop_signal)
 for cmd in ("ip","wg","openvpn","ping","swanctl","unshare","mount","systemctl","iptables"):
     if not shutil.which(cmd):
         raise SystemExit("NOT_RUN: required local client binary missing: "+cmd)
-charon=next((str(p) for p in (Path("/usr/lib/ipsec/charon"),Path("/usr/sbin/charon-systemd"),Path("/usr/lib/ipsec/charon-systemd")) if p.is_file()),None)
+charon=next((str(p) for p in (Path("/usr/sbin/charon-systemd"),Path("/usr/lib/ipsec/charon-systemd"),Path("/usr/lib/ipsec/charon")) if p.is_file()),None)
 if charon is None:
     raise SystemExit("NOT_RUN: independent strongSwan client daemon unavailable")
 ca=Path("/etc/swanctl/x509ca/irangate-ca-cert.pem")
@@ -192,9 +192,33 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         except RuntimeError:
             diagnostics(kind)
             raise
-        # Send bounded real data through the tunnel; never modify counters.
-        ping(kind,count=80,interval=".02",size=1200,limit=10)
-        wait(kind.upper()+"_USAGE_AND_SINGLE_SESSION",lambda:state()[1]>prior and one_source(source),seconds=110)
+        # Separate connection priority from actual billable traffic.
+        wait(kind.upper()+"_SINGLE_SESSION",lambda:one_source(source),seconds=110)
+        def source_bytes():
+            return query("""SELECT COALESCE(sum(total_bytes),0)
+                FROM traffic_sources WHERE client_name=%s
+                AND (source_id=%s OR source_id LIKE %s)""",(name,source,source+"@%"))[0][0]
+        before=state()[1]
+        source_before=source_bytes()
+        args=["ping","-n","-q","-c","160","-i",".025","-W","1","-s","1200"]
+        if kind=="ike" and "ikevip" in nets:
+            args+=["-I",nets["ikevip"]]
+        sent=nsrun(kind,*args,target,required=False,timeout=15)
+        received=re.search(r"(\d+) (?:packets )?received",sent.stdout)
+        if not received or int(received.group(1))<100:
+            diagnostics(kind)
+            raise RuntimeError(kind+" traffic burst delivered fewer than 100 replies")
+        def accounted():
+            return state()[1]-before>=65536 and source_bytes()-source_before>=65536 and one_source(source)
+        try:
+            wait(kind.upper()+"_USAGE_AND_SINGLE_SESSION",accounted,seconds=110)
+        except RuntimeError:
+            print("PROTOCOL_USAGE_DIAGNOSTIC",kind,"total_delta",state()[1]-before,
+                  "source_delta",source_bytes()-source_before,flush=True)
+            diagnostics(kind)
+            raise
+        print("PROTOCOL_USAGE_DELTA",kind,"total",state()[1]-before,
+              "source",source_bytes()-source_before,"replies",int(received.group(1)),flush=True)
         if old is not None:
             if ping(old):
                 raise RuntimeError("older tunnel still passes traffic: "+old)
@@ -357,9 +381,14 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         shutil.copyfile(ca,ike_dir/"x509ca"/ca.name)
         uri="unix://"+str(work/"qa-vici.sock")
         strong=work/"strongswan.conf"
-        strong.write_text("charon {\n load_modular = yes\n plugins {\n include /etc/strongswan.d/charon/*.conf\n vici {\n socket = "+uri+"\n }\n }\n}\ncharon-systemd : charon {\n}\n")
+        daemon_log=work/"charon-daemon.log"
+        # Capture diagnostics even when journald is inaccessible in private /run.
+        strong.write_text("charon {\n load_modular = yes\n filelog {\n qa {\n path = "+str(daemon_log)+
+            "\n default = 1\n flush_line = yes\n }\n }\n plugins {\n include /etc/strongswan.d/charon/*.conf\n vici {\n socket = "+uri+
+            "\n }\n resolve {\n load = no\n }\n }\n}\ncharon-systemd : charon {\n}\n")
         env=dict(os.environ,STRONGSWAN_CONF=str(strong),SWANCTL_DIR=str(ike_dir))
-        env.pop("NOTIFY_SOCKET",None)
+        for key in ("NOTIFY_SOCKET","LISTEN_PID","LISTEN_FDS","LISTEN_FDNAMES","WATCHDOG_PID","WATCHDOG_USEC","INVOCATION_ID"):
+            env.pop(key,None)
         conf=ike_dir/"swanctl.conf"
         conf.write_text(f"""connections {{
  qa {{
@@ -397,18 +426,47 @@ secrets {{
         # resolve the protected selector; verify a negotiated SA separately.
         nsrun("ike","ip","route","add",target+"/32","via",nets["ike"][1])
         p=launch("ike","charon",["unshare","--mount","--propagation","private",
-            "sh","-ec",'mount -t tmpfs -o mode=0755 tmpfs /run; exec "$1"',"sh",charon],env=env)
+            "sh","-ec",'mount -t tmpfs -o mode=0755 tmpfs /run; echo QA_PRIVATE_RUN_MOUNTED; exec "$1"',"sh",charon],env=env)
+        print("IKEV2_CLIENT_DAEMON",Path(charon).name,flush=True)
+        def ike_diagnostics():
+            logs=[]
+            for item in (work/"charon.log",daemon_log):
+                if item.is_file():
+                    logs.append(item.read_text(errors="replace")[-65536:])
+            log="\n".join(logs)
+            categories={
+                "MOUNT":r"mount:|unshare:|permission denied",
+                "PRIVATE_RUN":r"QA_PRIVATE_RUN_MOUNTED",
+                "PID":r"already running|pid file",
+                "CONFIG":r"syntax error|parse error|parsing.*failed|invalid configuration",
+                "PLUGIN":r"critical plugin feature|plugin.*failed|failed to load|unmet dependency",
+                "SOCKET":r"address already in use|unable to bind|failed to bind|opening socket|socket.*failed",
+                "KERNEL":r"kernel-netlink.*failed|netlink.*failed|operation not permitted",
+                "STARTUP":r"Starting IKE charon daemon|Starting charon-systemd",
+                "AUTH":r"AUTHENTICATION_FAILED|authentication.*failed|no trusted.*public key",
+            }
+            print("IKEV2_DAEMON_EXIT_CODE",p.poll(),flush=True)
+            print("IKEV2_DIAGNOSTIC",",".join(k for k,v in categories.items() if re.search(v,log,re.I)) or "UNKNOWN",flush=True)
+            destination=Path("/root")/("surena-qa-"+suffix+"-ikev2.log")
+            fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,"w") as out:
+                out.write(log)
+            print("IKEV2_PRIVATE_DIAGNOSTIC_LOG",str(destination),flush=True)
         def swan(*args,**kw):
             return nsrun("ike","swanctl",*args,"--uri",uri,env=env,**kw)
         def vici_ready():
             if p.poll() is not None:
                 raise RuntimeError("independent IKEv2 daemon exited")
             return swan("--list-sas",required=False).returncode==0
-        wait("IKEV2_PRIVATE_DAEMON",vici_ready,25)
-        swan("--load-all","--noprompt","--file",str(conf),timeout=45)
         def ike_start(required=True):
             return swan("--initiate","--child","qa-child",timeout=55,required=required)
-        ike_start()
+        try:
+            wait("IKEV2_PRIVATE_DAEMON",vici_ready,35)
+            swan("--load-all","--noprompt","--file",str(conf),timeout=45)
+            ike_start()
+        except (RuntimeError,subprocess.TimeoutExpired):
+            ike_diagnostics()
+            raise
         addresses=json.loads(nsrun("ike","ip","-j","-4","addr","show").stdout)
         vip=[x["local"] for item in addresses for x in item.get("addr_info",[])
              if x.get("scope")=="global" and x["local"]!=nets["ike"][2]]
