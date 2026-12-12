@@ -201,6 +201,59 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
     print("PRESENCE_RECONCILIATION_PASS remove, restore, metadata replacement, unchanged usage")
 
+    # Optional sustained synthetic workload. Keep CI's normal regression fast.
+    # No production database, services or client inventory are used.
+    soak_cycles=int(os.environ.get("SURENA_SOAK_CYCLES","0"))
+    assert 0 <= soak_cycles <= 120
+    if soak_cycles:
+        import math
+        import resource
+        import statistics
+        period=10.0
+        changed_times=[]
+        replay_times=[]
+        cycle_times=[]
+        missed=0
+        amount=125
+        baseline_audit=query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")[0][0]
+        audit_size_before=query("SELECT pg_total_relation_size('traffic_totals_audit')")[0][0]
+        db_size_before=query("SELECT pg_database_size(current_database())")[0][0]
+        expected_events=0
+        for cycle in range(1,soak_cycles+1):
+            started=time.monotonic()
+            # Five changing snapshots followed by one identical counter replay.
+            if cycle % 6:
+                amount+=25
+                expected_events+=n
+                changed=[node_row(row["name"],amount) for row in rows]
+            write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+            duration=apply()
+            (changed_times if cycle % 6 else replay_times).append(duration)
+            assert query("SELECT count(*),sum(total_bytes),min(total_bytes),max(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n,n*amount,amount,amount)]
+            assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
+            elapsed_cycle=time.monotonic()-started
+            cycle_times.append(elapsed_cycle)
+            missed+=int(elapsed_cycle>period)
+            size=query("SELECT pg_database_size(current_database())")[0][0]
+            print(f"SOAK_CYCLE={cycle} tick_seconds={duration:.3f} cycle_seconds={elapsed_cycle:.3f} db_bytes={size}",flush=True)
+            assert size-db_size_before < 1024**3, "Disposable soak database growth exceeded 1 GiB"
+            if cycle<soak_cycles:
+                time.sleep(max(0,period-(time.monotonic()-started)))
+        assert query("SELECT count(*) FROM traffic_totals_audit WHERE client_name LIKE 'load-%'")==[(baseline_audit+expected_events,)]
+        audit_growth=query("SELECT pg_total_relation_size('traffic_totals_audit')")[0][0]-audit_size_before
+        def timing_summary(label,values):
+            if values:
+                ordered=sorted(values)
+                print(f"{label} median={statistics.median(values):.3f}s p95={ordered[math.ceil(0.95*len(values))-1]:.3f}s max={max(values):.3f}s")
+        timing_summary("SOAK_CHANGED",changed_times)
+        timing_summary("SOAK_REPLAY",replay_times)
+        timing_summary("SOAK_CYCLE_TIME",cycle_times)
+        print(f"SOAK_AUDIT_GROWTH bytes={audit_growth} new_records={expected_events}")
+        print(f"SOAK_CHILD_MAX_RSS_KIB={resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}")
+        print(f"SOAK_CORRECTNESS_PASS cycles={soak_cycles} missed_10s_deadlines={missed}",flush=True)
+        assert missed==0,"Accounting/verification cycle exceeded its 10-second budget"
+
+
     # Run production metadata sync against the disposable DB, with only
     # the canonical API boundary mocked. Include a retired name and a new user.
     from unittest.mock import patch
