@@ -238,6 +238,14 @@ if (( LEGACY )); then
         STAGING_FAULT="${SURENA_STAGING_FAIL_AFTER_CODE:-0}"
     fi
 fi
+# Explicit fault injection on the dedicated modern lab only. An accidental
+# fault flag on any other modern server must stop before making changes.
+if (( ! LEGACY )) && [[ "${SURENA_STAGING_FAIL_AFTER_CODE:-0}" == 1 ]]; then
+    marker=/etc/surena-isolated-test
+    [[ "$MODE" == --apply && "${SURENA_STAGING_ROLLBACK_REHEARSAL:-0}" == 1 && "$(hostname)" == jsjss && -z "$PANEL_DOMAIN" && "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || die "Modern rollback fault injection requires explicit isolated local lab apply"
+    [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u:%a' "$marker")" == 0:600 ]] && cmp -s "$marker" /etc/machine-id || die "Modern rollback fault injection requires machine-bound root-owned lab marker"
+    STAGING_FAULT=1
+fi
 run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
