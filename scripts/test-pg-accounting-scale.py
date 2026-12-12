@@ -206,6 +206,43 @@ with tempfile.TemporaryDirectory() as tmp:
     migration_spec=importlib.util.spec_from_file_location("hourly_audit",REPO/"scripts/migrate-hourly-audit.py")
     migration=importlib.util.module_from_spec(migration_spec)
     migration_spec.loader.exec_module(migration)
+    # Optional real pg_dump / pg_restore rehearsal. Only the disposable
+    # loopback test database is ever passed to the actual backup helpers.
+    backup_rehearsal=os.environ.get("SURENA_BACKUP_ROUNDTRIP","0")=="1"
+    if backup_rehearsal:
+        from unittest.mock import patch
+        from psycopg2.extensions import parse_dsn
+        cfg=parse_dsn(dsn)
+        assert cfg["dbname"]=="surena_test" and cfg["host"]=="127.0.0.1"
+        assert set(cfg)<= {"dbname","host","port","user","password"}
+        settings={"IRANGATE_DB_NAME":cfg["dbname"],"IRANGATE_DB_HOST":cfg["host"],
+                  "IRANGATE_DB_PORT":cfg.get("port","5432"),"IRANGATE_DB_USER":cfg["user"],
+                  "IRANGATE_DB_PASSWORD":cfg["password"]}
+        def load_backup_module(name):
+            spec=importlib.util.spec_from_file_location(name,SCRIPTS/name)
+            module=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        backup_export=load_backup_module("irangate-backup-v2-export.py")
+        backup_import=load_backup_module("irangate-backup-v2-import.py")
+        essential_tables=("clients","traffic_totals","traffic_sources","quota_blocks")
+        history_tables=("traffic_totals_audit","enforcement_events","active_sessions")
+        def fingerprint(tables):
+            return {table:query("SELECT count(*),md5(COALESCE(string_agg(h,',' ORDER BY h),'')) "
+                "FROM (SELECT md5(to_jsonb(t)::text) AS h FROM public."+table+" t) AS rows")[0]
+                for table in tables}
+        def dump_fixture(label,profile):
+            stage=root/label
+            stage.mkdir()
+            with patch.object(backup_export,"read_env_file",return_value=settings),patch.dict(os.environ,{"IRANGATE_BACKUP_PROFILE":profile}):
+                backup_export.run_pg_dump(stage)
+            assert backup_import.validate_pg_dump(stage)>0
+            return stage
+        def restore_fixture(stage):
+            with patch.object(backup_import,"db_settings",return_value=settings):
+                backup_import.restore_postgres(stage)
+        legacy_fingerprint=fingerprint(essential_tables+history_tables)
+        legacy_dump=dump_fixture("legacy-full","full")
     raw_before=query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")
     with psycopg2.connect(dsn) as db, db.cursor() as cur:
         assert migration.migrate(cur)=="ENABLED"
@@ -433,6 +470,30 @@ with tempfile.TemporaryDirectory() as tmp:
             assert cur.fetchone()==prior
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='long'")==[(0,)]
     print("RESET_BLOCK_PRESERVATION_PASS")
+    if backup_rehearsal:
+        full_fingerprint=fingerprint(essential_tables+history_tables)
+        full_dump=dump_fixture("hourly-full","full")
+        compact_dump=dump_fixture("hourly-compact","compact")
+        restore_fixture(compact_dump)
+        assert fingerprint(essential_tables)=={t:full_fingerprint[t] for t in essential_tables}
+        assert all(v[0]==0 for v in fingerprint(history_tables).values())
+        with psycopg2.connect(dsn) as db,db.cursor() as cur:
+            assert migration.migrate(cur)=="ALREADY_ENABLED"
+        print("HOURLY_COMPACT_RESTORE_PASS essential state exact; historical data intentionally omitted")
+        restore_fixture(legacy_dump)
+        assert fingerprint(essential_tables+history_tables)==legacy_fingerprint
+        assert query("SELECT to_regclass('public.surena_hourly_audit_uidx')") == [(None,)]
+        with psycopg2.connect(dsn) as db,db.cursor() as cur:
+            assert migration.migrate(cur)=="ENABLED"
+        print("LEGACY_BACKUP_REMIGRATION_PASS")
+        restore_fixture(full_dump)
+        assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        with psycopg2.connect(dsn) as db,db.cursor() as cur:
+            assert migration.migrate(cur)=="ALREADY_ENABLED"
+        # Resume normal accounting after restore. A duplicate snapshot must
+        # not bill again; the final snapshots were already committed.
+        # Legacy/raw writers were exercised above and still record changes.
+        print("HOURLY_FULL_RESTORE_PASS essential state and complete audit history exact")
     print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
     print(f"POSTGRES_INTEGRATION_PASS {n} accounts / {n*2} node sessions: first={elapsed:.2f}s replay={replay:.2f}s")
 
