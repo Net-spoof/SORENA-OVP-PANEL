@@ -36,7 +36,16 @@ with tempfile.TemporaryDirectory() as tmp:
     tick=root/"tick.py"; tick.write_text(code)
     spool=root/"journal";spool.mkdir()
     for sub in ("starts","finals"): (spool/sub).mkdir()
-    (root/"irangate_local_snapshot.py").write_text((SCRIPTS/"irangate_local_snapshot.py").read_text().replace("/var/lib/surena-openvpn-accounting",str(spool)))
+    # The monitor subprocess must read the fixture journal, not the
+    # installed production hook or its root-owned journal.
+    monitor=root/"irangate-openvpn-accounting-hook.py"
+    monitor.write_text((SCRIPTS/monitor.name).read_text().replace(
+        "/var/lib/surena-openvpn-accounting",str(spool)))
+    monitor.chmod(0o700)
+    (root/"irangate_local_snapshot.py").write_text(
+        (SCRIPTS/"irangate_local_snapshot.py").read_text()
+        .replace("/var/lib/surena-openvpn-accounting",str(spool))
+        .replace("/usr/local/bin/irangate-openvpn-accounting-hook.py",str(monitor)))
     wg=root/"wg"; wg.write_text("#!/bin/sh\nexit 0\n"); wg.chmod(0o700)
     stamp=datetime.now(timezone.utc).isoformat()
     def account(name):
@@ -56,8 +65,15 @@ with tempfile.TemporaryDirectory() as tmp:
         (traffic/"ikev2_current_stats.json").write_text(json.dumps(ike))
     def apply():
         start=time.monotonic()
-        subprocess.run([sys.executable,str(tick),"--apply"],env=dict(os.environ,PYTHONPATH=str(SCRIPTS)),check=True,timeout=120)
-        return time.monotonic()-start
+        result=subprocess.run([sys.executable,str(tick),"--apply"],env=dict(os.environ,PYTHONPATH=str(SCRIPTS)),
+                              capture_output=True,text=True,timeout=120)
+        elapsed=time.monotonic()-start
+        print(result.stdout,end="")
+        if result.stderr:
+            print(result.stderr,file=sys.stderr,end="")
+        result.check_returncode()
+        assert "SURENA_OPENVPN_QUARANTINE_MONITOR_FAILED" not in result.stdout
+        return elapsed
     def query(sql,args=()):
         with psycopg2.connect(dsn) as db:
             with db.cursor() as cur:
@@ -203,6 +219,37 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='sync-new'")==[(0,)]
     assert query("SELECT block_reason FROM clients WHERE client_name='victim'")==[("deleted",)]
     assert query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")==before
+
+    # Exercise the real guarded enforcer with PostgreSQL and no canonical
+    # API configured. No actions are necessary when all limits allow usage.
+    enforcer=root/"enforcer.py"
+    enforcer.write_text((SCRIPTS/"irangate-pg-enforcer.py").read_text()
+        .replace("/opt/irangate",str(root))
+        .replace("/etc/irangate-db.env",str(root/"db.env"))
+        .replace("/etc/irangate/webpanel.env",str(root/"absent-webpanel.env"))
+        .replace("/etc/openvpn/blocked-clients",str(root/"blocked-clients")))
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        cur.execute("UPDATE clients SET max_connections=10 WHERE block_reason IS DISTINCT FROM 'deleted'")
+    try:
+        started=time.monotonic()
+        result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
+                              capture_output=True,text=True,timeout=120)
+        result.check_returncode()
+        assert "guarded_panel_inventory = NOT_REQUIRED" in result.stdout,result.stdout
+        assert "events_now = 0" in result.stdout
+        print(f"ENFORCER_IDLE_PASS elapsed={time.monotonic()-started:.3f}s")
+        # A real violation MUST require the API, fail closed when unavailable,
+        # and leave database policy unchanged.
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET max_connections=1 WHERE client_name='load-0000'")
+        result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
+                              capture_output=True,text=True,timeout=120)
+        assert result.returncode != 0 and "absent-webpanel.env" in result.stderr,result.stdout+result.stderr
+        assert query("SELECT max_connections,is_blocked FROM clients WHERE client_name='load-0000'")==[(1,False)]
+        print("ENFORCER_API_FAIL_CLOSED_PASS")
+    finally:
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET max_connections=1 WHERE block_reason IS DISTINCT FROM 'deleted'")
 
     # Execute the actual production ranking SQL over every ordered pair of
     # protocol/listener sources; no privileged VPN services are required.
