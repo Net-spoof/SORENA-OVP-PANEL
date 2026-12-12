@@ -530,11 +530,64 @@ secrets {{
         # Cross the real account quota with bounded ICMP traffic on the
         # remaining tunnel. No synthetic SQL usage or forced block.
         print("QUOTA_TRAFFIC_START",flush=True)
-        ping("ike",count=12000,interval=".005",size=1200,limit=85)
-        wait("AGGREGATE_QUOTA_BLOCK",lambda:state()[1]>=quota and state()[3] and state()[4]=="traffic_limit",seconds=120)
+        # A long ping can outlive its expected packet interval after the
+        # server revokes the SA. Use an iputils deadline per burst and
+        # inspect the real accounting state between bursts. A timeout is
+        # diagnostic, never evidence of a quota block.
+        def quota_blocked():
+            row=state()
+            return row is not None and row[1]>=quota and row[3] and row[4]=="traffic_limit"
+        deadline=time.monotonic()+360
+        for burst in range(1,31):
+            row=state()
+            if quota_blocked() or row[1]>=quota:
+                break
+            if row[3]:
+                raise RuntimeError("unexpected account block reason: "+str(row[4]))
+            if time.monotonic()>=deadline:
+                break
+            args=["ping","-n","-q","-c","1000","-i",".01","-w","12","-W","1",
+                  "-s","1200","-I",nets["ikevip"],target]
+            try:
+                result=nsrun("ike",*args,required=False,timeout=18)
+                received=re.search(r"(\d+) (?:packets )?received",result.stdout)
+                replies=int(received.group(1)) if received else None
+                print("QUOTA_BURST",burst,"replies",replies,"exit",result.returncode,
+                      "used",state()[1],"limit",quota,flush=True)
+            except subprocess.TimeoutExpired:
+                print("QUOTA_BURST_TIMEOUT",burst,"ACCOUNT",state(),flush=True)
+            if quota_blocked() or state()[1]>=quota:
+                break
+            # Give regular accounting and enforcement time to observe the
+            # final counters, including when a tunnel stops mid-burst.
+            time.sleep(2)
+        try:
+            wait("AGGREGATE_QUOTA_BLOCK",quota_blocked,seconds=120)
+        except RuntimeError:
+            print("QUOTA_FINAL_ACCOUNT",state(),"SOURCES",sorted(sources()),flush=True)
+            raise
+        print("QUOTA_BLOCK_ACCOUNT",state(),flush=True)
+        def all_backends_blocked():
+            rows=query("""SELECT blocked,reason,details->'block_results'
+                FROM quota_blocks WHERE client_name=%s""",(name,))
+            if not rows or rows[0][:2]!=(True,"traffic_limit"):
+                return False
+            details=rows[0][2]
+            if not isinstance(details,dict):
+                return False
+            return (details.get("local") is True
+                    and (details.get("wireguard") or {}).get("ok") is True
+                    and (details.get("ikev2") or {}).get("ok") is True)
+        wait("QUOTA_ALL_LOCAL_BACKENDS_ACK",all_backends_blocked,seconds=120)
         wait("NO_ACTIVE_SESSIONS_AFTER_QUOTA",lambda:not sources(),seconds=100)
         if ping("ike") or ping("wg"):
             raise RuntimeError("blocked account still passes traffic")
+        # A prior connection-limit kick can also stop WG traffic, so
+        # require an actual quota-block acknowledgement and peer removal.
+        public=nsrun("wg","wg","show","qa0","public-key").stdout.strip()
+        assert public and public not in run("wg","show",wg_server_iface,"peers").stdout.split()
+        assert (Path("/etc/openvpn/blocked-clients")/name).is_file()
+        print("QUOTA_LOCAL_PEER_AND_BLOCK_MARKER=PASS",flush=True)
         # Attempt actual new connections after quota block.
         halt("ovpn")
         p=start_ovpn()
@@ -544,7 +597,8 @@ secrets {{
             raise RuntimeError("blocked OpenVPN account reconnected")
         if ike_start(required=False).returncode==0:
             raise RuntimeError("blocked IKEv2 account reauthenticated")
-        print("QUOTA_RECONNECT_DENIED_ALL_THREE=PASS")
+        print("QUOTA_RECONNECT_PROBES_DENIED=PASS")
+        print("WG_RECONNECT_AFTER_SESSION_HOLD_EXPIRY=NOT_TESTED")
         audit=query("""SELECT COALESCE(sum(delta_total),0),
             COALESCE(sum(hourly_event_count),0)
             FROM traffic_totals_audit
