@@ -303,14 +303,42 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         def start_ovpn():
             halt("ovpn")
             return launch("ovpn","ovpn",["openvpn","--config",str(profile),
-                "--dev","qa0","--route-nopull","--script-security","1",
+                "--dev","qa0","--dev-type","tun","--route-nopull","--script-security","1",
                 "--connect-retry-max","1","--remap-usr1","SIGTERM"])
         p=start_ovpn()
+        def ovpn_diagnostics():
+            # Print only recognized diagnostic categories, not profile,
+            # credential material, certificate details or arbitrary logs.
+            log=(work/"ovpn.log").read_text(errors="replace")[-65536:]
+            patterns={
+                "DEVICE_TYPE":r"dev-type|cannot infer TUN/TAP|must define TUN/TAP",
+                "OPTIONS":r"Options error|Unrecognized option|missing or extra parameter",
+                "TUN":r"Cannot open TUN/TAP|ioctl TUNSETIFF|Cannot ioctl|Operation not permitted",
+                "CIPHER":r"no shared cipher|cipher negotiation|failed to negotiate cipher|unsupported cipher",
+                "TLS":r"TLS Error|TLS handshake failed|VERIFY ERROR|certificate verification failed",
+                "AUTH":r"AUTH_FAILED|authentication failed",
+                "CONNECT":r"Connection refused|Connection timed out|Network is unreachable|Connection reset|TCP/UDP: Socket",
+                "INIT":r"Initialization Sequence Completed",
+                "FATAL":r"Exiting due to fatal error",
+            }
+            print("OPENVPN_EXIT_CODE",p.poll(),flush=True)
+            print("OPENVPN_DIAGNOSTIC",",".join(k for k,v in patterns.items() if re.search(v,log,re.I)) or "UNKNOWN",flush=True)
+            # OpenVPN's recognized error lines may contain paths or
+            # credentials. Retain the complete log locally with mode 0600.
+            destination=Path("/root")/("surena-qa-"+suffix+"-openvpn.log")
+            fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,"w") as out:
+                out.write(log)
+            print("OPENVPN_PRIVATE_DIAGNOSTIC_LOG",str(destination),flush=True)
         def ov_ready():
             if p.poll() is not None:
                 raise RuntimeError("OpenVPN client exited before connection")
             return nsrun("ovpn","ip","-4","addr","show","dev","qa0",required=False).returncode==0 and "inet " in nsrun("ovpn","ip","-4","addr","show","dev","qa0",required=False).stdout
-        wait("OPENVPN_TUN_READY",ov_ready,55)
+        try:
+            wait("OPENVPN_TUN_READY",ov_ready,55)
+        except RuntimeError:
+            ovpn_diagnostics()
+            raise
         nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0")
         observe("ovpn","local",prior,"wg")
 
