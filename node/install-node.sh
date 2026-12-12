@@ -51,6 +51,7 @@ NODE_NAME=$NODE_NAME
 NODE_AGENT_PORT=$NODE_AGENT_PORT
 NODE_OPENVPN_LISTEN_PORT=$NODE_OPENVPN_LISTEN_PORT
 EOF
+  chmod 0600 "$ENV_FILE"
 }
 
 write_pki_compat() {
@@ -58,7 +59,9 @@ write_pki_compat() {
 }
 
 setup_openvpn() {
-  mkdir -p "$SERVER_DIR" "$CLIENT_DIR" "$AGENT_DIR/logs"
+  mkdir -p "$CLIENT_DIR" "$AGENT_DIR/logs"
+  # The unprivileged daemon must traverse the runtime directory to read CRLs.
+  install -d -o root -g nogroup -m 0710 "$SERVER_DIR"
 
   if [ ! -d "$EASYRSA_DIR" ]; then
     [ ! -e "$EASYRSA_DIR" ] && [ ! -L "$EASYRSA_DIR" ] || { echo "Unsafe EasyRSA path" >&2; return 1; }
@@ -96,6 +99,7 @@ setup_openvpn() {
   cp pki/ca.crt "$SERVER_DIR/ca.crt"
   cp pki/issued/server.crt "$SERVER_DIR/server.crt"
   cp pki/private/server.key "$SERVER_DIR/server.key"
+  chmod 0600 "$SERVER_DIR/server.key" "$SERVER_DIR/ta.key"
   cp pki/dh.pem "$SERVER_DIR/dh.pem"
 
   cat > "$SERVER_DIR/server.conf" <<EOF
@@ -470,13 +474,20 @@ CLIENT_TOOL_EOF
 }
 
 write_client_connect_guard() {
-  mkdir -p \
+  # Never inherit the caller umask for files needed by nobody:nogroup.
+  # The group may look up a named marker but cannot list or modify the ACL.
+  install -d -o root -g nogroup -m 0710 \
     /etc/openvpn/blocked-clients \
     /etc/openvpn/node-denied-clients
 
   cat > /etc/openvpn/irangate-client-connect.sh <<'CONNECT_GUARD_EOF'
 #!/bin/sh
 CN="$common_name"
+
+if [ ! -x /etc/openvpn/node-denied-clients ] || [ ! -x /etc/openvpn/blocked-clients ]; then
+  echo "IranGate ACL directory inaccessible; denying connection" >&2
+  exit 1
+fi
 
 if [ -z "$CN" ]; then
   exit 0
@@ -495,7 +506,8 @@ fi
 exit 0
 CONNECT_GUARD_EOF
 
-  chmod +x /etc/openvpn/irangate-client-connect.sh
+  chown root:nogroup /etc/openvpn/irangate-client-connect.sh
+  chmod 0750 /etc/openvpn/irangate-client-connect.sh
 }
 
 
@@ -1107,9 +1119,26 @@ def apply_payload(extracted: Path) -> None:
         exist_ok=True,
     )
 
+    # Archive extraction and the caller umask must not make ACLs or CRLs
+    # inaccessible to OpenVPN after its privilege drop. Do not chmod PKI trees.
+    import grp
+    gid = grp.getgrnam("nogroup").gr_gid
+    for directory in (Path("/etc/openvpn/blocked-clients"),
+                      Path("/etc/openvpn/node-denied-clients"),
+                      Path("/etc/openvpn/server")):
+        os.chown(directory, 0, gid)
+        directory.chmod(0o710)
     guard = Path("/etc/openvpn/irangate-client-connect.sh")
     if guard.is_file():
-        guard.chmod(0o755)
+        os.chown(guard, 0, gid)
+        guard.chmod(0o750)
+    for key in ("server.key", "ta.key"):
+        path = Path("/etc/openvpn/server") / key
+        if path.is_file():
+            path.chmod(0o600)
+    crl = Path("/etc/openvpn/server/crl.pem")
+    if crl.is_file():
+        crl.chmod(0o644)
 
 
 def service_active() -> bool:

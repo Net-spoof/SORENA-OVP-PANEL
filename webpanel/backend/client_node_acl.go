@@ -176,16 +176,18 @@ func nodeControlEndpoint(
 		node.PublicIP,
 	)
 
-	if host == "" {
-		parsed, err := url.Parse(
-			node.AgentURL,
-		)
-
-		if err != nil {
-			return "", err
-		}
-
-		host = parsed.Hostname()
+	// An explicitly loopback AgentURL means the management transport is a
+	// local tunnel. Never send its bearer token to the public VPN endpoint.
+	// Preserve legacy PublicIP routing for ordinary non-loopback nodes.
+	parsed, err := url.Parse(node.AgentURL)
+	if err != nil {
+		return "", err
+	}
+	agentHost := parsed.Hostname()
+	if ip := net.ParseIP(agentHost); strings.EqualFold(agentHost, "localhost") || (ip != nil && ip.IsLoopback()) {
+		host = agentHost
+	} else if host == "" {
+		host = agentHost
 	}
 
 	if host == "" {
