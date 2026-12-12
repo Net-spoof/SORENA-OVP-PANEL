@@ -182,7 +182,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install psycopg2-binary
-      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Match dump and restore client major to PostgreSQL 16 service
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Verify backup client versions
+        run: |
+          pg_dump --version | grep -E 'PostgreSQL\) 16\.'
+          pg_restore --version | grep -E 'PostgreSQL\) 16\.'
       - name: PostgreSQL mixed counters, retirement, 3000 accounts and replay
         env:
           SURENA_TEST_DSN: postgresql://testuser:testpass@127.0.0.1:5432/surena_test
