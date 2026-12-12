@@ -162,6 +162,28 @@ with tempfile.TemporaryDirectory() as tmp:
     apply()
     assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
     print(f"ALL_USERS_DELTA_PASS users={n} elapsed={delta_elapsed:.3f}s")
+    audit_count, audit_max, audit_delta = query(
+        "SELECT count(*),max(length(query_text)),sum(delta_total) FROM traffic_totals_audit "
+        "WHERE client_name LIKE 'load-%' AND delta_total=25"
+    )[0]
+    assert audit_count==n and audit_delta==n*25 and audit_max<512
+    print(f"COMPACT_AUDIT_PASS records={audit_count} max_query_chars={audit_max}")
+
+    # An authoritative remote snapshot must remove exactly the missing
+    # presence key and replace metadata even when a session id is retained.
+    reduced=[dict(row) for row in changed]
+    replacement=dict(reduced[0]["node_sessions"][0],connected_since="2026-01-01T00:00:00+00:00")
+    reduced[0]["node_sessions"]=[replacement]
+    write_snapshots(reduced+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2-1,)]
+    assert query("SELECT session_fingerprint,connected_since FROM active_sessions WHERE source_id='remote1' AND client_name='load-0000'")==[(
+        replacement["session_id"],datetime.fromisoformat(replacement["connected_since"]))]
+    assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*125,)]
+    write_snapshots(changed+[node_row("alive",110)],[local_row("alive",40)],mixed,ike)
+    apply()
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
+    print("PRESENCE_RECONCILIATION_PASS remove, restore, metadata replacement, unchanged usage")
 
     # Run production metadata sync against the disposable DB, with only
     # the canonical API boundary mocked. Include a retired name and a new user.
