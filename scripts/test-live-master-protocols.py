@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Lab-only real local-kernel VPN probe. Creates and retires one random account.
+No package installation, production route/firewall changes, or external traffic.
+An external client and remote-node probe remain separate release requirements.
+"""
+import configparser
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+import psycopg2
+
+REV="5494314cbe1d19d0af365dcf1a9925943b9540aa"
+assert os.geteuid()==0
+assert os.uname().nodename=="jsjss"
+assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
+assert Path("/opt/surena-releases/CURRENT").read_text().strip()==REV
+os.umask(0o077)
+
+def run(*args,timeout=30,env=None,required=True):
+    p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=timeout,env=env)
+    if required and p.returncode:
+        # Never echo credential/config payloads from subprocesses.
+        raise RuntimeError(f"command failed: {args[0]} (status {p.returncode})")
+    return p
+
+def wait(label,fn,seconds=100):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        if fn():
+            print(label+"=PASS",flush=True)
+            return
+        time.sleep(2)
+    raise RuntimeError(label+" did not pass within the observation window")
+
+def stop_signal(signum,frame):
+    raise KeyboardInterrupt
+
+signal.signal(signal.SIGTERM,stop_signal)
+for cmd in ("ip","wg","openvpn","ping","swanctl","unshare","mount","systemctl"):
+    if not shutil.which(cmd):
+        raise SystemExit("NOT_RUN: required local client binary missing: "+cmd)
+charon=next((str(p) for p in (Path("/usr/lib/ipsec/charon"),Path("/usr/sbin/charon-systemd"),Path("/usr/lib/ipsec/charon-systemd")) if p.is_file()),None)
+if charon is None:
+    raise SystemExit("NOT_RUN: independent strongSwan client daemon unavailable")
+ca=Path("/etc/swanctl/x509ca/irangate-ca-cert.pem")
+assert ca.is_file(),"NOT_RUN: lab IKEv2 CA unavailable"
+for unit in ("irangate-wireguard.service","irangate-pg-usage-tick.timer","irangate-pg-enforcer.timer","irangate-pg-sync-clients.timer","irangate-ikev2-stats.timer"):
+    run("systemctl","is-active","--quiet",unit)
+
+spec=importlib.util.spec_from_file_location("sync_api","/usr/local/bin/irangate-pg-sync-clients.py")
+sync=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sync)
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(method,path,data=None,raw=False):
+    headers={"Authorization":"Bearer "+sync.build_local_api_token(),"Cache-Control":"no-cache"}
+    payload=None
+    if data is not None:
+        headers["Content-Type"]="application/json"
+        payload=json.dumps(data).encode()
+    req=urllib.request.Request(sync.BASE+path,data=payload,headers=headers,method=method)
+    try:
+        with opener.open(req,timeout=120) as response:
+            result=response.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"panel {method} {path.split('/')[1]} HTTP {e.code}") from None
+    if raw:
+        return result.decode()
+    obj=json.loads(result)
+    if obj.get("success") is not True:
+        raise RuntimeError("panel API operation unsuccessful")
+    return obj.get("data")
+
+dsn=sync.DB_ENV_DATA["IRANGATE_DB_DSN"]
+def query(sql,args=()):
+    conn=psycopg2.connect(dsn,connect_timeout=5)
+    try:
+        conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            cur.execute(sql,args)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+assert query("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='traffic_totals_audit' AND column_name='hourly_bucket'")==[(1,)]
+# Do not run a mass test or disturb existing connected clients.
+assert query("SELECT count(*) FROM active_sessions WHERE last_seen>now()-interval '45 seconds'")==[(0,)],"NOT_RUN: other live sessions present"
+suffix=secrets.token_hex(4)
+name="surenaqa"+suffix
+assert not (Path("/opt/irangate/database/clients")/(name+".json")).exists()
+assert not query("SELECT 1 FROM clients WHERE client_name=%s",(name,))
+quota=20_000_000
+# Select a currently unused benchmark-only subnet. No public traffic needed.
+routes=json.loads(run("ip","-j","route","show","table","all").stdout)
+networks=[]
+for row in routes:
+    dst=row.get("dst","default")
+    if dst=="default":
+        continue
+    try:
+        networks.append(ipaddress.ip_network(dst,strict=False))
+    except ValueError:
+        pass
+base=ipaddress.ip_network("198.18.0.0/15")
+for _ in range(100):
+    subnet=ipaddress.ip_network((int(base.network_address)+16*secrets.randbelow(base.num_addresses//16),28))
+    if not any(n.version==4 and n.overlaps(subnet) for n in networks):
+        break
+else:
+    raise SystemExit("NOT_RUN: no unused lab subnet")
+target=str(subnet.network_address+14)
+namespaces=[]
+hostlinks=[]
+procs={}
+created=False
+success=False
+cleanup_ok=True
+with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
+    work=Path(directory)
+    nets={}
+    def nsrun(kind,*args,**kw):
+        return run("ip","netns","exec",nets[kind][0],*args,**kw)
+    def launch(kind,key,args,env=None):
+        log=(work/(key+".log")).open("wb")
+        try:
+            p=subprocess.Popen(["ip","netns","exec",nets[kind][0],*args],
+                               stdout=log,stderr=subprocess.STDOUT,env=env)
+        finally:
+            log.close()
+        procs[key]=p
+        return p
+    def halt(key):
+        p=procs.pop(key,None)
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(8)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+    def state():
+        rows=query("""SELECT c.traffic_limit_bytes,COALESCE(t.total_bytes,0),
+            c.max_connections,c.is_blocked,c.block_reason
+            FROM clients c LEFT JOIN traffic_totals t USING(client_name)
+            WHERE c.client_name=%s""",(name,))
+        return rows[0] if rows else None
+    def sources():
+        return {r[0] for r in query("""SELECT source_id FROM active_sessions
+            WHERE client_name=%s AND last_seen>now()-interval '45 seconds'""",(name,))}
+    def one_source(source):
+        return sources()=={source} and query("""SELECT count(*) FROM active_sessions
+            WHERE client_name=%s AND last_seen>now()-interval '45 seconds'""",(name,))==[(1,)]
+    def ping(kind,count=3,interval=".2",size=1000,limit=8):
+        args=["ping","-n","-q","-c",str(count),"-i",interval,"-W","1","-s",str(size)]
+        if kind=="ike" and "ikevip" in nets:
+            args+=["-I",nets["ikevip"]]
+        return nsrun(kind,*args,target,required=False,timeout=limit).returncode==0
+    def observe(kind,source,prior,old=None):
+        wait(kind.upper()+"_DATA_PLANE",lambda:ping(kind),seconds=65)
+        # Send bounded real data through the tunnel; never modify counters.
+        ping(kind,count=80,interval=".02",size=1200,limit=10)
+        wait(kind.upper()+"_USAGE_AND_SINGLE_SESSION",lambda:state()[1]>prior and one_source(source),seconds=110)
+        if old is not None:
+            if ping(old):
+                raise RuntimeError("older tunnel still passes traffic: "+old)
+            if not ping(kind):
+                raise RuntimeError("newest tunnel lost traffic after older probe")
+            print(old.upper()+"_TO_"+kind.upper()+"_NEWEST_WINS=PASS")
+        print("ACCOUNT",state(),"SOURCES",sorted(sources()),flush=True)
+    def setup_ns(kind,i):
+        ns="sqa"+suffix+str(i)
+        link="sqh"+suffix+str(i)
+        host=str(subnet.network_address+4*i+1)
+        client=str(subnet.network_address+4*i+2)
+        run("ip","netns","add",ns)
+        namespaces.append(ns)
+        run("ip","link","add",link,"type","veth","peer","name","sqc"+suffix+str(i))
+        hostlinks.append(link)
+        run("ip","link","set","sqc"+suffix+str(i),"netns",ns)
+        nets[kind]=(ns,host,client)
+        run("ip","addr","add",host+"/30","dev",link)
+        run("ip","link","set",link,"up")
+        nsrun(kind,"ip","link","set","lo","up")
+        nsrun(kind,"ip","link","set","sqc"+suffix+str(i),"name","underlay")
+        nsrun(kind,"ip","addr","add",client+"/30","dev","underlay")
+        nsrun(kind,"ip","link","set","underlay","up")
+    try:
+        # Reserve the unique account before creation so partial creation is
+        # also retired if the API reports an error.
+        created=True
+        info=request("POST","/api/clients",{"name":name,"expiration_days":1,
+            "traffic_limit_bytes":quota,"connection_limit":1,"nodes":["local"],
+            "wireguard_enabled":True})
+        ike=info.get("ikev2",{})
+        if not ike.get("enabled"):
+            raise RuntimeError("IKEv2 provisioning failed")
+        print("TEST_CLIENT_CREATED",name,flush=True)
+        token=request("GET","/api/clients/"+name+"/subscription")["subscription_token"]
+        wgtext=request("GET","/sub/"+token+"/wireguard.conf",raw=True)
+        ovtext=request("GET","/sub/"+token+"/download",raw=True)
+        run("systemctl","start","irangate-pg-sync-clients.service",timeout=60)
+        wait("POLICY_READY",lambda:state() is not None and state()[0]==quota and state()[2]==1 and not state()[3])
+        initial=state()[1]
+        assert initial==0,"new test account has unexpected prior usage"
+        for i,k in enumerate(("wg","ovpn","ike")):
+            setup_ns(k,i)
+        run("ip","addr","add",target+"/32","dev",hostlinks[0])
+
+        # WireGuard: retain real keys and peer, use only a test destination
+        # and a local underlay endpoint. No wg-quick hooks or DNS edits.
+        c=configparser.ConfigParser(interpolation=None)
+        c.optionxform=str
+        c.read_string(wgtext)
+        iface=c["Interface"];peer=c["Peer"]
+        port=int(peer["Endpoint"].rsplit(":",1)[1])
+        cfg=work/"wg.conf"
+        cfg.write_text("[Interface]\nPrivateKey = "+iface["PrivateKey"]+
+            "\n[Peer]\nPublicKey = "+peer["PublicKey"]+
+            ("\nPresharedKey = "+peer["PresharedKey"] if "PresharedKey" in peer else "")+
+            "\nAllowedIPs = "+target+"/32\nEndpoint = "+nets["wg"][1]+":"+str(port)+"\n")
+        nsrun("wg","ip","link","add","qa0","type","wireguard")
+        nsrun("wg","wg","setconf","qa0",str(cfg))
+        address=iface["Address"].split(",")[0].strip()
+        nsrun("wg","ip","addr","add",address,"dev","qa0")
+        nsrun("wg","ip","link","set","qa0","up")
+        nsrun("wg","ip","route","add",target+"/32","dev","qa0")
+        observe("wg","wireguard",initial)
+
+        # OpenVPN: preserve actual certificates, pin remote to lab underlay,
+        # ignore pushed routes and never execute profile hooks.
+        prior=state()[1]
+        pattern=r"(?m)^remote[ \t]+\S+([ \t]+\d+[^\r\n]*)$"
+        ovtext,n=re.subn(pattern,lambda m:"remote "+nets["ovpn"][1]+m.group(1),ovtext)
+        assert n==1,"unexpected OpenVPN remote layout"
+        profile=work/"client.ovpn"
+        profile.write_text(ovtext)
+        def start_ovpn():
+            halt("ovpn")
+            return launch("ovpn","ovpn",["openvpn","--config",str(profile),
+                "--dev","qa0","--route-nopull","--script-security","1",
+                "--connect-retry-max","1","--remap-usr1","SIGTERM"])
+        p=start_ovpn()
+        def ov_ready():
+            if p.poll() is not None:
+                raise RuntimeError("OpenVPN client exited before connection")
+            return nsrun("ovpn","ip","-4","addr","show","dev","qa0",required=False).returncode==0 and "inet " in nsrun("ovpn","ip","-4","addr","show","dev","qa0",required=False).stdout
+        wait("OPENVPN_TUN_READY",ov_ready,55)
+        nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0")
+        observe("ovpn","local",prior,"wg")
+
+        # IKEv2: separate daemon, network namespace, private /run and VICI
+        # socket; use only the lab CA, never skip server identity validation.
+        prior=state()[1]
+        identity=str(ike["identifier"])
+        username=str(ike["username"])
+        password=str(ike["password"])
+        if not re.fullmatch(r"[A-Za-z0-9_.:@+-]+",identity) or not re.fullmatch(r"[A-Za-z0-9_.@+-]+",username):
+            raise RuntimeError("unsupported IKEv2 identity format")
+        if not re.fullmatch(r"[A-Za-z0-9_@+./=-]+",password):
+            raise RuntimeError("unsupported IKEv2 credential format")
+        ike_dir=work/"ike"
+        (ike_dir/"x509ca").mkdir(parents=True)
+        shutil.copyfile(ca,ike_dir/"x509ca"/ca.name)
+        uri="unix://"+str(work/"qa-vici.sock")
+        strong=work/"strongswan.conf"
+        strong.write_text("charon {\n load_modular = yes\n plugins {\n include /etc/strongswan.d/charon/*.conf\n vici {\n socket = "+uri+"\n }\n }\n}\ncharon-systemd : charon {\n}\n")
+        env=dict(os.environ,STRONGSWAN_CONF=str(strong),SWANCTL_DIR=str(ike_dir))
+        env.pop("NOTIFY_SOCKET",None)
+        conf=ike_dir/"swanctl.conf"
+        conf.write_text(f"""connections {{
+ qa {{
+ version = 2
+ local_addrs = {nets['ike'][2]}
+ remote_addrs = {nets['ike'][1]}
+ vips = 0.0.0.0
+ proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
+ local {{
+ auth = eap-mschapv2
+ id = {username}
+ eap_id = {username}
+ }}
+ remote {{
+ auth = pubkey
+ id = {identity}
+ }}
+ children {{
+ qa-child {{
+ local_ts = dynamic
+ remote_ts = {target}/32
+ esp_proposals = aes256-sha256,aes128-sha256
+ }}
+ }}
+ }}
+}}
+secrets {{
+ eap-qa {{
+ id = {username}
+ secret = "{password}"
+ }}
+}}
+""")
+        # No default route. A narrow underlay route lets kernel-netlink
+        # resolve the protected selector; verify a negotiated SA separately.
+        nsrun("ike","ip","route","add",target+"/32","via",nets["ike"][1])
+        p=launch("ike","charon",["unshare","--mount","--propagation","private",
+            "sh","-ec",'mount -t tmpfs -o mode=0755 tmpfs /run; exec "$1"',"sh",charon],env=env)
+        def swan(*args,**kw):
+            return nsrun("ike","swanctl",*args,"--uri",uri,env=env,**kw)
+        def vici_ready():
+            if p.poll() is not None:
+                raise RuntimeError("independent IKEv2 daemon exited")
+            return swan("--list-sas",required=False).returncode==0
+        wait("IKEV2_PRIVATE_DAEMON",vici_ready,25)
+        swan("--load-all","--noprompt","--file",str(conf),timeout=45)
+        def ike_start(required=True):
+            return swan("--initiate","--child","qa-child",timeout=55,required=required)
+        ike_start()
+        addresses=json.loads(nsrun("ike","ip","-j","-4","addr","show").stdout)
+        vip=[x["local"] for item in addresses for x in item.get("addr_info",[])
+             if x.get("scope")=="global" and x["local"]!=nets["ike"][2]]
+        assert len(vip)==1,"IKEv2 virtual IP not assigned"
+        nets["ikevip"]=vip[0]
+        assert "ESTABLISHED" in swan("--list-sas").stdout
+        observe("ike","ikev2",prior,"ovpn")
+
+        # Cross the real account quota with bounded ICMP traffic on the
+        # remaining tunnel. No synthetic SQL usage or forced block.
+        print("QUOTA_TRAFFIC_START",flush=True)
+        ping("ike",count=12000,interval=".005",size=1200,limit=85)
+        wait("AGGREGATE_QUOTA_BLOCK",lambda:state()[1]>=quota and state()[3] and state()[4]=="traffic_limit",seconds=120)
+        wait("NO_ACTIVE_SESSIONS_AFTER_QUOTA",lambda:not sources(),seconds=100)
+        if ping("ike") or ping("wg"):
+            raise RuntimeError("blocked account still passes traffic")
+        # Attempt actual new connections after quota block.
+        halt("ovpn")
+        p=start_ovpn()
+        time.sleep(12)
+        nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0",required=False)
+        if ping("ovpn"):
+            raise RuntimeError("blocked OpenVPN account reconnected")
+        if ike_start(required=False).returncode==0:
+            raise RuntimeError("blocked IKEv2 account reauthenticated")
+        print("QUOTA_RECONNECT_DENIED_ALL_THREE=PASS")
+        audit=query("""SELECT COALESCE(sum(delta_total),0),
+            COALESCE(sum(hourly_event_count),0)
+            FROM traffic_totals_audit
+            WHERE client_name=%s AND hourly_bucket IS NOT NULL""",(name,))[0]
+        assert audit[0]==state()[1]-initial and audit[1]>0,(audit,state())
+        print("LIVE_HOURLY_AUDIT_EXACT=PASS",audit,flush=True)
+        success=True
+    finally:
+        for key in list(procs):
+            halt(key)
+        for ns in reversed(namespaces):
+            if run("ip","netns","delete",ns,required=False).returncode:
+                cleanup_ok=False
+        for link in reversed(hostlinks):
+            if run("ip","link","show",link,required=False).returncode==0:
+                if run("ip","link","delete",link,required=False).returncode:
+                    cleanup_ok=False
+        if created:
+            try:
+                request("DELETE","/api/clients/"+name)
+                wait("TEST_CLIENT_RETIRED",lambda:state() is not None and state()[4]=="deleted",seconds=30)
+            except Exception:
+                cleanup_ok=False
+                print("CLEANUP_REQUIRED_FOR_TEST_ACCOUNT",name,flush=True)
+        print("LOCAL_LAB_CLEANUP="+("PASS" if cleanup_ok else "FAILED"),flush=True)
+if not success or not cleanup_ok:
+    raise SystemExit(1)
+print("LOCAL_THREE_PROTOCOL_LIVE_QA=PASS")
+print("EXTERNAL_CLIENT_AND_REMOTE_NODE_PROBE=NOT_TESTED")
