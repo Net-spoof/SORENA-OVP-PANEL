@@ -161,7 +161,9 @@ jobs:
           sudo bash scripts/test-encrypted-rollback.sh /tmp/surena-recovery-test
 
   postgres-accounting-scale:
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 provides the native PostgreSQL 16 client package.
+    # Keep dump/restore tools matched to the service, independent of latest runner changes.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
