@@ -261,14 +261,17 @@ with tempfile.TemporaryDirectory() as tmp:
     account("sync-new")
     records=[dict(name=name,traffic_limit_bytes=0,connection_limit=1,expires_at=None)
              for name in metadata_names+["victim","sync-new"]]
-    records[metadata_names.index("load-0000")]["traffic_limit_bytes"]=1234
+    # Keep the no-violation fixture valid even after long soak runs.
+    fixture_used=query("SELECT total_bytes FROM traffic_totals WHERE client_name='load-0000'")[0][0]
+    fixture_quota=max(1234,fixture_used+1000)
+    records[metadata_names.index("load-0000")]["traffic_limit_bytes"]=fixture_quota
     before=query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")
     with patch.object(sync,"api_clients",return_value=records), patch.object(sync,"build_local_api_token",return_value="test"):
         started=time.monotonic()
         sync.main(apply=True)
         print(f"METADATA_BATCH_PASS users={len(records)} elapsed={time.monotonic()-started:.3f}s")
         sync.main(apply=True)
-    assert query("SELECT traffic_limit_bytes FROM clients WHERE client_name='load-0000'")==[(1234,)]
+    assert query("SELECT traffic_limit_bytes FROM clients WHERE client_name='load-0000'")==[(fixture_quota,)]
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='sync-new'")==[(0,)]
     assert query("SELECT block_reason FROM clients WHERE client_name='victim'")==[("deleted",)]
     assert query("SELECT COALESCE(sum(total_bytes),0) FROM traffic_totals")==before
@@ -287,7 +290,7 @@ with tempfile.TemporaryDirectory() as tmp:
         started=time.monotonic()
         result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
                               capture_output=True,text=True,timeout=120)
-        result.check_returncode()
+        assert result.returncode==0,result.stdout+"\n"+result.stderr
         assert "guarded_panel_inventory = NOT_REQUIRED" in result.stdout,result.stdout
         assert "events_now = 0" in result.stdout
         print(f"ENFORCER_IDLE_PASS elapsed={time.monotonic()-started:.3f}s")
@@ -300,7 +303,18 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode != 0 and "absent-webpanel.env" in result.stderr,result.stdout+result.stderr
         assert query("SELECT max_connections,is_blocked FROM clients WHERE client_name='load-0000'")==[(1,False)]
         print("ENFORCER_API_FAIL_CLOSED_PASS")
+        # A quota violation must also load the canonical API, even when
+        # there is no connection-limit violation. Never change live policy.
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET max_connections=10,traffic_limit_bytes=1 WHERE client_name='load-0000'")
+        result=subprocess.run([sys.executable,str(enforcer),"--guarded-dry-run"],
+                              capture_output=True,text=True,timeout=120)
+        assert result.returncode != 0 and "absent-webpanel.env" in result.stderr,result.stdout+result.stderr
+        assert query("SELECT traffic_limit_bytes,is_blocked FROM clients WHERE client_name='load-0000'")==[(1,False)]
+        print("ENFORCER_QUOTA_API_FAIL_CLOSED_PASS")
     finally:
+        with psycopg2.connect(dsn) as db, db.cursor() as cur:
+            cur.execute("UPDATE clients SET traffic_limit_bytes=%s WHERE client_name='load-0000'",(fixture_quota,))
         with psycopg2.connect(dsn) as db, db.cursor() as cur:
             cur.execute("UPDATE clients SET max_connections=1 WHERE block_reason IS DISTINCT FROM 'deleted'")
 
