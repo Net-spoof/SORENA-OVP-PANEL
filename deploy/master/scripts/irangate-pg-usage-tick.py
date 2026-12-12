@@ -100,6 +100,13 @@ def v5_should_baseline_local(is_migration, source, historical_local, existing_to
     return bool(is_migration and source == "local")
 
 
+def empty_v5_initialization_safe(snapshot_valid, quarantined, items, known_clients, canonical_inventory):
+    # Explicit fresh-install path only. A populated or ambiguous runtime
+    # must continue through the existing conservative migration workflow.
+    return (snapshot_valid and not quarantined and not items
+            and not known_clients and not canonical_inventory)
+
+
 def write_accounting_v5_marker():
     ACCOUNTING_V5_MARKER.parent.mkdir(parents=True, exist_ok=True)
     tmp = ACCOUNTING_V5_MARKER.with_suffix(".marker.tmp")
@@ -528,6 +535,12 @@ def self_test_accounting_identity():
         proof.write_text(json.dumps(meta))
         os.utime(p,(then-120,then-120))
         assert load_ike_snapshot(p) == ([],False,None)
+    assert empty_v5_initialization_safe(True,0,[],{},False)
+    assert not empty_v5_initialization_safe(False,0,[],{},False)
+    assert not empty_v5_initialization_safe(True,1,[],{},False)
+    assert not empty_v5_initialization_safe(True,0,[{}],{},False)
+    assert not empty_v5_initialization_safe(True,0,[],{"old":None},False)
+    assert not empty_v5_initialization_safe(True,0,[],{},True)
     assert tracked_local_delta(None,100,20)==(100,20,100,20,120)
     assert tracked_local_delta(("s",100,20,120),130,25)==(130,25,30,5,35)
     assert tracked_local_delta(("s",130,25,155),100,20)==(130,25,0,0,0)
@@ -536,12 +549,17 @@ def self_test_accounting_identity():
 ap = argparse.ArgumentParser()
 ap.add_argument("--apply", action="store_true")
 ap.add_argument("--verbose", action="store_true")
+ap.add_argument("--initialize-empty-local-v5", action="store_true",
+                help="Fresh install only: finish migration with verified empty inventory")
 ap.add_argument("--self-test", action="store_true")
 args = ap.parse_args()
 
 if args.self_test:
     self_test_accounting_identity()
     raise SystemExit(0)
+
+if args.initialize_empty_local_v5 and not args.apply:
+    ap.error("--initialize-empty-local-v5 requires --apply")
 
 import psycopg2  # production-only dependency; self-test needs no live DB
 from psycopg2.extras import execute_values
@@ -621,6 +639,17 @@ with conn.cursor() as cur:
     canonical_dir = Path("/opt/irangate/database/clients")
     if not canonical_dir.is_dir():
         raise RuntimeError("Canonical client inventory missing")
+    if args.initialize_empty_local_v5:
+        if not empty_v5_initialization_safe(
+                local_snapshot_valid, local_quarantined, items, known_clients,
+                any(canonical_dir.glob("*.json"))):
+            raise RuntimeError("Fresh V5 initialization refused: nonempty or unverified inventory")
+        cur.execute("""SELECT EXISTS(SELECT 1 FROM traffic_totals)
+            OR EXISTS(SELECT 1 FROM traffic_sources)
+            OR EXISTS(SELECT 1 FROM traffic_totals_audit)
+            OR EXISTS(SELECT 1 FROM active_sessions)""")
+        if cur.fetchone()[0]:
+            raise RuntimeError("Fresh V5 initialization refused: existing accounting history")
     # Only unknown names need a canonical-file lookup. Never accept a path
     # outside the inventory; cache both hits and misses for this transaction.
     canonical_names = set()
@@ -1041,8 +1070,10 @@ if args.apply:
     if ike_session_v4_migration:
         write_accounting_v4_marker()
 
-    if local_v5_migration and any(x.get("_source_id") == "local" for x in items):
+    if local_v5_migration and (args.initialize_empty_local_v5 or any(x.get("_source_id") == "local" for x in items)):
         write_accounting_v5_marker()
+        if args.initialize_empty_local_v5:
+            print("FRESH_EMPTY_V5_INITIALIZATION=PASS")
     if local_v6_migration and local_snapshot_valid:
         write_accounting_v6_marker()
 

@@ -1854,6 +1854,8 @@ MASTER_NODE_GUARD_EOF
     if [[ -f /etc/openvpn/server.conf ]]; then
         if ! grep -qF \
             'client-connect /etc/openvpn/irangate-client-connect.sh' \
+            /etc/openvpn/server.conf && ! grep -qF \
+            'client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect ' \
             /etc/openvpn/server.conf; then
 
             printf '%s\n' \
@@ -1878,6 +1880,19 @@ MASTER_NODE_GUARD_EOF
     fi
 
     log_info "Initial PostgreSQL client metadata sync completed"
+
+    # New databases only. Never baseline or restart a populated installation
+    # automatically for V7 activation. The normal migration guards remain.
+    if (( fresh_schema )); then
+        log_info "Initializing empty OpenVPN accounting and enabling durable final counters..."
+        /usr/local/bin/irangate-local-status-snapshot.py || return 1
+        /usr/local/bin/irangate-pg-usage-tick.py --apply --initialize-empty-local-v5 || return 1
+        python3 -I "$SCRIPT_DIR/scripts/enable-openvpn-final-accounting.py" --apply || return 1
+        test -f /var/lib/surena-openvpn-accounting/enabled || return 1
+        log_info "Fresh OpenVPN V7 accounting enabled"
+    else
+        log_info "Existing OpenVPN accounting retained; use backup-verified maintenance activation"
+    fi
 
     log_info "Enabling PostgreSQL traffic timers..."
 
