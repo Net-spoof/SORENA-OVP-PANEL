@@ -84,6 +84,7 @@ def status():
 if action=="preflight":
     for unit in ("openvpn@server.service","irangate-pg-usage-tick.timer","irangate-pg-enforcer.timer","irangate-pg-sync-clients.timer"):
         subprocess.run(["systemctl","is-active","--quiet",unit],check=True)
+    assert (Path("/var/lib/surena-openvpn-accounting")/"enabled").is_file(),"V7 activation required"
     active=query("SELECT count(*) FROM active_sessions WHERE last_seen>now()-interval '45 seconds'")[0][0]
     if active:
         print("MASTER_QA_ACTIVE_SESSIONS="+str(active),file=sys.stderr)
@@ -107,6 +108,16 @@ elif action=="create":
     print(json.dumps({"config":config}))
 elif action=="status":
     print(json.dumps(status()))
+elif action=="final":
+    row=status()
+    streams=query("""SELECT source_id,total_bytes,connected FROM traffic_sources
+        WHERE client_name=%s ORDER BY source_id""",(name,))
+    # This account is OpenVPN-only. Every stream must have a proven v7 UUID.
+    tracked=bool(streams) and all(re.fullmatch(r"local@v7-[0-9a-f]{32}",s[0]) for s in streams)
+    journal=Path("/var/lib/surena-openvpn-accounting")
+    done=tracked and all((journal/"done"/s[0].removeprefix("local@v7-")).is_file() for s in streams)
+    print(json.dumps({"state":row,"streams":len(streams),"tracked":tracked,
+        "acked":done,"connected":sum(bool(s[2]) for s in streams)}))
 elif action=="retire":
     if (Path("/opt/irangate/database/clients")/(name+".json")).exists():
         request("DELETE","/api/clients/"+name)
@@ -294,7 +305,7 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
             assert trace()==MASTER,"HTTPS egress changed"
         for _ in range(50):
             row=remote("status")
-            if row and row[1]-before[1]>=1024 and row[4]-before[4]>=1024 and row[5]==1 and row[1]==row[6] and not row[2]:
+            if row and row[1]-before[1]>=1024 and row[4]-before[4]>=1024 and row[5]==1 and row[1]==row[4]==row[6] and not row[2]:
                 break
             time.sleep(2)
         else:
@@ -303,6 +314,22 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
         print("EXTERNAL_OVPN_ACCOUNTING=PASS",row,flush=True)
         assert all(relay_counts) and not relay_errors
         print("EXTERNAL_OVPN_UDP_RELAY_TX_RX",relay_counts,flush=True)
+        # Retire only after the actual disconnect hook has been consumed and
+        # acknowledged. Deleting the account earlier could skip final billing.
+        proc.terminate()
+        proc.wait(timeout=15)
+        for _ in range(60):
+            final=remote("final")
+            row=final["state"]
+            if (row and not row[2] and row[1]>=1024 and row[1]==row[4]==row[6]
+                    and row[5]==0 and final["tracked"] and final["acked"]
+                    and final["connected"]==0 and final["streams"]==1):
+                break
+            time.sleep(2)
+        else:
+            print("EXTERNAL_OVPN_FINAL_DIAGNOSTIC",final,flush=True)
+            raise RuntimeError("final counter not acknowledged")
+        print("EXTERNAL_OVPN_FINAL_ACCOUNTING=PASS",final,flush=True)
         success=True
     finally:
         if proc is not None and proc.poll() is None:
