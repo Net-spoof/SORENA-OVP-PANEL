@@ -379,16 +379,33 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         ike_dir=work/"ike"
         (ike_dir/"x509ca").mkdir(parents=True)
         shutil.copyfile(ca,ike_dir/"x509ca"/ca.name)
+        # A bind-mounted, private runtime directory is visible to the
+        # controller outside the daemon mount namespace. Even if a distro
+        # ignores the explicit socket option, its default socket remains
+        # private and can be found here, never in the host's real /run.
+        private_run=work/"ike-run"
+        private_run.mkdir(mode=0o700)
+        (private_run/"strongswan").mkdir(mode=0o700)
         uri="unix://"+str(work/"qa-vici.sock")
         strong=work/"strongswan.conf"
         daemon_log=work/"charon-daemon.log"
-        # Capture diagnostics even when journald is inaccessible in private /run.
-        strong.write_text("charon {\n load_modular = yes\n filelog {\n qa {\n path = "+str(daemon_log)+
-            "\n default = 1\n flush_line = yes\n }\n }\n plugins {\n include /etc/strongswan.d/charon/*.conf\n vici {\n socket = "+uri+
-            "\n }\n resolve {\n load = no\n }\n }\n}\ncharon-systemd : charon {\n}\n")
+        def daemon_section(section):
+            return section+" {\n load_modular = yes\n filelog {\n qa {\n path = "+str(daemon_log)+\
+                "\n default = 1\n flush_line = yes\n }\n }\n plugins {\n include /etc/strongswan.d/charon/*.conf\n vici {\n load = yes\n socket = "+uri+\
+                "\n }\n resolve {\n load = no\n }\n tpm {\n load = no\n }\n stroke {\n load = no\n }\n }\n}\n"
+        strong.write_text(daemon_section("charon")+daemon_section("charon-systemd"))
         env=dict(os.environ,STRONGSWAN_CONF=str(strong),SWANCTL_DIR=str(ike_dir))
         for key in ("NOTIFY_SOCKET","LISTEN_PID","LISTEN_FDS","LISTEN_FDNAMES","WATCHDOG_PID","WATCHDOG_USEC","INVOCATION_ID"):
             env.pop(key,None)
+        # swanctl uses its normal distro configuration, with an explicit
+        # private socket URI for every command, and private credentials.
+        ctl_env=dict(env)
+        ctl_env.pop("STRONGSWAN_CONF",None)
+        socket_paths=[work/"qa-vici.sock",private_run/"charon.vici",
+                      private_run/"strongswan"/"charon.vici"]
+        chosen_socket=None
+        vici_error=""
+
         conf=ike_dir/"swanctl.conf"
         conf.write_text(f"""connections {{
  qa {{
@@ -426,7 +443,7 @@ secrets {{
         # resolve the protected selector; verify a negotiated SA separately.
         nsrun("ike","ip","route","add",target+"/32","via",nets["ike"][1])
         p=launch("ike","charon",["unshare","--mount","--propagation","private",
-            "sh","-ec",'mount -t tmpfs -o mode=0755 tmpfs /run; echo QA_PRIVATE_RUN_MOUNTED; exec "$1"',"sh",charon],env=env)
+            "sh","-ec",'mount --bind "$2" /run; echo QA_PRIVATE_RUN_MOUNTED; exec "$1"',"sh",charon,str(private_run)],env=env)
         print("IKEV2_CLIENT_DAEMON",Path(charon).name,flush=True)
         def ike_diagnostics():
             logs=[]
@@ -446,6 +463,8 @@ secrets {{
                 "AUTH":r"AUTHENTICATION_FAILED|authentication.*failed|no trusted.*public key",
             }
             print("IKEV2_DAEMON_EXIT_CODE",p.poll(),flush=True)
+            print("IKEV2_PRIVATE_SOCKET_CANDIDATES",[(str(x),x.is_socket()) for x in socket_paths],flush=True)
+            print("IKEV2_VICI_ERROR_CATEGORY",vici_error,flush=True)
             print("IKEV2_DIAGNOSTIC",",".join(k for k,v in categories.items() if re.search(v,log,re.I)) or "UNKNOWN",flush=True)
             destination=Path("/root")/("surena-qa-"+suffix+"-ikev2.log")
             fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -453,11 +472,24 @@ secrets {{
                 out.write(log)
             print("IKEV2_PRIVATE_DIAGNOSTIC_LOG",str(destination),flush=True)
         def swan(*args,**kw):
-            return nsrun("ike","swanctl",*args,"--uri",uri,env=env,**kw)
+            assert chosen_socket is not None and chosen_socket.is_socket()
+            return nsrun("ike","swanctl",*args,"--uri","unix://"+str(chosen_socket),env=ctl_env,**kw)
         def vici_ready():
+            global chosen_socket,vici_error
             if p.poll() is not None:
                 raise RuntimeError("independent IKEv2 daemon exited")
-            return swan("--list-sas",required=False).returncode==0
+            for candidate in socket_paths:
+                if not candidate.is_socket():
+                    continue
+                chosen_socket=candidate
+                result=swan("--list-sas",required=False,timeout=5)
+                if result.returncode==0:
+                    print("IKEV2_PRIVATE_VICI_SOCKET",str(chosen_socket),flush=True)
+                    return True
+                err=result.stderr.lower()
+                vici_error=next((k for k in ("permission denied","connection refused","no such file","invalid","unknown option","failed","error") if k in err),"UNCLASSIFIED")
+                chosen_socket=None
+            return False
         def ike_start(required=True):
             return swan("--initiate","--child","qa-child",timeout=55,required=required)
         try:
