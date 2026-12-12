@@ -22,7 +22,7 @@ from pathlib import Path
 
 import psycopg2
 
-REV="5494314cbe1d19d0af365dcf1a9925943b9540aa"
+REV="9f6291bf042cafe51b60f95fa39239351402d8ba"
 assert os.geteuid()==0
 assert os.uname().nodename=="jsjss"
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
@@ -220,16 +220,18 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         print("PROTOCOL_USAGE_DELTA",kind,"total",state()[1]-before,
               "source",source_bytes()-source_before,"replies",int(received.group(1)),flush=True)
         if old is not None:
-            if ping(old):
+            if any(ping(old,count=1,limit=4) for _ in range(3)):
                 raise RuntimeError("older tunnel still passes traffic: "+old)
             if not ping(kind):
                 raise RuntimeError("newest tunnel lost traffic after older probe")
             print(old.upper()+"_TO_"+kind.upper()+"_NEWEST_WINS=PASS")
         print("ACCOUNT",state(),"SOURCES",sorted(sources()),flush=True)
-    def verified_eviction(source):
+    def event_watermark():
+        return query("SELECT COALESCE(max(id),0) FROM enforcement_events WHERE client_name=%s",(name,))[0][0]
+    def verified_eviction(source,after=0):
         rows=query("""SELECT details FROM enforcement_events
             WHERE client_name=%s AND event_type='connection_kill'
-              AND reason='connection_limit' ORDER BY id""",(name,))
+              AND reason='connection_limit' AND id>%s ORDER BY id""",(name,after))
         return any(isinstance(row[0],dict) and
                    any(item.get("source_id")==source and item.get("ok") is True
                        for item in row[0].get("killed",[])) for row in rows)
@@ -336,6 +338,7 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
             return launch("ovpn","ovpn",["openvpn","--config",str(profile),
                 "--dev","qa0","--dev-type","tun","--route-nopull","--script-security","1",
                 "--connect-retry-max","1","--remap-usr1","SIGTERM"])
+        first_switch=event_watermark()
         p=start_ovpn()
         def ovpn_diagnostics():
             # Print only recognized diagnostic categories, not profile,
@@ -372,7 +375,7 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
             raise
         nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0")
         observe("ovpn","local",prior,"wg")
-        assert verified_eviction("wireguard"),"no successful WG connection-limit eviction event"
+        assert verified_eviction("wireguard",first_switch),"no successful WG connection-limit eviction event"
         # Stop ONLY the evicted lab client's interface, after proving the
         # server actually evicted it. A queued WG handshake can otherwise
         # reconnect after the 30s hold and legitimately evict the new SA.
@@ -382,6 +385,7 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         # IKEv2: separate daemon, network namespace, private /run and VICI
         # socket; use only the lab CA, never skip server identity validation.
         prior=state()[1]
+        second_switch=event_watermark()
         identity=str(ike["identifier"])
         username=str(ike["username"])
         password=str(ike["password"])
@@ -455,6 +459,11 @@ secrets {{
         # No default route. A narrow underlay route lets kernel-netlink
         # resolve the protected selector; verify a negotiated SA separately.
         nsrun("ike","ip","route","add",target+"/32","via",nets["ike"][1])
+        # Prevent a plaintext fallback through the lab underlay if the IPsec
+        # policy is absent. This rule lives only inside the disposable client.
+        nsrun("ike","iptables","-w","5","-I","OUTPUT","1","-d",target+"/32",
+              "-m","policy","--dir","out","--pol","none","-j","REJECT")
+        print("IKE_PLAINTEXT_FALLBACK_DENIED=PASS",flush=True)
         ike_proc=launch("ike","charon",["unshare","--mount","--propagation","private",
             "sh","-ec",'mount --bind "$2" /run; mount --bind "$3" /etc/swanctl; echo QA_PRIVATE_RUN_MOUNTED; exec "$1"',"sh",charon,str(private_run),str(ike_dir)],env=env)
         print("IKEV2_CLIENT_DAEMON",Path(charon).name,flush=True)
@@ -532,16 +541,62 @@ secrets {{
         except (RuntimeError,subprocess.TimeoutExpired):
             ike_diagnostics()
             raise
-        addresses=json.loads(nsrun("ike","ip","-j","-4","addr","show").stdout)
-        vip=[x["local"] for item in addresses for x in item.get("addr_info",[])
-             if x.get("scope")=="global" and x["local"]!=nets["ike"][2]]
-        assert len(vip)==1,"IKEv2 virtual IP not assigned"
-        nets["ikevip"]=vip[0]
-        assert "ESTABLISHED" in swan("--list-sas").stdout
+        def refresh_ike_vip():
+            addresses=json.loads(nsrun("ike","ip","-j","-4","addr","show").stdout)
+            vip=[x["local"] for item in addresses for x in item.get("addr_info",[])
+                 if x.get("scope")=="global" and x["local"]!=nets["ike"][2]]
+            assert len(vip)==1,"IKEv2 virtual IP not assigned"
+            nets["ikevip"]=vip[0]
+            sas=swan("--list-sas").stdout
+            assert "ESTABLISHED" in sas and "INSTALLED" in sas,"IKEv2 child SA not installed"
+        refresh_ike_vip()
         observe("ike","ikev2",prior,"ovpn")
-        assert verified_eviction("local"),"no successful OpenVPN connection-limit eviction event"
+        assert verified_eviction("local",second_switch),"no successful OpenVPN connection-limit eviction event"
         halt("ovpn")
         print("EVICTED_OVPN_CLIENT_QUIESCED=PASS",flush=True)
+
+        # Cover the remaining directed pairs with a new successful eviction
+        # event for every transition. Old clients are stopped only after
+        # server-side eviction, never to manufacture a successful result.
+        protocol_sources={"wg":"wireguard","ovpn":"local","ike":"ikev2"}
+        def start_again(kind):
+            if kind=="wg":
+                nsrun("wg","ip","link","set","qa0","up")
+                nsrun("wg","ip","route","replace",target+"/32","dev","qa0")
+            elif kind=="ovpn":
+                process=start_ovpn()
+                def ready():
+                    if process.poll() is not None:
+                        raise RuntimeError("OpenVPN reconnect exited")
+                    return "inet " in nsrun("ovpn","ip","-4","addr","show","dev","qa0",required=False).stdout
+                wait("OPENVPN_RECONNECT_TUN",ready,55)
+                nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0")
+            else:
+                assert "ESTABLISHED" not in swan("--list-sas").stdout
+                ike_start()
+                refresh_ike_vip()
+        def quiesce(kind):
+            if kind=="wg":
+                nsrun("wg","ip","link","set","qa0","down")
+            elif kind=="ovpn":
+                halt("ovpn")
+            else:
+                wait("EVICTED_IKE_SA_GONE",lambda:"ESTABLISHED" not in swan("--list-sas").stdout,35)
+        pairs={("wg","ovpn"),("ovpn","ike")}
+        old="ike"
+        for new in ("wg","ike","ovpn","wg","ike"):
+            assert one_source(protocol_sources[old]),"previous winner missing before transition"
+            before_event=event_watermark()
+            before_usage=state()[1]
+            print("PAIR_TEST",old,"->",new,flush=True)
+            start_again(new)
+            observe(new,protocol_sources[new],before_usage,old)
+            assert verified_eviction(protocol_sources[old],before_event),"fresh successful eviction not recorded"
+            quiesce(old)
+            pairs.add((old,new))
+            old=new
+        assert pairs=={(a,b) for a in protocol_sources for b in protocol_sources if a!=b}
+        print("ALL_SIX_DIRECTED_PROTOCOL_PAIRS=PASS",flush=True)
 
         # Cross the real account quota with bounded ICMP traffic on the
         # remaining tunnel. No synthetic SQL usage or forced block.
@@ -599,13 +654,13 @@ secrets {{
                     and (details.get("ikev2") or {}).get("ok") is True)
         wait("QUOTA_ALL_LOCAL_BACKENDS_ACK",all_backends_blocked,seconds=120)
         wait("NO_ACTIVE_SESSIONS_AFTER_QUOTA",lambda:not sources(),seconds=100)
-        if ping("ike"):
+        if any(ping("ike",count=1,limit=4) for _ in range(3)):
             raise RuntimeError("blocked IKEv2 account still passes traffic")
         # Reactivate the quiesced client only AFTER the quota block is
         # independently verified. Do not mistake a down link for denial.
         nsrun("wg","ip","link","set","qa0","up")
         nsrun("wg","ip","route","replace",target+"/32","dev","qa0")
-        if ping("wg"):
+        if any(ping("wg",count=1,limit=4) for _ in range(3)):
             raise RuntimeError("blocked WireGuard account still passes traffic")
         # A prior connection-limit kick can also stop WG traffic, so
         # require an actual quota-block acknowledgement and peer removal.
@@ -618,7 +673,7 @@ secrets {{
         p=start_ovpn()
         time.sleep(12)
         nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0",required=False)
-        if ping("ovpn"):
+        if any(ping("ovpn",count=1,limit=4) for _ in range(3)):
             raise RuntimeError("blocked OpenVPN account reconnected")
         if not one_source("ikev2") and "ESTABLISHED" in swan("--list-sas").stdout:
             raise RuntimeError("blocked IKEv2 SA remains established")
@@ -626,7 +681,20 @@ secrets {{
         if result.returncode==0 or "ESTABLISHED" in swan("--list-sas").stdout:
             raise RuntimeError("blocked IKEv2 account reauthenticated")
         print("QUOTA_RECONNECT_PROBES_DENIED=PASS")
-        print("WG_RECONNECT_AFTER_SESSION_HOLD_EXPIRY=NOT_TESTED")
+        # The quota action itself sets a 30s hold. Exercise repeated real
+        # traffic attempts well beyond that interval, across normal ticks.
+        # The test must not pass merely because of a temporary cooldown.
+        hold_check_until=time.monotonic()+75
+        attempts=0
+        while time.monotonic()<hold_check_until:
+            if ping("wg",count=1,limit=4):
+                raise RuntimeError("WG traffic resumed after quota block")
+            assert quota_blocked(),"quota block disappeared"
+            assert public not in run("wg","show",wg_server_iface,"peers").stdout.split(),"blocked WG peer reattached"
+            assert not sources(),"blocked account obtained a fresh session"
+            attempts+=1
+            time.sleep(3)
+        print("WG_RECONNECT_AFTER_SESSION_HOLD_EXPIRY=PASS",attempts,flush=True)
         audit=query("""SELECT COALESCE(sum(delta_total),0),
             COALESCE(sum(hourly_event_count),0)
             FROM traffic_totals_audit
