@@ -26,6 +26,15 @@ REMOTE=r'''
 import importlib.util,json,os,re,subprocess,sys,time,urllib.request
 from pathlib import Path
 import psycopg2
+# Report only exception type, source line and SQLSTATE. Never print
+# exception messages, query parameters, credentials or profile contents.
+def safe_error(kind,exc,tb):
+    while tb and tb.tb_next:
+        tb=tb.tb_next
+    print("MASTER_QA_ERROR type="+kind.__name__+
+          " line="+str(tb.tb_lineno if tb else 0)+
+          " sqlstate="+str(getattr(exc,"pgcode",None)),file=sys.stderr)
+sys.excepthook=safe_error
 action,name,rev=sys.argv[1:]
 assert os.geteuid()==0 and os.uname().nodename=="jsjss"
 marker=Path("/etc/surena-isolated-test")
@@ -62,7 +71,7 @@ def status():
     rows=query("""SELECT c.traffic_limit_bytes,COALESCE(t.total_bytes,0),c.is_blocked,
       c.block_reason,
       (SELECT COALESCE(sum(total_bytes),0) FROM traffic_sources s
-        WHERE s.client_name=c.client_name AND (s.source_id='wireguard' OR s.source_id LIKE 'wireguard@%')),
+        WHERE s.client_name=c.client_name AND (s.source_id='wireguard' OR s.source_id LIKE 'wireguard@%%')),
       (SELECT count(*) FROM active_sessions s WHERE s.client_name=c.client_name
         AND s.source_id='wireguard' AND s.last_seen>now()-interval '45 seconds'),
       (SELECT COALESCE(sum(delta_total),0) FROM traffic_totals_audit a
@@ -72,7 +81,10 @@ def status():
 if action=="preflight":
     for unit in ("irangate-wireguard.service","irangate-pg-usage-tick.timer","irangate-pg-enforcer.timer","irangate-pg-sync-clients.timer"):
         subprocess.run(["systemctl","is-active","--quiet",unit],check=True)
-    assert query("SELECT count(*) FROM active_sessions WHERE last_seen>now()-interval '45 seconds'")==[(0,)],"Other active sessions present"
+    active=query("SELECT count(*) FROM active_sessions WHERE last_seen>now()-interval '45 seconds'")[0][0]
+    if active:
+        print("MASTER_QA_ACTIVE_SESSIONS="+str(active),file=sys.stderr)
+        raise RuntimeError("Other active sessions present")
     assert not status() and not (Path("/opt/irangate/database/clients")/(name+".json")).exists()
     print(json.dumps({"ready":True}))
 elif action=="create":
@@ -130,7 +142,12 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
     subprocess.run(ssh+["-M","-f","-N","-o","ControlPersist=no",host],check=True)
     def remote(action):
         p=run(ssh+["-o","BatchMode=yes",host,"python3 - "+action+" "+name+" "+RELEASE],
-              timeout=210,stdin=REMOTE)
+              timeout=210,stdin=REMOTE,required=False)
+        if p.returncode:
+            for line in p.stderr.splitlines():
+                if re.fullmatch(r"MASTER_QA_ERROR type=[A-Za-z_][A-Za-z_0-9]* line=\d+ sqlstate=(?:None|[A-Z0-9]{5})",line) or re.fullmatch(r"MASTER_QA_ACTIVE_SESSIONS=\d+",line):
+                    print(line,flush=True)
+            raise RuntimeError("remote "+action+" failed (exit "+str(p.returncode)+")")
         return json.loads(p.stdout)
     attempted=False
     namespace=False
