@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Lab-only real local-kernel VPN probe. Creates and retires one random account.
-No package installation, production route/firewall changes, or external traffic.
+No package installation or external traffic. On the marked lab only, a
+single temporary ICMP exception is scoped to the test WG peer and target.
 An external client and remote-node probe remain separate release requirements.
 """
 import configparser
@@ -11,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -47,7 +49,7 @@ def stop_signal(signum,frame):
     raise KeyboardInterrupt
 
 signal.signal(signal.SIGTERM,stop_signal)
-for cmd in ("ip","wg","openvpn","ping","swanctl","unshare","mount","systemctl"):
+for cmd in ("ip","wg","openvpn","ping","swanctl","unshare","mount","systemctl","iptables"):
     if not shutil.which(cmd):
         raise SystemExit("NOT_RUN: required local client binary missing: "+cmd)
 charon=next((str(p) for p in (Path("/usr/lib/ipsec/charon"),Path("/usr/sbin/charon-systemd"),Path("/usr/lib/ipsec/charon-systemd")) if p.is_file()),None)
@@ -125,6 +127,8 @@ procs={}
 created=False
 success=False
 cleanup_ok=True
+qa_rule=None
+wg_server_iface=None
 with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
     work=Path(directory)
     nets={}
@@ -165,8 +169,29 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         if kind=="ike" and "ikevip" in nets:
             args+=["-I",nets["ikevip"]]
         return nsrun(kind,*args,target,required=False,timeout=limit).returncode==0
+    def wg_handshake():
+        rows=nsrun("wg","wg","show","qa0","latest-handshakes",required=False).stdout.splitlines()
+        return any(len(row.split())==2 and row.split()[1].isdigit() and int(row.split()[1])>0 for row in rows)
+    def diagnostics(kind):
+        print("QA_DIAGNOSTIC",kind,"ACCOUNT",state(),"SOURCES",sorted(sources()),flush=True)
+        if kind=="wg" and wg_server_iface:
+            print("WG_HANDSHAKE_OBSERVED",wg_handshake(),flush=True)
+            public=nsrun("wg","wg","show","qa0","public-key",required=False).stdout.strip()
+            peers=run("wg","show",wg_server_iface,"peers",required=False).stdout.split()
+            print("WG_SERVER_TEST_PEER_ATTACHED",bool(public and public in peers),flush=True)
+            # Only numeric transfer counters for this peer, never its key.
+            for row in run("wg","show",wg_server_iface,"transfer",required=False).stdout.splitlines():
+                fields=row.split()
+                if len(fields)==3 and fields[0]==public:
+                    print("WG_SERVER_TEST_PEER_RX_TX",fields[1],fields[2],flush=True)
+        route=nsrun(kind,"ip","route","get",target,required=False)
+        print("QA_TARGET_ROUTE",route.stdout.strip(),flush=True)
     def observe(kind,source,prior,old=None):
-        wait(kind.upper()+"_DATA_PLANE",lambda:ping(kind),seconds=65)
+        try:
+            wait(kind.upper()+"_DATA_PLANE",lambda:ping(kind),seconds=65)
+        except RuntimeError:
+            diagnostics(kind)
+            raise
         # Send bounded real data through the tunnel; never modify counters.
         ping(kind,count=80,interval=".02",size=1200,limit=10)
         wait(kind.upper()+"_USAGE_AND_SINGLE_SESSION",lambda:state()[1]>prior and one_source(source),seconds=110)
@@ -234,6 +259,37 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
         nsrun("wg","ip","addr","add",address,"dev","qa0")
         nsrun("wg","ip","link","set","qa0","up")
         nsrun("wg","ip","route","add",target+"/32","dev","qa0")
+        matches=[i for i in run("wg","show","interfaces").stdout.split()
+                 if run("wg","show",i,"public-key").stdout.strip()==peer["PublicKey"].strip()]
+        assert len(matches)==1,"could not identify the exact server WireGuard interface"
+        wg_server_iface=matches[0]
+        # The production policy deliberately rejects ordinary traffic from
+        # WG to host services. First prove an authenticated tunnel without
+        # changing that policy, then allow only this lab ICMP echo request.
+        def handshake_probe():
+            ping("wg",count=1,limit=4)
+            return wg_handshake()
+        try:
+            wait("WG_AUTHENTICATED_HANDSHAKE",handshake_probe,45)
+        except RuntimeError:
+            diagnostics("wg")
+            raise
+        if not ping("wg"):
+            chain=[shlex.split(l) for l in run("iptables","-w","5","-t","filter","-S","INPUT").stdout.splitlines()
+                   if l.startswith("-A INPUT ")]
+            generic=["-A","INPUT","-i",wg_server_iface,"-j","DROP"]
+            positions=[i for i,row in enumerate(chain,1) if row==generic]
+            if len(positions)!=1:
+                diagnostics("wg")
+                raise RuntimeError("QA host ICMP blocked; expected WG host-access rule not uniquely found")
+            # Insert before the known generic drop, not before earlier
+            # rules. Do not edit the existing production policy.
+            candidate=["-i",wg_server_iface,"-s",str(ipaddress.ip_interface(address).ip)+"/32",
+                       "-d",target+"/32","-p","icmp","--icmp-type","echo-request",
+                       "-m","comment","--comment","surena-live-qa-"+suffix,"-j","ACCEPT"]
+            qa_rule=candidate
+            run("iptables","-w","5","-t","filter","-I","INPUT",str(positions[0]),*qa_rule)
+            print("WG_LAB_SCOPED_ICMP_EXCEPTION_ADDED",flush=True)
         observe("wg","wireguard",initial)
 
         # OpenVPN: preserve actual certificates, pin remote to lab underlay,
@@ -359,6 +415,19 @@ secrets {{
         print("LIVE_HOURLY_AUDIT_EXACT=PASS",audit,flush=True)
         success=True
     finally:
+        if qa_rule is not None:
+            base=("iptables","-w","5","-t","filter")
+            present=run(*base,"-C","INPUT",*qa_rule,required=False)
+            if present.returncode==0:
+                deleted=run(*base,"-D","INPUT",*qa_rule,required=False)
+                if deleted.returncode!=0 or run(*base,"-C","INPUT",*qa_rule,required=False).returncode!=1:
+                    cleanup_ok=False
+                    print("WG_LAB_ICMP_EXCEPTION_CLEANUP_FAILED",suffix,flush=True)
+                else:
+                    print("WG_LAB_ICMP_EXCEPTION_REMOVED=PASS",flush=True)
+            elif present.returncode!=1:
+                cleanup_ok=False
+                print("WG_LAB_ICMP_EXCEPTION_CHECK_FAILED",suffix,flush=True)
         for key in list(procs):
             halt(key)
         for ns in reversed(namespaces):
@@ -380,3 +449,4 @@ if not success or not cleanup_ok:
     raise SystemExit(1)
 print("LOCAL_THREE_PROTOCOL_LIVE_QA=PASS")
 print("EXTERNAL_CLIENT_AND_REMOTE_NODE_PROBE=NOT_TESTED")
+print("PRODUCTION_FORWARDING_POLICY_PROBE=NOT_TESTED")
