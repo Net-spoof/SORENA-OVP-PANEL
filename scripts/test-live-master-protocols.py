@@ -226,6 +226,13 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
                 raise RuntimeError("newest tunnel lost traffic after older probe")
             print(old.upper()+"_TO_"+kind.upper()+"_NEWEST_WINS=PASS")
         print("ACCOUNT",state(),"SOURCES",sorted(sources()),flush=True)
+    def verified_eviction(source):
+        rows=query("""SELECT details FROM enforcement_events
+            WHERE client_name=%s AND event_type='connection_kill'
+              AND reason='connection_limit' ORDER BY id""",(name,))
+        return any(isinstance(row[0],dict) and
+                   any(item.get("source_id")==source and item.get("ok") is True
+                       for item in row[0].get("killed",[])) for row in rows)
     def setup_ns(kind,i):
         ns="sqa"+suffix+str(i)
         link="sqh"+suffix+str(i)
@@ -365,6 +372,12 @@ with tempfile.TemporaryDirectory(prefix="surena-live-qa-") as directory:
             raise
         nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0")
         observe("ovpn","local",prior,"wg")
+        assert verified_eviction("wireguard"),"no successful WG connection-limit eviction event"
+        # Stop ONLY the evicted lab client's interface, after proving the
+        # server actually evicted it. A queued WG handshake can otherwise
+        # reconnect after the 30s hold and legitimately evict the new SA.
+        nsrun("wg","ip","link","set","qa0","down")
+        print("EVICTED_WG_CLIENT_QUIESCED=PASS",flush=True)
 
         # IKEv2: separate daemon, network namespace, private /run and VICI
         # socket; use only the lab CA, never skip server identity validation.
@@ -442,7 +455,7 @@ secrets {{
         # No default route. A narrow underlay route lets kernel-netlink
         # resolve the protected selector; verify a negotiated SA separately.
         nsrun("ike","ip","route","add",target+"/32","via",nets["ike"][1])
-        p=launch("ike","charon",["unshare","--mount","--propagation","private",
+        ike_proc=launch("ike","charon",["unshare","--mount","--propagation","private",
             "sh","-ec",'mount --bind "$2" /run; mount --bind "$3" /etc/swanctl; echo QA_PRIVATE_RUN_MOUNTED; exec "$1"',"sh",charon,str(private_run),str(ike_dir)],env=env)
         print("IKEV2_CLIENT_DAEMON",Path(charon).name,flush=True)
         def ike_diagnostics():
@@ -462,12 +475,12 @@ secrets {{
                 "STARTUP":r"Starting IKE charon daemon|Starting charon-systemd",
                 "AUTH":r"AUTHENTICATION_FAILED|authentication.*failed|no trusted.*public key",
             }
-            print("IKEV2_DAEMON_EXIT_CODE",p.poll(),flush=True)
+            print("IKEV2_DAEMON_EXIT_CODE",ike_proc.poll(),flush=True)
             print("IKEV2_PRIVATE_SOCKET_CANDIDATES",[(str(x),x.is_socket()) for x in socket_paths],flush=True)
             print("IKEV2_VICI_ERROR_CATEGORY",vici_error,flush=True)
-            if p.poll() is None:
+            if ike_proc.poll() is None:
                 try:
-                    print("IKEV2_DAEMON_SECURITY_PROFILE",(Path("/proc")/str(p.pid)/"attr/current").read_text().strip(),flush=True)
+                    print("IKEV2_DAEMON_SECURITY_PROFILE",(Path("/proc")/str(ike_proc.pid)/"attr/current").read_text().strip(),flush=True)
                 except OSError:
                     pass
             print("IKEV2_DIAGNOSTIC",",".join(k for k,v in categories.items() if re.search(v,log,re.I)) or "UNKNOWN",flush=True)
@@ -481,8 +494,8 @@ secrets {{
             # mount namespace, without changing AppArmor or host permissions.
             # Never connect until the private mounts and namespace identities
             # are positively verified, including the actual socket inode.
-            assert p.poll() is None
-            proc=Path("/proc")/str(p.pid)
+            assert ike_proc.poll() is None
+            proc=Path("/proc")/str(ike_proc.pid)
             def same(a,b):
                 return os.path.samestat(os.stat(a),os.stat(b))
             assert not same(proc/"ns/mnt","/proc/self/ns/mnt")
@@ -492,11 +505,11 @@ secrets {{
             assert same(proc/"root/etc/swanctl",ike_dir)
             assert chosen_socket is not None and chosen_socket.is_socket()
             assert same(proc/"root/run/charon.vici",chosen_socket)
-            return run("nsenter","--target",str(p.pid),"--mount","--net","--",
+            return run("nsenter","--target",str(ike_proc.pid),"--mount","--net","--",
                        "swanctl",*args,"--uri",uri,env=ctl_env,**kw)
         def vici_ready():
             global chosen_socket,vici_error
-            if p.poll() is not None:
+            if ike_proc.poll() is not None:
                 raise RuntimeError("independent IKEv2 daemon exited")
             for candidate in socket_paths:
                 if not candidate.is_socket():
@@ -526,6 +539,9 @@ secrets {{
         nets["ikevip"]=vip[0]
         assert "ESTABLISHED" in swan("--list-sas").stdout
         observe("ike","ikev2",prior,"ovpn")
+        assert verified_eviction("local"),"no successful OpenVPN connection-limit eviction event"
+        halt("ovpn")
+        print("EVICTED_OVPN_CLIENT_QUIESCED=PASS",flush=True)
 
         # Cross the real account quota with bounded ICMP traffic on the
         # remaining tunnel. No synthetic SQL usage or forced block.
@@ -565,6 +581,9 @@ secrets {{
             wait("AGGREGATE_QUOTA_BLOCK",quota_blocked,seconds=120)
         except RuntimeError:
             print("QUOTA_FINAL_ACCOUNT",state(),"SOURCES",sorted(sources()),flush=True)
+            print("QUOTA_FAILURE_EVENTS",query("""SELECT event_type,reason,
+                details->'killed' FROM enforcement_events
+                WHERE client_name=%s ORDER BY id""",(name,)),flush=True)
             raise
         print("QUOTA_BLOCK_ACCOUNT",state(),flush=True)
         def all_backends_blocked():
@@ -580,8 +599,14 @@ secrets {{
                     and (details.get("ikev2") or {}).get("ok") is True)
         wait("QUOTA_ALL_LOCAL_BACKENDS_ACK",all_backends_blocked,seconds=120)
         wait("NO_ACTIVE_SESSIONS_AFTER_QUOTA",lambda:not sources(),seconds=100)
-        if ping("ike") or ping("wg"):
-            raise RuntimeError("blocked account still passes traffic")
+        if ping("ike"):
+            raise RuntimeError("blocked IKEv2 account still passes traffic")
+        # Reactivate the quiesced client only AFTER the quota block is
+        # independently verified. Do not mistake a down link for denial.
+        nsrun("wg","ip","link","set","qa0","up")
+        nsrun("wg","ip","route","replace",target+"/32","dev","qa0")
+        if ping("wg"):
+            raise RuntimeError("blocked WireGuard account still passes traffic")
         # A prior connection-limit kick can also stop WG traffic, so
         # require an actual quota-block acknowledgement and peer removal.
         public=nsrun("wg","wg","show","qa0","public-key").stdout.strip()
@@ -595,7 +620,10 @@ secrets {{
         nsrun("ovpn","ip","route","replace",target+"/32","dev","qa0",required=False)
         if ping("ovpn"):
             raise RuntimeError("blocked OpenVPN account reconnected")
-        if ike_start(required=False).returncode==0:
+        if not one_source("ikev2") and "ESTABLISHED" in swan("--list-sas").stdout:
+            raise RuntimeError("blocked IKEv2 SA remains established")
+        result=ike_start(required=False)
+        if result.returncode==0 or "ESTABLISHED" in swan("--list-sas").stdout:
             raise RuntimeError("blocked IKEv2 account reauthenticated")
         print("QUOTA_RECONNECT_PROBES_DENIED=PASS")
         print("WG_RECONNECT_AFTER_SESSION_HOLD_EXPIRY=NOT_TESTED")
