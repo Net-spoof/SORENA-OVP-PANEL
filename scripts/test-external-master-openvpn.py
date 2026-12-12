@@ -116,8 +116,9 @@ elif action=="final":
     tracked=bool(streams) and all(re.fullmatch(r"local@v7-[0-9a-f]{32}",s[0]) for s in streams)
     journal=Path("/var/lib/surena-openvpn-accounting")
     done=tracked and all((journal/"done"/s[0].removeprefix("local@v7-")).is_file() for s in streams)
+    pending=tracked and any((journal/"finals"/(s[0].removeprefix("local@v7-")+".json")).is_file() for s in streams)
     print(json.dumps({"state":row,"streams":len(streams),"tracked":tracked,
-        "acked":done,"connected":sum(bool(s[2]) for s in streams)}))
+        "acked":done,"final_pending":pending,"connected":sum(bool(s[2]) for s in streams)}))
 elif action=="retire":
     if (Path("/opt/irangate/database/clients")/(name+".json")).exists():
         request("DELETE","/api/clients/"+name)
@@ -258,7 +259,8 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
         with (work/"openvpn.log").open("wb") as log:
             proc=subprocess.Popen(["ip","netns","exec",ns,"openvpn","--config",str(cfg),
                 "--proto","udp4","--dev","qa0","--dev-type","tun","--route-nopull",
-                "--script-security","1","--connect-retry-max","1","--remap-usr1","SIGTERM"],
+                "--script-security","1","--connect-retry-max","1","--remap-usr1","SIGTERM",
+                "--explicit-exit-notify","3"],
                 stdout=log,stderr=subprocess.STDOUT)
         for _ in range(40):
             if relay_errors or proc.poll() is not None:
@@ -316,16 +318,33 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
         print("EXTERNAL_OVPN_UDP_RELAY_TX_RX",relay_counts,flush=True)
         # Retire only after the actual disconnect hook has been consumed and
         # acknowledged. Deleting the account earlier could skip final billing.
+        # UDP has no transport close. Ask OpenVPN itself to send its
+        # authenticated exit notification, and keep the UDP relay alive.
+        # With keepalive 10 120, server-side ping-restart can be 240s.
+        # Allow that fallback too; do not kill the server session via API.
+        prior_relay_tx=relay_counts[0]
         proc.terminate()
-        proc.wait(timeout=15)
-        for _ in range(60):
+        proc.wait(timeout=20)
+        print("EXTERNAL_OVPN_CLIENT_EXIT",proc.returncode,
+              "relay_tx_after_signal",relay_counts[0]-prior_relay_tx,flush=True)
+        if proc.returncode!=0:
+            raise RuntimeError("OpenVPN client did not exit cleanly")
+        deadline=time.monotonic()+300
+        report_at=time.monotonic()+30
+        final=None
+        while time.monotonic()<deadline:
+            if relay_errors:
+                raise RuntimeError("UDP relay failed during disconnect")
             final=remote("final")
             row=final["state"]
             if (row and not row[2] and row[1]>=1024 and row[1]==row[4]==row[6]
                     and row[5]==0 and final["tracked"] and final["acked"]
                     and final["connected"]==0 and final["streams"]==1):
                 break
-            time.sleep(2)
+            if time.monotonic()>=report_at:
+                print("EXTERNAL_OVPN_FINAL_WAIT",final,flush=True)
+                report_at=time.monotonic()+30
+            time.sleep(3)
         else:
             print("EXTERNAL_OVPN_FINAL_DIAGNOSTIC",final,flush=True)
             raise RuntimeError("final counter not acknowledged")
