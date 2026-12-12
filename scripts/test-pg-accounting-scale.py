@@ -241,6 +241,9 @@ with tempfile.TemporaryDirectory() as tmp:
         def restore_fixture(stage):
             with patch.object(backup_import,"db_settings",return_value=settings):
                 backup_import.restore_postgres(stage)
+        def activate_restored_fixture():
+            with patch.object(backup_import,"db_settings",return_value=settings):
+                return backup_import.migrate_restored_hourly_audit()
         legacy_fingerprint=fingerprint(essential_tables+history_tables)
         legacy_dump=dump_fixture("legacy-full","full")
     raw_before=query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")
@@ -477,22 +480,31 @@ with tempfile.TemporaryDirectory() as tmp:
         restore_fixture(compact_dump)
         assert fingerprint(essential_tables)=={t:full_fingerprint[t] for t in essential_tables}
         assert all(v[0]==0 for v in fingerprint(history_tables).values())
-        with psycopg2.connect(dsn) as db,db.cursor() as cur:
-            assert migration.migrate(cur)=="ALREADY_ENABLED"
+        assert activate_restored_fixture()=="ALREADY_ENABLED"
         print("HOURLY_COMPACT_RESTORE_PASS essential state exact; historical data intentionally omitted")
         restore_fixture(legacy_dump)
         assert fingerprint(essential_tables+history_tables)==legacy_fingerprint
         assert query("SELECT to_regclass('public.surena_hourly_audit_uidx')") == [(None,)]
-        with psycopg2.connect(dsn) as db,db.cursor() as cur:
-            assert migration.migrate(cur)=="ENABLED"
-        print("LEGACY_BACKUP_REMIGRATION_PASS")
+        legacy_raw=query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")
+        assert activate_restored_fixture()=="ENABLED"
+        assert activate_restored_fixture()=="ALREADY_ENABLED"
+        assert fingerprint(essential_tables)=={t:legacy_fingerprint[t] for t in essential_tables}
+        assert query("SELECT id,changed_at,client_name,old_total,new_total,delta_total,query_text FROM traffic_totals_audit ORDER BY id")==legacy_raw
+        print("LEGACY_BACKUP_REMIGRATION_PASS automatic restore helper; prior usage and audit preserved")
         restore_fixture(full_dump)
         assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        assert activate_restored_fixture()=="ALREADY_ENABLED"
+        assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        # An old code writer does not opt in to hourly rollups. It must
+        # remain usable after a code-only rollback. Roll back this fixture
+        # transaction so the full-backup fingerprint stays exact.
         with psycopg2.connect(dsn) as db,db.cursor() as cur:
-            assert migration.migrate(cur)=="ALREADY_ENABLED"
-        # Resume normal accounting after restore. A duplicate snapshot must
-        # not bill again; the final snapshots were already committed.
-        # Legacy/raw writers were exercised above and still record changes.
+            cur.execute("UPDATE traffic_totals SET rx_bytes=rx_bytes+1,total_bytes=total_bytes+1 WHERE client_name='load-0000'")
+            cur.execute("SELECT hourly_bucket,delta_total FROM traffic_totals_audit WHERE client_name='load-0000' ORDER BY id DESC LIMIT 1")
+            assert cur.fetchone()==(None,1)
+            db.rollback()
+        assert fingerprint(essential_tables+history_tables)==full_fingerprint
+        print("LEGACY_WRITER_AFTER_MIGRATION_PASS")
         print("HOURLY_FULL_RESTORE_PASS essential state and complete audit history exact")
     print("NEWEST_SESSION_PRIORITY_PASS 20 ordered protocol/port pairs and limit=3")
     print(f"POSTGRES_INTEGRATION_PASS {n} accounts / {n*2} node sessions: first={elapsed:.2f}s replay={replay:.2f}s")

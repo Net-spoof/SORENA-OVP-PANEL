@@ -395,7 +395,7 @@ python3 "$SRC/scripts/test-logrotate-access.py"
 bash "$SRC/scripts/test-ikev2-credential-integrity.sh"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-import-wrapper"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-export-wrapper"
-python3 -m py_compile "$SRC/deploy/master/scripts/irangate-backup-v2-export.py" "$SRC/deploy/master/scripts/irangate-backup-v2-import.py" "$SRC/scripts/backup-v2/ikev2-credential-guard.py"
+python3 -m py_compile "$SRC/deploy/master/scripts/irangate-backup-v2-export.py" "$SRC/deploy/master/scripts/irangate-backup-v2-import.py" "$SRC/deploy/master/scripts/irangate-pg-hourly-audit.py" "$SRC/scripts/backup-v2/ikev2-credential-guard.py"
 python3 "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --self-test
 python3 "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --live
 python3 "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" --self-test
@@ -430,7 +430,7 @@ for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
          irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
     if [[ -e "/usr/local/bin/$f" || -L "/usr/local/bin/$f" ]]; then
         cp -a "/usr/local/bin/$f" "$BACK/bin/"
     else
@@ -544,7 +544,7 @@ if [[ -d /var/lib/surena-openvpn-accounting/done ]]; then
     chmod 0711 /var/lib/surena-openvpn-accounting/done
 fi
 for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"
 done
 if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then
@@ -575,6 +575,10 @@ install -m 0755 "$SRC/scripts/backup-v2/irangate-backup-v2-import-wrapper" \
 rm -rf -- "$FRONT"
 cp -a "$SRC/webpanel/frontend" "$FRONT"
 ln -sfn /usr/local/bin/ovp-panel /usr/local/bin/surena-panel
+# A verified encrypted PostgreSQL backup already exists. The additive
+# migration is compatible with older writers, which still log raw records.
+# Code rollback deliberately retains the additive schema and live history.
+python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply || die "Hourly audit migration failed; no destructive database recovery attempted"
 if (( STAGING_FAULT )); then die "ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE"; fi
 systemctl start irangate-webpanel
 OK=0
