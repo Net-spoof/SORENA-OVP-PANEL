@@ -8,11 +8,12 @@ import csv
 import json
 import os
 import subprocess
+import shlex
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND, tracked_live_sample
+from irangate_local_snapshot import SESSION_FILE, FINAL_SPOOL, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND, tracked_live_sample, read_spool_json
 
 OUT = SESSION_FILE
 STATUS_PATHS = [
@@ -322,19 +323,70 @@ END
         payload["sessions"][0].pop("connected_since")
         path.write_text(json.dumps(payload))
         assert read_snapshot(path) == (True, [], 1)
+    tracked=dict(v2_row,client_name="tracked")
+    pending=dict(v2_row,client_name="pending")
+    legacy=dict(v2_row,client_name="legacy",status_file="/etc/openvpn/legacy.log")
+    results=iter([("a"*32,False),(None,False),(None,False)])
+    rows,rejected=authenticated_rows([tracked,pending,legacy],{v2_row["status_file"]},lambda row:next(results))
+    assert rejected==1 and [r["client_name"] for r in rows]==["tracked","legacy"]
+    assert rows[0]["final_accounting_id"]=="a"*32
+    assert authenticated_rows([pending],set(),lambda row:(None,False))==([pending],0)
+    print("OPENVPN_V7_ADMISSION_STATUS_REGRESSION=PASS")
     print("local_status_snapshot_self_test = PASS")
 
 
-def main():
-    payload, quarantined, origin = choose_snapshot(read_status_files())
+def v7_listener_ids(spool=FINAL_SPOOL):
+    if not (spool/"enabled").is_file():
+        return set()
+    mapping=read_spool_json(spool/"listener-map.json")
+    if not mapping or any(not isinstance(k,str) or not k.startswith("management:")
+                          or not isinstance(v,str) or not v.startswith("/etc/openvpn/")
+                          for k,v in mapping.items()):
+        raise ValueError("invalid V7 listener map")
+    managed=set(mapping) | {str(Path(v).resolve()) for v in mapping.values()}
+    # Extra locations created after activation may not be in the old map.
+    # Only require V7 proof when the location actually has the V7 hook.
+    for path in local_port_status_paths():
+        ident=Path(path).name.removeprefix("openvpn-status-port-").removesuffix(".log")
+        conf=Path("/etc/openvpn")/("server-"+ident+".conf")
+        try:
+            for line in conf.read_text().splitlines():
+                fields=shlex.split(line,comments=True)
+                if len(fields)!=2 or fields[0]!="client-connect":
+                    continue
+                args=shlex.split(fields[1])
+                if args[:3]==["/usr/local/bin/irangate-openvpn-accounting-hook.py","connect",path]:
+                    managed.add(str(Path(path).resolve()))
+        except (OSError,ValueError):
+            print("OPENVPN_V7_EXTRA_LISTENER_CONFIG_UNVERIFIED",flush=True)
+    return managed
+
+
+def authenticated_rows(rows, managed, tracker=tracked_live_sample):
+    # CLIENT_LIST can contain an in-progress TLS/client-connect attempt.
+    # For an idle-activated V7 listener, admission requires a durable start.
+    # Do NOT filter by account block state: authenticated sessions being
+    # evicted must retain their counters and final accounting.
     accepted=[]
-    for row in payload["sessions"]:
-        token,stale=tracked_live_sample(row)
+    untracked=0
+    for row in rows:
+        token,stale=tracker(row)
         if stale:
+            continue
+        if not token and row["status_file"] in managed:
+            untracked+=1
             continue
         if token:
             row["final_accounting_id"]=token
         accepted.append(row)
+    return accepted,untracked
+
+
+def main():
+    payload, quarantined, origin = choose_snapshot(read_status_files())
+    accepted,untracked=authenticated_rows(payload["sessions"],v7_listener_ids())
+    if untracked:
+        print("OPENVPN_V7_UNTRACKED_STATUS_ROWS_NOT_ADMITTED",untracked,flush=True)
     payload["sessions"]=accepted
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".json.tmp")

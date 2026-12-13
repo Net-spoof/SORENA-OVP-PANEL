@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 import time
@@ -16,6 +17,7 @@ from datetime import datetime,timezone
 from pathlib import Path
 
 SPOOL=Path("/var/lib/surena-openvpn-accounting")
+BLOCK_DIR=Path("/etc/openvpn/blocked-clients")
 QUARANTINE_WARNING_THRESHOLD=4096
 
 def atomic_file(path,data,exclusive=False):
@@ -208,17 +210,36 @@ def quarantine_status():
                        fs.f_bavail*fs.f_frsize<256*1024*1024 or int(legacy["count"])>0}
 
 
+def require_quota_admission(env):
+    # A permission failure must not look like a missing block marker.
+    # Preserve the listener-specific ACL hook as a separate gate.
+    name=env.get("common_name","")
+    if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name) or name in (".",".."):
+        raise ValueError("invalid client")
+    if not stat.S_ISDIR(BLOCK_DIR.stat().st_mode) or not os.access(BLOCK_DIR,os.X_OK):
+        raise PermissionError("quota guard unavailable")
+    try:
+        (BLOCK_DIR/name).lstat()
+    except FileNotFoundError:
+        if not BLOCK_DIR.is_dir():
+            raise PermissionError("quota guard unavailable")
+        return
+    raise PermissionError("quota blocked")
+
+
 def main():
     if sys.argv[1:]==["--quarantine-status"]:
         print(json.dumps(quarantine_status(),separators=(",",":")))
         return 0
     action,listener=sys.argv[1:3]
     if action=="connect":
+        require_quota_admission(os.environ)
         original=sys.argv[3]
         if original!="-":
             result=subprocess.run([original,*sys.argv[4:]],check=False)
             if result.returncode:
                 return result.returncode
+        require_quota_admission(os.environ)
         record_connect(listener,os.environ)
     elif action=="disconnect":
         record_disconnect(listener,os.environ)

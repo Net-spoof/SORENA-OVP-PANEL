@@ -22,7 +22,8 @@ from pathlib import Path
 
 import psycopg2
 
-REV="9f6291bf042cafe51b60f95fa39239351402d8ba"
+REV=os.environ.get("SURENA_QA_REV","9f6291bf042cafe51b60f95fa39239351402d8ba")
+assert re.fullmatch(r"[0-9a-f]{40}",REV)
 assert os.geteuid()==0
 assert os.uname().nodename=="jsjss"
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
@@ -691,10 +692,22 @@ secrets {{
                 raise RuntimeError("WG traffic resumed after quota block")
             assert quota_blocked(),"quota block disappeared"
             assert public not in run("wg","show",wg_server_iface,"peers").stdout.split(),"blocked WG peer reattached"
-            assert not sources(),"blocked account obtained a fresh session"
+            if ping("ovpn",count=1,limit=4):
+                raise RuntimeError("OpenVPN traffic resumed after quota block")
+            if "ESTABLISHED" in swan("--list-sas").stdout:
+                raise RuntimeError("IKEv2 SA reestablished after quota block")
+            unexpected=sources()
+            if unexpected:
+                print("BUG_SOURCE",sorted(unexpected),flush=True)
+                print("BUG_ACCOUNT",state(),flush=True)
+                print("BUG_ACTIVE_SESSIONS",query(
+                    "SELECT source_id,last_seen,connected_since FROM active_sessions WHERE client_name=%s",(name,)),flush=True)
+                diagnostics("wg")
+                raise AssertionError("blocked account obtained a fresh session")
             attempts+=1
             time.sleep(3)
         print("WG_RECONNECT_AFTER_SESSION_HOLD_EXPIRY=PASS",attempts,flush=True)
+        print("OPENVPN_IKEV2_DENIAL_DURING_HOLD_EXPIRY=PASS",attempts,flush=True)
         audit=query("""SELECT COALESCE(sum(delta_total),0),
             COALESCE(sum(hourly_event_count),0)
             FROM traffic_totals_audit

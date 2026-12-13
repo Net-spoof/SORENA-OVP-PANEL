@@ -14,6 +14,26 @@ with tempfile.TemporaryDirectory() as tmp:
     hook.SPOOL=snapshots.FINAL_SPOOL=Path(tmp)
     for name in ("starts","finals"):
         (hook.SPOOL/name).mkdir()
+    hook.BLOCK_DIR=Path(tmp)/"blocked-clients"
+    hook.BLOCK_DIR.mkdir()
+    from unittest.mock import patch
+    with patch.dict(hook.os.environ,{"common_name":"blocked-test"},clear=True),patch.object(hook.sys,"argv",["hook","connect","/test/openvpn-status.log","-"]):
+        (hook.BLOCK_DIR/"blocked-test").touch()
+        try:
+            hook.main()
+            raise AssertionError("blocked connect admitted")
+        except PermissionError:
+            pass
+        assert not list((hook.SPOOL/"starts").iterdir())
+        (hook.BLOCK_DIR/"blocked-test").unlink()
+        with patch.object(hook.os,"access",return_value=False):
+            try:
+                hook.require_quota_admission(hook.os.environ)
+                raise AssertionError("inaccessible quota guard admitted")
+            except PermissionError:
+                pass
+        hook.require_quota_admission(hook.os.environ)
+    print("OPENVPN_V7_QUOTA_ADMISSION_GUARD=PASS")
     listener="/test/openvpn-status.log"
     env=dict(common_name="test-user",time_unix=str(int(time.time())),ifconfig_pool_remote_ip="10.8.0.2",trusted_ip="192.0.2.1",trusted_port="1234",bytes_received="1200000",bytes_sent="100")
     start=hook.record_connect(listener,env)
