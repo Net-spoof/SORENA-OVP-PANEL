@@ -131,3 +131,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert v7.plan(conf)[0]==configured
 assert "OPENVPN_V7_MAINTENANCE_REQUIRED" in s
 print("OPENVPN_V7_IDLE_AND_IDEMPOTENCE_REGRESSION=PASS")
+
+
+# Candidate and rollback writer allowlist must not accept modified code.
+uuid_gate=load("check-node-uuid-upgrade-lab")
+with tempfile.TemporaryDirectory() as tmp:
+    directory=Path(tmp)
+    (directory/"writer.py").write_bytes(b"reviewed writer")
+    allow={"writer.py":(uuid_gate.blob(b"reviewed writer"),)}
+    uuid_gate.check_code(directory,allow)
+    (directory/"writer.py").write_bytes(b"legacy writer")
+    try:uuid_gate.check_code(directory,allow)
+    except RuntimeError:pass
+    else:raise AssertionError("unreviewed rollback accepted")
+    (directory/"writer.py").unlink()
+    (directory/"real.py").write_bytes(b"reviewed writer")
+    (directory/"writer.py").symlink_to(directory/"real.py")
+    try:uuid_gate.check_code(directory,allow)
+    except RuntimeError:pass
+    else:raise AssertionError("symlink writer accepted")
+uuid_gate.check_code(ROOT.parent/"deploy/master/scripts")
+assert s.index('capture --source "$SRC/deploy/master/scripts"') < s.index('CHANGED=1\nif')
+assert 'UUID continuity failed' in s
+assert 'check --baseline "$BACK/uuid-baseline.json" || return 1' in s
+print("UUID_UPGRADE_AND_ROLLBACK_REVIEWED_WRITERS=PASS")

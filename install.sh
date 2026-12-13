@@ -2252,6 +2252,10 @@ main() {
     log_info "Log file: $LOG_FILE"
     echo ""
     check_root
+    if [[ -e /etc/surena-node-uuid-persistent-lab.json || -L /etc/surena-node-uuid-persistent-lab.json ]]; then
+        log_error "Active UUID accounting requires the safe code upgrader, not a fresh installation"
+        exit 1
+    fi
     check_system
     check_tun
     prompt_server_ip

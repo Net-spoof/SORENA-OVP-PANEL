@@ -38,7 +38,12 @@ STAGING_FAULT=0
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
 [[ "$EUID" -eq 0 ]] || die "Must run as root"
-[[ ! -e /etc/surena-node-uuid-persistent-lab.json && ! -L /etc/surena-node-uuid-persistent-lab.json ]] || die "Persistent UUID lab requires journal-aware upgrade; refusing legacy code rollback"
+UUID_ACTIVE=0
+if [[ -e /etc/surena-node-uuid-persistent-lab.json || -L /etc/surena-node-uuid-persistent-lab.json ]]; then
+    [[ "$(hostname)" == jsjss && -f /etc/surena-isolated-test && ! -L /etc/surena-isolated-test && "$(stat -c '%u:%a' /etc/surena-isolated-test)" == 0:600 ]] &&
+        cmp -s /etc/surena-isolated-test /etc/machine-id || die "Persistent UUID upgrade is isolated-lab only"
+    UUID_ACTIVE=1
+fi
 [[ "$MODE" == --preflight || "$MODE" == --apply ]] || die "Usage: --preflight|--apply COMMIT"
 [[ "$REV" =~ ^[a-f0-9]{40}$ ]] || die "Pin an exact 40-character commit"
 for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock timeout ss; do
@@ -309,6 +314,7 @@ rollback_code() {
     # availability but do not claim a verified continuity check.
     [[ -f "$BACK/data-continuity.json.dump.enc" ]] || return 1
     check_data_continuity || return 1
+    python3 -I "$BACK/check-node-uuid-upgrade-lab.py" check --baseline "$BACK/uuid-baseline.json" || return 1
     check_web_access "$BACK/check-master-web-access.py" rollback || return 1
     if (( LEGACY )); then
         "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/legacy-wg.dump.enc" |
@@ -352,6 +358,14 @@ curl -fLsS --retry 2 --connect-timeout 15 --max-time 240 \
 tar -tzf "$WORK/source.tar.gz" >/dev/null || die "Invalid source archive"
 tar -xzf "$WORK/source.tar.gz" --strip-components=1 -C "$WORK/source"
 SRC="$WORK/source"
+# Validate the actual candidate and rollback writers before build or mutation.
+python3 -I "$SRC/scripts/check-node-uuid-upgrade-lab.py" capture --source "$SRC/deploy/master/scripts" > "$WORK/uuid-baseline.json" || die "UUID upgrade preflight refused"
+if (( UUID_ACTIVE )); then
+    [[ "$(cat "$WORK/uuid-baseline.json")" != null ]] || die "UUID activation missing"
+    log "UUID_UPGRADE_PREFLIGHT=PASS"
+else
+    [[ "$(cat "$WORK/uuid-baseline.json")" == null ]] || die "UUID mode without expected marker"
+fi
 [[ -s "$SRC/webpanel/backend/go.mod" ]] || die "Incomplete backend"
 check_web_access "$SRC/scripts/check-master-web-access.py" preflight || die "Unsafe web access; fix HTTP/TLS or supply verified legacy backend external probe before upgrade"
 if (( LEGACY )); then
@@ -426,6 +440,8 @@ mkdir -p "$BACK/bin" "$BACK/sbin" "$BACK/units"
 install -m 0700 "$WORK/build/webpanel" "$BACK/recovery-webpanel"
 install -m 0700 "$SRC/scripts/upgrade-data-guard.py" "$BACK/upgrade-data-guard.py"
 install -m 0700 "$SRC/scripts/check-master-web-access.py" "$BACK/check-master-web-access.py"
+install -m 0700 "$SRC/scripts/check-node-uuid-upgrade-lab.py" "$BACK/check-node-uuid-upgrade-lab.py"
+cp "$WORK/uuid-baseline.json" "$BACK/uuid-baseline.json"
 if (( LEGACY )); then
     install -m 0700 "$SRC/scripts/legacy-master-guard.py" "$BACK/legacy-master-guard.py"
     "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/legacy-wg.dump.enc" < "$WORK/legacy-wg.json"
@@ -457,6 +473,7 @@ cp -a "$FRONT" "$BACK/frontend"
 # Code rollback files above are not user data. Sensitive data is streamed
 # directly into authenticated encryption; no raw dump or tar is created.
 declare -a sensitive=(opt/irangate/webpanel/nodes.json opt/irangate/database/clients)
+if (( UUID_ACTIVE )); then sensitive+=(etc/surena-node-uuid-persistent-lab.json); fi
 declare -A credential_hash
 for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf /etc/irangate/wireguard-master.json; do
     if [[ -f "$f" ]]; then
@@ -517,6 +534,7 @@ if (( TICK_TIMER_WAS_ACTIVE )); then
     systemctl start irangate-pg-usage-tick.service || die "Accounting tick failed before code changes"
 fi
 if (( WG_EXPECTED )); then wg_runtime_health || die "WireGuard stopped before code changes"; fi
+python3 -I "$BACK/check-node-uuid-upgrade-lab.py" check --baseline "$BACK/uuid-baseline.json" --source "$SRC/deploy/master/scripts" || die "UUID state changed before upgrade"
 log "Backups verified. Applying code files only; no user/usage writes."
 CHANGED=1
 if [[ "$WG_WAS_ACTIVE" -eq 1 ]]; then systemctl stop irangate-wireguard.service; fi
@@ -624,6 +642,7 @@ fi
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; recovery required"
 restart_legacy_timers || die "Legacy synchronization timers failed to resume"
 check_data_continuity || die "Data continuity failed; do not overwrite live database automatically"
+python3 -I "$BACK/check-node-uuid-upgrade-lab.py" check --baseline "$BACK/uuid-baseline.json" --source "$SRC/deploy/master/scripts" || die "UUID continuity failed"
 check_web_access "$BACK/check-master-web-access.py" post-upgrade || die "Final web access check failed"
 if (( LEGACY )); then
     "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/legacy-wg.dump.enc" |
