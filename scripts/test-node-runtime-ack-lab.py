@@ -495,7 +495,7 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
         print("REAL_TIMER_REPLAY_AND_LEGACY_EXCLUSION=PASS",flush=True)
         print("REAL_MAIN_DB_AUTOMATIC_ACK_AND_RETAINED_EVIDENCE=PASS",flush=True)
         # Keep a root-only copy of this exact event for isolated restore QA.
-        (ROOT/"main-lab-ack-event.json").write_text(json.dumps(final,separators=(",",":")))
+        (ROOT/"main-lab-ack-event.json").write_text(json.dumps({"live":live,"final":final},separators=(",",":")))
         success=True
     finally:
         if proc is not None and proc.poll() is None:

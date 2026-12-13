@@ -65,6 +65,73 @@ with tempfile.TemporaryDirectory(prefix="surena-tick-uuid-") as directory:
         return time.monotonic()-t
     def totals(name):
         return query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",(name,))
+    # Reuse the exact real node counters, but only in a disposable DB.
+    # No production dump or restore command is allowed here.
+    ack_file=os.environ.get("SURENA_FINAL_ACK_EVENT")
+    if ack_file:
+        from unittest.mock import patch
+        import re
+        assert parts.get("port")=="55439" and parts.get("user")=="postgres"
+        assert set(parts)<= {"dbname","host","port","user"}
+        evidence=json.loads(Path(ack_file).read_text())
+        live=dict(evidence["live"],final=False)
+        final=dict(evidence["final"],final=True)
+        name=live["client_name"]
+        assert re.fullmatch(r"surenaext[0-9a-f]{12}",name)
+        assert all(live[k]==final[k] for k in ("event_id","client_name","connected_since_time_t","real_address","virtual_ip"))
+        assert final["bytes_received"]>=live["bytes_received"] and final["bytes_sent"]>=live["bytes_sent"]
+        assert final["total_bytes"]>live["total_bytes"]
+        account(name)
+        settings={"IRANGATE_DB_NAME":parts["dbname"],"IRANGATE_DB_HOST":parts["host"],
+                  "IRANGATE_DB_PORT":parts["port"],"IRANGATE_DB_USER":parts["user"],
+                  "IRANGATE_DB_PASSWORD":"isolated-unix-socket-fixture"}
+        exporter=load("backup_export",SCRIPTS/"irangate-backup-v2-export.py")
+        importer=load("backup_import",SCRIPTS/"irangate-backup-v2-import.py")
+        def dump(label,profile):
+            stage=root/label;stage.mkdir()
+            with patch.object(exporter,"read_env_file",return_value=settings),patch.dict(os.environ,{"IRANGATE_BACKUP_PROFILE":profile}):
+                exporter.run_pg_dump(stage)
+            assert importer.validate_pg_dump(stage)>0
+            return stage
+        def restore(stage):
+            with patch.object(importer,"db_settings",return_value=settings):
+                importer.restore_postgres(stage)
+                assert importer.migrate_restored_hourly_audit()=="ALREADY_ENABLED"
+        def exact(expected,finalized):
+            assert totals(name)==[(expected["total_bytes"],)]
+            rows=query("""SELECT rx_bytes,tx_bytes,total_bytes,connected,session_fingerprint
+                FROM public.traffic_sources WHERE source_id=%s AND client_name=%s""",
+                ("uuid-qa@v7-"+expected["event_id"],name))
+            assert len(rows)==1
+            r=rows[0]
+            assert r[:4]==(expected["bytes_received"],expected["bytes_sent"],expected["total_bytes"],not finalized)
+            assert r[4].startswith("node-uuid-final:" if finalized else "node-uuid-live:")
+        snap([live]);run();exact(live,False)
+        before=dump("before-final","full")
+        snap([final]);run();exact(final,True)
+        full=dump("after-final-full","full")
+        compact=dump("after-final-compact","compact")
+        for stage,profile in ((full,"FULL"),(compact,"COMPACT")):
+            restore(stage);exact(final,True)
+            snap([live]);run();exact(final,True)
+            snap([final]);run();exact(final,True)
+            assert not query("SELECT 1 FROM active_sessions WHERE source_id='uuid-qa'")
+            audit_total=query("SELECT COALESCE(sum(delta_total),0) FROM traffic_totals_audit WHERE client_name=%s AND hourly_bucket IS NOT NULL",(name,))[0][0]
+            assert audit_total==(final["total_bytes"] if profile=="FULL" else 0)
+            print("NODE_UUID_"+profile+"_BACKUP_REPLAY=PASS",flush=True)
+        restore(before);exact(live,False)
+        # Re-submit the retained acknowledged event from the node, as a
+        # recovery fixture. This is not an automatic production restore hook.
+        snap([final]);run();exact(final,True)
+        snap([final]);run();exact(final,True)
+        assert query("SELECT sum(delta_total) FROM traffic_totals_audit WHERE client_name=%s AND hourly_bucket IS NOT NULL",(name,))==[(final["total_bytes"],)]
+        query("UPDATE traffic_totals SET rx_bytes=0,tx_bytes=0,total_bytes=0 WHERE client_name=%s",(name,))
+        snap([final]);run()
+        assert totals(name)==[(0,)]
+        print("OLDER_BACKUP_RETAINED_ACK_RECOVERY_AND_RESET=PASS",flush=True)
+        print("REAL_EVENT_POSTGRES_BACKUP_ROUNDTRIP=PASS",flush=True)
+        print("AUTOMATIC_PRODUCTION_RESTORE_NOT_ENABLED",flush=True)
+        raise SystemExit(0)
     for name in ("uuiduser","short","other"):account(name)
     live=event("uuiduser",19000,20742)
     final=dict(live,bytes_received=128848,bytes_sent=128855,total_bytes=257703,final=True)
