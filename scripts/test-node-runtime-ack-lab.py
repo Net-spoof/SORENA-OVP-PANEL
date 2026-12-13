@@ -464,15 +464,13 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
         assert proc.returncode==0
         deadline=time.monotonic()+90
         while time.monotonic()<deadline:
-            rows=remote("final")
-            if rows:
-                assert len(rows)==1
-                final=rows[0]
-                break
+            # Let the real tick commit and acknowledge. Read the durable
+            # receipt, not a pending file that may vanish during pagination.
+            systemd("start",UNIT)
             final=receipt(live["event_id"])
             if final is not None:break
             time.sleep(2)
-        else:raise RuntimeError("final record or receipt not observed")
+        else:raise RuntimeError("committed main ACK receipt not observed")
         assert final["event_id"]==live["event_id"]
         assert final["total_bytes"]>=floor1+floor2
         expected=[final["total_bytes"]]*3+[1,0,0]
@@ -491,7 +489,19 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
             assert state(name)==expected
         assert remote("final")==[]
         assert receipt(final["event_id"])==final
+        import urllib.request
+        nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
+        n=[n for n in nodes if n["id"]=="sweden-qa"]
+        assert len(n)==1 and n[0]["agent_url"]=="http://127.0.0.1:8091" and n[0]["public_ip"]==NODE and n[0]["token"]
+        req=urllib.request.Request("http://127.0.0.1:5024/accounting/main-lab-ack-batch",
+            data=json.dumps([final]).encode(),method="POST",
+            headers={"Authorization":"Bearer "+n[0]["token"],"Content-Type":"application/json"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=5) as response:
+            replay=json.load(response)
+        assert replay["success"] is True and not replay["refused"] and len(replay["accepted"])==1
+        assert replay["accepted"][0]["event_id"]==final["event_id"] and replay["accepted"][0]["already_acknowledged"] is True
         assert state(name)==expected
+        print("REAL_MAIN_DB_ACK_RETRY=PASS",flush=True)
         print("REAL_TIMER_REPLAY_AND_LEGACY_EXCLUSION=PASS",flush=True)
         print("REAL_MAIN_DB_AUTOMATIC_ACK_AND_RETAINED_EVIDENCE=PASS",flush=True)
         # Keep a root-only copy of this exact event for isolated restore QA.
