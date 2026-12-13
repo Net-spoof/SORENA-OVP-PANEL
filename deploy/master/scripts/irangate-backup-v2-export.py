@@ -1331,6 +1331,10 @@ def ensure_runtime_state_files() -> None:
 
 
 def main() -> int:
+    # Lab journal restore/replacement must be reconciled before any
+    # filesystem or database mutation. Do not silently drop UUID evidence.
+    if os.path.lexists("/etc/surena-node-uuid-persistent-lab.json"):
+        raise RuntimeError("Persistent UUID lab: full server backup/restore or node replacement requires journal-aware maintenance")
     ensure_runtime_state_files()
     BACKUP_ROOT.mkdir(
         parents=True,

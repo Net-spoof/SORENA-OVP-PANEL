@@ -2915,6 +2915,10 @@ def perform_restore(
     archive_path: Path,
 ) -> dict:
 
+    # Lab journal restore/replacement must be reconciled before any
+    # filesystem or database mutation. Do not silently drop UUID evidence.
+    if os.path.lexists("/etc/surena-node-uuid-persistent-lab.json"):
+        raise RuntimeError("Persistent UUID lab: full server backup/restore or node replacement requires journal-aware maintenance")
     safety_archive: Path | None = None
     validate_destination_panel_env()
 

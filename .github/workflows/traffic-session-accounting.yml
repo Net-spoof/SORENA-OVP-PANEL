@@ -47,6 +47,9 @@ on:
       - 'scripts/test-node-runtime-cutover-lab.py'
       - 'scripts/test-node-runtime-ack-lab.py'
       - 'scripts/run-node-ack-backup-qa-lab.sh'
+      - 'scripts/activate-node-uuid-persistent-lab.py'
+      - 'scripts/node-uuid-persistent-lab.sql'
+      - 'scripts/test-node-uuid-persistent-fence.py'
       - 'scripts/node-final-ledger-lab.py'
       - 'scripts/node-session-ledger-lab.py'
       - 'scripts/test-node-live-final-shadow-lab.py'
@@ -110,6 +113,9 @@ on:
       - 'scripts/test-node-runtime-cutover-lab.py'
       - 'scripts/test-node-runtime-ack-lab.py'
       - 'scripts/run-node-ack-backup-qa-lab.sh'
+      - 'scripts/activate-node-uuid-persistent-lab.py'
+      - 'scripts/node-uuid-persistent-lab.sql'
+      - 'scripts/test-node-uuid-persistent-fence.py'
       - 'scripts/node-final-ledger-lab.py'
       - 'scripts/node-session-ledger-lab.py'
       - 'scripts/test-node-live-final-shadow-lab.py'
@@ -238,6 +244,7 @@ jobs:
         run: |
           createdb -h 127.0.0.1 -U testuser surena_node_final_test
           python3 scripts/test-node-final-ledger.py
+          python3 scripts/test-node-uuid-persistent-fence.py
       - name: PostgreSQL mixed counters, retirement, 3000 accounts and replay
         env:
           SURENA_TEST_DSN: postgresql://testuser:testpass@127.0.0.1:5432/surena_test

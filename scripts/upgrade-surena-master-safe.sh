@@ -38,6 +38,7 @@ STAGING_FAULT=0
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
 [[ "$EUID" -eq 0 ]] || die "Must run as root"
+[[ ! -e /etc/surena-node-uuid-persistent-lab.json && ! -L /etc/surena-node-uuid-persistent-lab.json ]] || die "Persistent UUID lab requires journal-aware upgrade; refusing legacy code rollback"
 [[ "$MODE" == --preflight || "$MODE" == --apply ]] || die "Usage: --preflight|--apply COMMIT"
 [[ "$REV" =~ ^[a-f0-9]{40}$ ]] || die "Pin an exact 40-character commit"
 for cmd in curl tar go python3 systemctl sha256sum pg_dump pg_restore flock timeout ss; do

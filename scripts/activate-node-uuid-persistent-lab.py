@@ -13,7 +13,8 @@ DBENV=Path("/etc/irangate-db.env")
 BIN=Path("/usr/local/bin")
 UNIT="irangate-pg-usage-tick.service"
 TIMER="irangate-pg-usage-tick.timer"
-NAMES=("irangate-pg-usage-tick.py","irangate-node-usage-sync.py")
+NAMES=("irangate-pg-usage-tick.py","irangate-node-usage-sync.py",
+       "irangate-backup-v2-export.py","irangate-backup-v2-import.py","irangate-node-migrate-restore")
 os.umask(0o077)
 assert os.geteuid()==0 and os.uname().nodename=="jsjss"
 lab=Path("/etc/surena-isolated-test")
@@ -128,6 +129,11 @@ def main():
                     cur.execute("""SELECT 1 FROM traffic_sources s JOIN clients c USING(client_name)
                         WHERE s.source_id='sweden-qa' AND c.block_reason IS DISTINCT FROM 'deleted'""")
                     assert not cur.fetchone()
+                    cur.execute("SELECT client_name FROM public.clients WHERE block_reason IS DISTINCT FROM 'deleted'")
+                    nonretired={r[0] for r in cur.fetchall()}
+                    old=json.loads(Path("/opt/irangate/traffic/node_usage_state.json").read_text())["totals"]
+                    assert not any(key.startswith("sweden-qa:") and key.split(":",1)[1] in nonretired
+                                   for key in old),"unsettled legacy state"
                     cur.execute((ROOT/"scripts/node-uuid-persistent-lab.sql").read_text())
                     cur.execute("INSERT INTO public.surena_node_uuid_mode(node_id,not_before,machine_id) VALUES(%s,%s,%s)",("sweden-qa",epoch,machine))
                     for name in NAMES:atomic_file(BIN/name,(ROOT/"deploy/master/scripts"/name).read_bytes(),0o755)
