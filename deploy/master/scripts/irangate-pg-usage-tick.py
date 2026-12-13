@@ -60,12 +60,16 @@ def load_lab_node_uuid_snapshot(path):
     import ipaddress,re
     if not path.is_file() or abs(time.time()-path.stat().st_mtime)>90:
         raise ValueError("missing or stale UUID lab snapshot")
-    data=json.loads(path.read_text())
+    return parse_lab_node_uuid_snapshot(json.loads(path.read_text()))
+
+
+def parse_lab_node_uuid_snapshot(data,expected_source="uuid-qa"):
+    import ipaddress,re
     if not isinstance(data,dict) or data.get("version")!=1 or data.get("complete") is not True:
         raise ValueError("incomplete UUID lab snapshot")
     source=data.get("node_id")
-    if source!="uuid-qa":
-        raise ValueError("only disposable UUID test source supported")
+    if source!=expected_source:
+        raise ValueError("unexpected UUID test source")
     events=data.get("events")
     if not isinstance(events,list) or len(events)>30000:
         raise ValueError("invalid UUID lab batch")
@@ -111,6 +115,68 @@ def load_lab_node_uuid_snapshot(path):
             session_id=token,_node_identity=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest())
         merged[token]=(identity,row)
     return source,[row for _,row in merged.values()]
+
+
+def runtime_lab_config():
+    """Machine-bound, one fresh QA client only; never production activation."""
+    import re,stat
+    marker=Path("/etc/surena-isolated-test")
+    config=Path("/etc/surena-node-uuid-runtime-lab.json")
+    for p in (marker,config):
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
+            raise RuntimeError("invalid root-only lab marker")
+    if (os.geteuid()!=0 or os.uname().nodename!="jsjss" or
+            marker.read_bytes()!=Path("/etc/machine-id").read_bytes() or
+            Path("/opt/surena-releases/CURRENT").read_text().strip()!="cb28a45d83355ab2695eec942a2f67b2b0120c80"):
+        raise RuntimeError("wrong runtime lab host/release")
+    data=json.loads(config.read_text())
+    if (data.get("node_id")!="sweden-qa" or not re.fullmatch(r"surenaext[0-9a-f]{12}",data.get("client_name",""))
+            or type(data.get("not_before")) is not int or data["not_before"]>time.time()+60):
+        raise RuntimeError("invalid runtime lab configuration")
+    return data
+
+def fetch_runtime_lab_snapshot(config):
+    import re,urllib.request
+    nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
+    matches=[n for n in nodes if n["id"]=="sweden-qa"]
+    if len(matches)!=1:
+        raise ValueError("node inventory changed")
+    n=matches[0]
+    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!="13.61.148.112"
+            or not n["token"] or not n["enabled"] or n["is_local"]):
+        raise ValueError("node transport changed")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def page(path):
+        req=urllib.request.Request("http://127.0.0.1:5024"+path,
+            headers={"Authorization":"Bearer "+n["token"],"Cache-Control":"no-cache"})
+        with opener.open(req,timeout=5) as response:
+            raw=response.read(12*1024*1024+1)
+        if len(raw)>12*1024*1024:raise ValueError("oversized response")
+        obj=json.loads(raw)
+        if obj.get("success") is not True or obj.get("capture_only") is not True or obj.get("version")!=1 or not isinstance(obj.get("events"),list):
+            raise ValueError("invalid capture response")
+        return obj
+    obj=page("/accounting/live-batch")
+    if obj.get("complete") is not True:raise ValueError("incomplete live inventory")
+    events=[]
+    for e in obj["events"]:
+        if e["client_name"]!=config["client_name"]:
+            raise ValueError("unexpected live client during isolated rehearsal")
+        events.append(dict(e,final=False))
+    after=""
+    for _ in range(8):
+        obj=page("/accounting/finals?limit=128&after="+after)
+        events.extend(dict(e,final=True) for e in obj["events"] if e["client_name"]==config["client_name"])
+        cursor=obj["next_after"]
+        if cursor is None:break
+        if not isinstance(cursor,str) or not re.fullmatch(r"[0-9a-f]{32}",cursor) or cursor<=after:
+            raise ValueError("invalid final cursor")
+        after=cursor
+    else:raise ValueError("final page budget exceeded")
+    if any(type(e.get("connected_since_time_t")) is not int or e["connected_since_time_t"]<config["not_before"] for e in events):
+        raise ValueError("pre-cutover session refused")
+    return parse_lab_node_uuid_snapshot(dict(version=1,complete=True,node_id="sweden-qa",events=events),"sweden-qa")[1]
 
 
 def load_ike_snapshot(path, max_age_seconds=90):
@@ -613,6 +679,7 @@ ap.add_argument("--initialize-empty-local-v5", action="store_true",
                 help="Fresh install only: finish migration with verified empty inventory")
 ap.add_argument("--self-test", action="store_true")
 ap.add_argument("--node-uuid-lab", action="store_true", help="Disposable database integration only")
+ap.add_argument("--node-uuid-runtime-lab",action="store_true",help="One fresh QA account on isolated master only")
 args = ap.parse_args()
 
 if args.self_test:
@@ -631,6 +698,10 @@ if args.node_uuid_lab:
     if (ENV==Path("/etc/irangate-db.env") or settings.get("dbname")!="surena_node_final_test"
             or not settings.get("host","").startswith("/var/tmp/surena-final-pg.")):
         raise RuntimeError("UUID lab flag requires dedicated local test DB and filesystem")
+
+runtime_config=runtime_lab_config() if args.node_uuid_runtime_lab else None
+if runtime_config and (args.node_uuid_lab or not args.apply):
+    raise RuntimeError("runtime lab requires exclusive apply mode")
 
 # Serialize snapshot and commit, including reset-triggered manual ticks.
 tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
@@ -660,8 +731,19 @@ items.extend(row for _,row in final_batch)
 
 lab_source=None
 lab_rows=[]
+lab_complete=False
 if args.node_uuid_lab:
     lab_source,lab_rows=load_lab_node_uuid_snapshot(NODE.with_name("node_uuid_lab_stats.json"))
+    lab_complete=True
+elif runtime_config:
+    lab_source="sweden-qa"
+    try:
+        lab_rows=fetch_runtime_lab_snapshot(runtime_config)
+        lab_complete=True
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError) as exc:
+        print("NODE_UUID_LAB_FETCH_DEFERRED",type(exc).__name__)
+        # Never fall back to legacy counters for the migrated source.
+        # Other sources still get their normal accounting transaction.
 for x in load_fresh_node_json(NODE):
     if "_node_uuid" in x:
         raise ValueError("UUID counter in legacy snapshot")
@@ -713,8 +795,12 @@ with conn.cursor() as cur:
     cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
     cur.execute("SELECT client_name,block_reason FROM clients")
     known_clients = {name:reason for name,reason in cur.fetchall()}
-    if args.node_uuid_lab:
-        cur.execute("SELECT EXISTS(SELECT 1 FROM traffic_sources WHERE source_id=%s)",(lab_source,))
+    if args.node_uuid_lab or runtime_config:
+        if runtime_config:
+            cur.execute("""SELECT EXISTS(SELECT 1 FROM traffic_sources s JOIN clients c USING(client_name)
+                WHERE s.source_id=%s AND c.block_reason IS DISTINCT FROM 'deleted')""",(lab_source,))
+        else:
+            cur.execute("SELECT EXISTS(SELECT 1 FROM traffic_sources WHERE source_id=%s)",(lab_source,))
         if cur.fetchone()[0]:
             raise RuntimeError("Legacy source history present: UUID cutover refused")
         expected_names={lab_source+"@v7-"+r["_node_uuid"]:r["client_name"] for r in lab_rows}
@@ -779,7 +865,7 @@ with conn.cursor() as cur:
         set(["local", "wireguard"])
         | {str(x.get("_source_id")) for x in items if x.get("_source_id") and x.get("_source_id") != "ikev2"}
         | ({"ikev2"} if ike_snapshot_complete else set())
-        | ({lab_source} if lab_source else set())
+        | ({lab_source} if lab_complete else set())
     )
     if ike_snapshot_complete:
         # Only presence flags change. Reinsert observed live epochs below;
@@ -891,7 +977,7 @@ with conn.cursor() as cur:
             return action_name
 
         if "_node_uuid" in x:
-            if not args.node_uuid_lab or source!=lab_source or migration_mode or local_v5_migration or local_v6_migration:
+            if not (args.node_uuid_lab or runtime_config) or source!=lab_source or migration_mode or local_v5_migration or local_v6_migration:
                 raise RuntimeError("UUID lab path or accounting migration invalid")
             identity=x["_node_identity"]
             live_session="node-uuid-live:"+identity
