@@ -40,6 +40,7 @@ on:
       - 'node/install-node.sh'
       - 'scripts/test-node-guard-permissions.sh'
       - 'scripts/test-node-management-response.py'
+      - 'scripts/test-node-capture-export.py'
       - 'scripts/test-upgrade-runtime-gates.sh'
       - 'scripts/test-logrotate-access.py'
       - 'scripts/check-master-web-access.py'
@@ -92,6 +93,7 @@ on:
       - 'node/install-node.sh'
       - 'scripts/test-node-guard-permissions.sh'
       - 'scripts/test-node-management-response.py'
+      - 'scripts/test-node-capture-export.py'
       - 'scripts/test-upgrade-runtime-gates.sh'
       - 'scripts/test-logrotate-access.py'
       - 'scripts/check-master-web-access.py'
@@ -143,6 +145,7 @@ jobs:
           bash -n node/install-node.sh scripts/upgrade-surena-node-control-safe.sh
           sudo bash scripts/test-node-guard-permissions.sh
           python3 scripts/test-node-management-response.py
+          python3 scripts/test-node-capture-export.py
           python3 - <<'PY'
           from pathlib import Path
           source=Path('node/install-node.sh').read_text().split("<<'CONTROL_PY_EOF'\n",1)[1].split('\nCONTROL_PY_EOF\n',1)[0]

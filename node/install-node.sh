@@ -1857,6 +1857,8 @@ write_control_server() {
   cat > "$AGENT_DIR/node_control_server.py" <<'CONTROL_PY_EOF'
 #!/usr/bin/env python3
 import os, json, re, subprocess, ipaddress, csv, socket, time, threading
+import hashlib, heapq, stat
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1984,6 +1986,77 @@ def kill_exact_session(name,remote,vip):
         MANAGEMENT_LOCK.release()
 
 
+# Capture-only export. This endpoint never acknowledges, deletes or bills
+# events. Keep it disabled unless the explicit lab capture marker exists.
+FINAL_CAPTURE_ROOT = Path("/var/lib/surena-openvpn-accounting")
+FINAL_CAPTURE_LIMIT = 128
+
+def capture_json(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"r") as handle:
+        info=os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size>16384:
+            raise ValueError("invalid event file")
+        data=json.load(handle)
+    if not isinstance(data,dict):
+        raise ValueError("invalid event")
+    return data
+
+def verified_capture_final(root,token):
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise ValueError("invalid event token")
+    row=capture_json(root/"finals"/(token+".json"))
+    start=capture_json(root/"starts"/("token-"+token+".json"))
+    listener="/etc/openvpn/openvpn-status.log"
+    name=row["client_name"]
+    if not isinstance(name,str) or not clean_name(name) or clean_name(name)!=name:
+        raise ValueError("invalid client identity")
+    date=datetime.fromisoformat(row["connected_since"].replace("Z","+00:00"))
+    if date.tzinfo is None or date.microsecond:
+        raise ValueError("invalid event epoch")
+    epoch=int(date.timestamp())
+    if not 946684800<=epoch<=time.time()+60:
+        raise ValueError("invalid event time")
+    vip=str(ipaddress.IPv4Address(row["virtual_ip"]))
+    remote=row["real_address"]
+    host,sep,port=remote.rpartition(":")
+    if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
+        raise ValueError("invalid endpoint")
+    addr=str(ipaddress.ip_address(host.strip("[]")))
+    endpoint=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port))
+    identity=[listener,name,epoch,vip]
+    alias=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
+    if (row.get("final_accounting_id")!=token or row.get("status_file")!=listener
+            or row.get("connected") is not False or row.get("counter_kind")!="openvpn_session"
+            or row.get("schema_version")!=6 or remote!=endpoint
+            or start.get("token")!=token or start.get("alias")!=alias
+            or start.get("identity")!=identity or start.get("endpoint")!=endpoint
+            or start.get("closed") is not True):
+        raise ValueError("unverified final event")
+    rx,tx=row["current_received"],row["current_sent"]
+    if (type(rx) is not int or type(tx) is not int or min(rx,tx)<0
+            or rx+tx>2**63-1 or type(row["current_total"]) is not int
+            or row["current_total"]!=rx+tx):
+        raise ValueError("invalid final counters")
+    return {"event_id":token,"client_name":name,"connected_since_time_t":epoch,
+            "real_address":endpoint,"virtual_ip":vip,"bytes_received":rx,
+            "bytes_sent":tx,"total_bytes":rx+tx}
+
+def capture_final_page(root,after="",limit=FINAL_CAPTURE_LIMIT):
+    if not (root/"capture-only").is_file():
+        raise FileNotFoundError("capture-only mode not enabled")
+    if after and not re.fullmatch(r"[0-9a-f]{32}",after):
+        raise ValueError("invalid cursor")
+    if type(limit) is not int or not 1<=limit<=FINAL_CAPTURE_LIMIT:
+        raise ValueError("invalid limit")
+    # Bounded page allocation; no unbounded response. No ack here.
+    with os.scandir(root/"finals") as entries:
+        tokens=heapq.nsmallest(limit+1,(e.name[:-5] for e in entries
+            if re.fullmatch(r"[0-9a-f]{32}\.json",e.name) and e.name[:-5]>after))
+    rows=[verified_capture_final(root,t) for t in tokens[:limit]]
+    return {"success":True,"version":1,"capture_only":True,"events":rows,
+            "next_after":tokens[limit-1] if len(tokens)>limit else None}
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
@@ -1998,6 +2071,24 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/health":
             return send_json(self, 200, {"success": True, "status": "ok"})
+
+        if u.path == "/accounting/finals":
+            if not TOKEN:
+                return send_json(self,403,{"success":False,"message":"Token required"})
+            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file():
+                return send_json(self,404,{"success":False,"message":"Capture-only export disabled"})
+            try:
+                after=(q.get("after") or [""])[0]
+                limit=int((q.get("limit") or [str(FINAL_CAPTURE_LIMIT)])[0])
+                if (after and not re.fullmatch(r"[0-9a-f]{32}",after)) or not 1<=limit<=FINAL_CAPTURE_LIMIT:
+                    raise ValueError("invalid page")
+            except ValueError:
+                return send_json(self,400,{"success":False,"message":"Invalid page"})
+            try:
+                page=capture_final_page(FINAL_CAPTURE_ROOT,after,limit)
+                return send_json(self,200,page)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return send_json(self,503,{"success":False,"message":"Final evidence unavailable or unverified"})
 
         if not name:
             return send_json(self, 400, {"success": False, "message": "Invalid name"})
