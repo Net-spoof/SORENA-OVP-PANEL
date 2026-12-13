@@ -87,6 +87,18 @@ def plan(state,db_rows,finals):
     result["settlement_plan_sha256"]=hashlib.sha256(json.dumps(pending,separators=(",",":")).encode()).hexdigest()
     return result
 
+def validate_retired_uuid_history(rows,canonical_dir):
+    """Allow only finalized, retired QA evidence, never an active migration."""
+    for source,name,reason,connected,fp,rx,tx,total in rows:
+        if (not re.fullmatch(r"sweden-qa@v7-[0-9a-f]{32}",source)
+                or not re.fullmatch(r"surenaext[0-9a-f]{12}",name)
+                or reason!="deleted" or connected is not False
+                or not re.fullmatch(r"node-uuid-final:[0-9a-f]{64}",fp)
+                or total!=sum(counters(rx,tx))
+                or os.path.lexists(canonical_dir/(name+".json"))):
+            raise RuntimeError("Unexpected UUID history: cutover refused")
+    return len(rows)
+
 def self_test():
     state={"totals":{"sweden-qa:exact":{"rx":4,"tx":5},
                      "sweden-qa:lag":{"rx":10,"tx":20},
@@ -106,6 +118,21 @@ def self_test():
     try:plan(state,rows,finals+finals)
     except ValueError:pass
     else:raise AssertionError("duplicate final accepted")
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        root=Path(directory)
+        row=("sweden-qa@v7-"+"a"*32,"surenaext9cd11fefa820","deleted",False,
+             "node-uuid-final:"+"b"*64,257590,250513,508103)
+        assert validate_retired_uuid_history([row],root)==1
+        for bad in (row[:2]+(None,)+row[3:],row[:3]+(True,)+row[4:],
+                    row[:4]+("node-uuid-live:"+"b"*64,)+row[5:]):
+            try:validate_retired_uuid_history([bad],root)
+            except RuntimeError:pass
+            else:raise AssertionError("unsafe UUID history accepted")
+        (root/(row[1]+".json")).touch()
+        try:validate_retired_uuid_history([row],root)
+        except RuntimeError:pass
+        else:raise AssertionError("existing canonical client accepted")
     print("NODE_CUTOVER_PLAN_SELF_TEST=PASS")
 
 def main():
@@ -165,8 +192,11 @@ def main():
                 rows=cur.fetchall()
                 cur.execute("SELECT count(*) FROM public.active_sessions WHERE source_id=%s AND last_seen>now()-interval '90 seconds'",(NODE,))
                 active=cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM public.traffic_sources WHERE source_id LIKE %s",(NODE+"@v7-%",))
-                uuid_rows=cur.fetchone()[0]
+                cur.execute("""SELECT s.source_id,s.client_name,c.block_reason,s.connected,
+                    s.session_fingerprint,s.rx_bytes,s.tx_bytes,s.total_bytes
+                    FROM public.traffic_sources s JOIN public.clients c USING(client_name)
+                    WHERE s.source_id LIKE %s ORDER BY s.source_id,s.client_name""",(NODE+"@v7-%",))
+                uuid_rows=cur.fetchall()
             return rows,active,uuid_rows
         finally:db.close()
     path=Path("/opt/irangate/traffic/node_usage_state.json")
@@ -179,7 +209,11 @@ def main():
     state_after=path.read_bytes()
     after=read_db()
     assert first==second==(0,0),"node not verified idle"
-    assert before[1:]==after[1:]==(0,0),"active or previously migrated source exists"
+    assert before[1]==after[1]==0,"active node source exists"
+    canonical_dir=Path("/opt/irangate/database/clients")
+    assert canonical_dir.is_dir(),"canonical client inventory missing"
+    retained=validate_retired_uuid_history(after[2],canonical_dir)
+    print("RETIRED_QA_UUID_HISTORY_PRESERVED",retained,flush=True)
     assert state_before==state_after and before==after,"concurrent accounting update; retry"
     assert finals==final_inventory(),"final inventory changed; retry"
     result=plan(json.loads(state_after),after[0],finals)
