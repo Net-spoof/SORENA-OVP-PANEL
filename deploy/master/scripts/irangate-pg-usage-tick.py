@@ -55,6 +55,64 @@ def load_fresh_node_json(path, max_age_seconds=90):
     return load_json(path)
 
 
+def load_lab_node_uuid_snapshot(path):
+    """Test-only complete live inventory and retained finals."""
+    import ipaddress,re
+    if not path.is_file() or abs(time.time()-path.stat().st_mtime)>90:
+        raise ValueError("missing or stale UUID lab snapshot")
+    data=json.loads(path.read_text())
+    if not isinstance(data,dict) or data.get("version")!=1 or data.get("complete") is not True:
+        raise ValueError("incomplete UUID lab snapshot")
+    source=data.get("node_id")
+    if source!="uuid-qa":
+        raise ValueError("only disposable UUID test source supported")
+    events=data.get("events")
+    if not isinstance(events,list) or len(events)>30000:
+        raise ValueError("invalid UUID lab batch")
+    merged={}
+    for e in events:
+        token=e["event_id"];name=e["client_name"];epoch=e["connected_since_time_t"]
+        remote=e["real_address"];vip=e["virtual_ip"]
+        rx=e["bytes_received"];tx=e["bytes_sent"];final=e["final"]
+        if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+            raise ValueError("invalid UUID")
+        if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name) or name in (".",".."):
+            raise ValueError("invalid client")
+        if type(epoch) is not int or not 946684800<=epoch<=time.time()+60:
+            raise ValueError("invalid connection epoch")
+        host,sep,port=remote.rpartition(":")
+        if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
+            raise ValueError("invalid endpoint")
+        addr=str(ipaddress.ip_address(host.strip("[]")))
+        if remote!=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port)):
+            raise ValueError("noncanonical endpoint")
+        if str(ipaddress.IPv4Address(vip))!=vip:
+            raise ValueError("invalid virtual address")
+        if type(final) is not bool or any(type(v) is not int for v in (rx,tx)) or min(rx,tx)<0 or rx+tx>2**63-1:
+            raise ValueError("invalid UUID counters")
+        if type(e["total_bytes"]) is not int or e["total_bytes"]!=rx+tx:
+            raise ValueError("invalid total")
+        identity=(name,epoch,remote,vip)
+        if token in merged:
+            old_identity,old=merged[token]
+            if old_identity!=identity or old["connected"]==(not final):
+                raise ValueError("duplicate or conflicting UUID")
+            if final:
+                if rx<old["current_received"] or tx<old["current_sent"]:
+                    raise ValueError("final below live")
+            else:
+                if rx>old["current_received"] or tx>old["current_sent"]:
+                    raise ValueError("live above final")
+                continue
+        row=dict(_source_id=source,_node_uuid=token,client_name=name,
+            current_received=rx,current_sent=tx,current_total=rx+tx,
+            connected=not final,real_address=remote,virtual_ip=vip,
+            connected_since=datetime.fromtimestamp(epoch,timezone.utc).isoformat(),
+            session_id=token,_node_identity=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest())
+        merged[token]=(identity,row)
+    return source,[row for _,row in merged.values()]
+
+
 def load_ike_snapshot(path, max_age_seconds=90):
     """Distinguish a verified empty inventory from missing/partial data."""
     try:
@@ -306,6 +364,8 @@ def counter_mode(source):
 def counter_epoch_key(source, x, session):
     """Return a durable accounting stream key for one counter epoch."""
     source = str(source or "").strip()
+    if "_node_uuid" in x:
+        return source+"@v7-"+x["_node_uuid"]
     if source == "wireguard":
         identity = str(x.get("session_id") or "")
         if len(identity) != 32 or any(c not in "0123456789abcdef" for c in identity):
@@ -552,6 +612,7 @@ ap.add_argument("--verbose", action="store_true")
 ap.add_argument("--initialize-empty-local-v5", action="store_true",
                 help="Fresh install only: finish migration with verified empty inventory")
 ap.add_argument("--self-test", action="store_true")
+ap.add_argument("--node-uuid-lab", action="store_true", help="Disposable database integration only")
 args = ap.parse_args()
 
 if args.self_test:
@@ -563,6 +624,13 @@ if args.initialize_empty_local_v5 and not args.apply:
 
 import psycopg2  # production-only dependency; self-test needs no live DB
 from psycopg2.extras import execute_values
+
+# Reject the lab path before collecting or touching any runtime.
+if args.node_uuid_lab:
+    settings=psycopg2.extensions.parse_dsn(load_env()["IRANGATE_DB_DSN"])
+    if (ENV==Path("/etc/irangate-db.env") or settings.get("dbname")!="surena_node_final_test"
+            or not settings.get("host","").startswith("/var/tmp/surena-final-pg.")):
+        raise RuntimeError("UUID lab flag requires dedicated local test DB and filesystem")
 
 # Serialize snapshot and commit, including reset-triggered manual ticks.
 tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
@@ -590,11 +658,20 @@ for x in local_rows:
 final_batch = final_events()
 items.extend(row for _,row in final_batch)
 
+lab_source=None
+lab_rows=[]
+if args.node_uuid_lab:
+    lab_source,lab_rows=load_lab_node_uuid_snapshot(NODE.with_name("node_uuid_lab_stats.json"))
 for x in load_fresh_node_json(NODE):
+    if "_node_uuid" in x:
+        raise ValueError("UUID counter in legacy snapshot")
     x["_source_id"] = str(
         pick(x, "source_id", "node_id", "node_name", "node") or "node"
     )
+    if x["_source_id"]==lab_source:
+        continue
     items.append(x)
+items.extend(lab_rows)
 
 ike_rows, ike_snapshot_complete, ike_sample_time = load_ike_snapshot(IKEV2)
 for x in ike_rows:
@@ -636,6 +713,10 @@ with conn.cursor() as cur:
     cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
     cur.execute("SELECT client_name,block_reason FROM clients")
     known_clients = {name:reason for name,reason in cur.fetchall()}
+    if args.node_uuid_lab:
+        cur.execute("SELECT EXISTS(SELECT 1 FROM traffic_sources WHERE source_id=%s)",(lab_source,))
+        if cur.fetchone()[0]:
+            raise RuntimeError("Legacy source history present: UUID cutover refused")
     canonical_dir = Path("/opt/irangate/database/clients")
     if not canonical_dir.is_dir():
         raise RuntimeError("Canonical client inventory missing")
@@ -693,6 +774,7 @@ with conn.cursor() as cur:
         set(["local", "wireguard"])
         | {str(x.get("_source_id")) for x in items if x.get("_source_id") and x.get("_source_id") != "ikev2"}
         | ({"ikev2"} if ike_snapshot_complete else set())
+        | ({lab_source} if lab_source else set())
     )
     if ike_snapshot_complete:
         # Only presence flags change. Reinsert observed live epochs below;
@@ -758,6 +840,8 @@ with conn.cursor() as cur:
         rx = max(0, rx_of(x))
         tx = max(0, tx_of(x))
         total = max(0, total_of(x))
+        if "_node_uuid" in x:
+            rx,tx,total=x["current_received"],x["current_sent"],x["current_total"]
         connected = connected_of(x)
         session = session_of(x)
         accounting_source = counter_epoch_key(source, x, session)
@@ -801,7 +885,28 @@ with conn.cursor() as cur:
 
             return action_name
 
-        if source == "local" and accounting_source.startswith("local@v7-"):
+        if "_node_uuid" in x:
+            if not args.node_uuid_lab or source!=lab_source or migration_mode or local_v5_migration or local_v6_migration:
+                raise RuntimeError("UUID lab path or accounting migration invalid")
+            identity=x["_node_identity"]
+            live_session="node-uuid-live:"+identity
+            final_session="node-uuid-final:"+identity
+            if old is not None:
+                if old[0] not in (live_session,final_session):
+                    raise RuntimeError("UUID identity conflict")
+                if old[0]==final_session:
+                    if rx>old[1] or tx>old[2] or (not connected and (rx!=old[1] or tx!=old[2])):
+                        raise RuntimeError("conflicting finalized UUID counters")
+                    active_count-=len(observed_presence)
+                    observed_presence=[]
+                    connected=False
+                elif not connected and (rx<old[1] or tx<old[2]):
+                    raise RuntimeError("final UUID counter decreased")
+            session=live_session if connected else final_session
+            rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
+            total=rx+tx
+            action=add_usage_delta("NODE_UUID_TRACKED_DELTA",drx,dtx,dtotal)
+        elif source == "local" and accounting_source.startswith("local@v7-"):
             if local_v6_migration or local_v5_migration:
                 raise RuntimeError("Complete legacy accounting migrations before enabling final counters")
             rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
