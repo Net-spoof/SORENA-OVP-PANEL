@@ -43,6 +43,7 @@ on:
       - 'scripts/test-node-capture-export.py'
       - 'scripts/test-node-legacy-index.py'
       - 'scripts/test-node-uuid-tick-lab.py'
+      - 'scripts/inspect-node-uuid-cutover-lab.py'
       - 'scripts/node-final-ledger-lab.py'
       - 'scripts/node-session-ledger-lab.py'
       - 'scripts/test-node-live-final-shadow-lab.py'
@@ -102,6 +103,7 @@ on:
       - 'scripts/test-node-capture-export.py'
       - 'scripts/test-node-legacy-index.py'
       - 'scripts/test-node-uuid-tick-lab.py'
+      - 'scripts/inspect-node-uuid-cutover-lab.py'
       - 'scripts/node-final-ledger-lab.py'
       - 'scripts/node-session-ledger-lab.py'
       - 'scripts/test-node-live-final-shadow-lab.py'
@@ -160,6 +162,7 @@ jobs:
           python3 scripts/test-node-capture-export.py
           python3 scripts/test-node-legacy-index.py
           python3 -m py_compile scripts/test-node-uuid-tick-lab.py
+          python3 scripts/inspect-node-uuid-cutover-lab.py --self-test
           python3 - <<'PY'
           from pathlib import Path
           source=Path('node/install-node.sh').read_text().split("<<'CONTROL_PY_EOF'\n",1)[1].split('\nCONTROL_PY_EOF\n',1)[0]
