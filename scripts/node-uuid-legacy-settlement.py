@@ -142,3 +142,20 @@ def settle(cur,node,state,finals,approved_digest):
     cur.execute("""INSERT INTO public.surena_node_uuid_legacy_seal(node_id,client_name,rx_bytes,tx_bytes,total_bytes,plan_sha256)
         SELECT %s,name,new_rx,new_tx,new_rx+new_tx,%s FROM pg_temp.surena_legacy_settlement""",(node,plan["digest"]))
     return plan
+
+
+def activate_settled(cur,node,state,finals,approved_digest,not_before,machine_id):
+    """Atomically bind a settled boundary to the durable mode.
+
+    The caller must install the schema/fence, retain the maintenance lock,
+    freeze admission and coordinate the matching root-only marker. This
+    helper deliberately does not commit or manipulate files.
+    """
+    if node!="sweden-qa" or type(not_before) is not int or not 946684800<=not_before:
+        raise ValueError("invalid isolated activation epoch")
+    if not isinstance(machine_id,str) or not re.fullmatch(r"[0-9a-f]{32}",machine_id):
+        raise ValueError("invalid machine binding")
+    plan=settle(cur,node,state,finals,approved_digest)
+    cur.execute("""INSERT INTO public.surena_node_uuid_mode(node_id,not_before,machine_id)
+                   VALUES(%s,%s,%s)""",(node,not_before,machine_id))
+    return plan

@@ -45,15 +45,16 @@ try:
         # A failed attempt can roll back all changes including seals/audit.
         cur.execute("SAVEPOINT first_attempt")
         t=time.monotonic()
-        result=mod.settle(cur,"sweden-qa",state,[],plan["digest"])
+        result=mod.activate_settled(cur,"sweden-qa",state,[],plan["digest"],1797151697,"a"*32)
         elapsed=time.monotonic()-t
         assert result["pending_bytes"]==300000
         cur.execute("ROLLBACK TO SAVEPOINT first_attempt")
         cur.execute("SELECT count(*) FROM public.surena_node_uuid_legacy_seal")
         assert cur.fetchone()==(0,)
+        cur.execute("SELECT count(*) FROM public.surena_node_uuid_mode")
+        assert cur.fetchone()==(0,)
         assert mod.make_plan("sweden-qa",state,mod.read_rows(cur,"sweden-qa"),[])==plan
-        mod.settle(cur,"sweden-qa",state,[],plan["digest"])
-        cur.execute("INSERT INTO public.surena_node_uuid_mode VALUES('sweden-qa',1797151697,%s)",("a"*32,))
+        mod.activate_settled(cur,"sweden-qa",state,[],plan["digest"],1797151697,"a"*32)
         cur.execute("SELECT count(*),sum(total_bytes) FROM public.surena_node_uuid_legacy_seal")
         assert cur.fetchone()==(10000,3300000)
         cur.execute("SELECT sum(total_bytes) FROM public.traffic_totals WHERE client_name LIKE 'migrationfixture%'")
@@ -71,6 +72,28 @@ try:
             assert "legacy writer forbidden" in str(exc)
             cur.execute("ROLLBACK TO SAVEPOINT old_writer")
         else:raise AssertionError("legacy writer changed sealed baseline")
+        # Exercise the actual normal writer boundary, not a copied query.
+        import ast
+        source=(ROOT/"deploy/master/scripts/irangate-pg-usage-tick.py").read_text()
+        funcs=[n for n in ast.parse(source).body
+               if isinstance(n,ast.FunctionDef) and n.name=="verify_uuid_legacy_boundary"]
+        assert len(funcs)==1
+        ns={}
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),"writer_boundary","exec"),ns)
+        verify=ns["verify_uuid_legacy_boundary"]
+        verify(cur,"sweden-qa",True)
+        cur.execute("SAVEPOINT missing_seal")
+        cur.execute("DELETE FROM public.surena_node_uuid_legacy_seal WHERE client_name=%s",(names[0],))
+        try:verify(cur,"sweden-qa",True)
+        except RuntimeError:cur.execute("ROLLBACK TO SAVEPOINT missing_seal")
+        else:raise AssertionError("missing seal accepted")
+        cur.execute("SAVEPOINT wrong_seal")
+        cur.execute("UPDATE public.surena_node_uuid_legacy_seal SET rx_bytes=rx_bytes+1,total_bytes=total_bytes+1 WHERE client_name=%s",(names[1],))
+        try:verify(cur,"sweden-qa",True)
+        except RuntimeError:cur.execute("ROLLBACK TO SAVEPOINT wrong_seal")
+        else:raise AssertionError("changed seal accepted")
+        verify(cur,"sweden-qa",True)
+        print("NORMAL_WRITER_FROZEN_BOUNDARY=PASS",flush=True)
         print("LEGACY_EXISTING_ACCOUNT_SETTLEMENT=PASS 10000 bytes=300000 seconds=%.3f"%elapsed,flush=True)
         print("LEGACY_RESET_ROLLBACK_REPLAY_AND_FENCE=PASS",flush=True)
 finally:db.rollback();db.close()

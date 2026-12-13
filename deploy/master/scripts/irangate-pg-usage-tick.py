@@ -138,6 +138,31 @@ def runtime_lab_config():
         raise RuntimeError("invalid runtime lab configuration")
     return data
 
+def verify_uuid_legacy_boundary(cur,source,persistent):
+    """Reject missing, mutable or orphaned legacy watermarks."""
+    cur.execute("SELECT to_regclass('public.surena_node_uuid_legacy_seal')")
+    has_seal=cur.fetchone()[0] is not None
+    if persistent and has_seal:
+        cur.execute("""SELECT EXISTS(
+            SELECT 1 FROM traffic_sources s LEFT JOIN clients c USING(client_name)
+            LEFT JOIN public.surena_node_uuid_legacy_seal m
+            ON m.node_id=s.source_id AND m.client_name=s.client_name
+            WHERE s.source_id=%s AND (c.client_name IS NULL OR
+                (c.block_reason IS DISTINCT FROM 'deleted' AND m.client_name IS NULL) OR
+                (m.client_name IS NOT NULL AND
+                 (s.connected OR (s.rx_bytes,s.tx_bytes,s.total_bytes) IS DISTINCT FROM
+                                (m.rx_bytes,m.tx_bytes,m.total_bytes))))
+            UNION ALL
+            SELECT 1 FROM public.surena_node_uuid_legacy_seal m
+            LEFT JOIN traffic_sources s ON s.source_id=m.node_id AND s.client_name=m.client_name
+            WHERE m.node_id=%s AND s.client_name IS NULL)""",(source,source))
+    else:
+        cur.execute("""SELECT EXISTS(SELECT 1 FROM traffic_sources s LEFT JOIN clients c USING(client_name)
+            WHERE s.source_id=%s AND (c.client_name IS NULL OR c.block_reason IS DISTINCT FROM 'deleted'))""",(source,))
+    if cur.fetchone()[0]:
+        raise RuntimeError("Legacy source history present: UUID cutover refused")
+
+
 def persistent_lab_config(db):
     """Durable, database-bound activation on the isolated master only.
 
@@ -912,31 +937,11 @@ with conn.cursor() as cur:
     known_clients = {name:reason for name,reason in cur.fetchall()}
     if args.node_uuid_lab or runtime_config:
         if runtime_config:
-            # Existing activated QA installations have no legacy seal table.
-            # Only a settled, disconnected and exact frozen legacy watermark
-            # can coexist with the new UUID streams.
-            cur.execute("SELECT to_regclass('public.surena_node_uuid_legacy_seal')")
-            if runtime_config.get("persistent") and cur.fetchone()[0] is not None:
-                cur.execute("""SELECT EXISTS(
-                    SELECT 1 FROM traffic_sources s LEFT JOIN clients c USING(client_name)
-                    LEFT JOIN public.surena_node_uuid_legacy_seal m
-                    ON m.node_id=s.source_id AND m.client_name=s.client_name
-                    WHERE s.source_id=%s AND (c.client_name IS NULL OR
-                        (c.block_reason IS DISTINCT FROM 'deleted' AND
-                         (m.client_name IS NULL OR s.connected OR
-                          (s.rx_bytes,s.tx_bytes,s.total_bytes) IS DISTINCT FROM
-                          (m.rx_bytes,m.tx_bytes,m.total_bytes))))
-                    UNION ALL
-                    SELECT 1 FROM public.surena_node_uuid_legacy_seal m
-                    LEFT JOIN traffic_sources s ON s.source_id=m.node_id AND s.client_name=m.client_name
-                    WHERE m.node_id=%s AND s.client_name IS NULL)""",(lab_source,lab_source))
-            else:
-                cur.execute("""SELECT EXISTS(SELECT 1 FROM traffic_sources s LEFT JOIN clients c USING(client_name)
-                    WHERE s.source_id=%s AND (c.client_name IS NULL OR c.block_reason IS DISTINCT FROM 'deleted'))""",(lab_source,))
+            verify_uuid_legacy_boundary(cur,lab_source,bool(runtime_config.get("persistent")))
         else:
             cur.execute("SELECT EXISTS(SELECT 1 FROM traffic_sources WHERE source_id=%s)",(lab_source,))
-        if cur.fetchone()[0]:
-            raise RuntimeError("Legacy source history present: UUID cutover refused")
+            if cur.fetchone()[0]:
+                raise RuntimeError("Legacy source history present: UUID cutover refused")
         expected_names={lab_source+"@v7-"+r["_node_uuid"]:r["client_name"] for r in lab_rows}
         if expected_names:
             cur.execute("SELECT source_id,client_name FROM traffic_sources WHERE source_id=ANY(%s)",(list(expected_names),))
