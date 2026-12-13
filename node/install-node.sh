@@ -1856,7 +1856,7 @@ AGENT_PY_EOF
 write_control_server() {
   cat > "$AGENT_DIR/node_control_server.py" <<'CONTROL_PY_EOF'
 #!/usr/bin/env python3
-import os, json, re, subprocess, ipaddress, csv
+import os, json, re, subprocess, ipaddress, csv, socket, time, threading
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1884,33 +1884,104 @@ def auth_ok(h):
 
 def clean_name(name):
     name = (name or "").strip()
-    if not re.match(r"^[A-Za-z0-9_.@+-]{1,128}$", name):
+    if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name):
         return ""
     return name
 
+# OpenVPN's management channel is asynchronous. Do not send quit or
+# close stdin before receiving the complete response. Serialize our own
+# callers since OpenVPN accepts only one management connection at a time.
+MANAGEMENT_LOCK = threading.Lock()
+
+def management_command(sock, command, deadline):
+    if "\n" in command or "\r" in command:
+        return False, ""
+    status = command == "status 3"
+    if not status and not command.startswith("kill "):
+        return False, ""
+    received = bytearray()
+    pending = bytearray()
+    try:
+        sock.settimeout(max(.001, deadline-time.monotonic()))
+        sock.sendall((command+"\n").encode())
+        while time.monotonic()<deadline:
+            sock.settimeout(max(.001, deadline-time.monotonic()))
+            chunk=sock.recv(65536)
+            if not chunk:
+                break
+            received.extend(chunk)
+            if len(received)>8*1024*1024:
+                break
+            pending.extend(chunk)
+            while b"\n" in pending:
+                line,_,rest=pending.partition(b"\n")
+                pending=bytearray(rest)
+                line=line.rstrip(b"\r")
+                if status and line==b"END":
+                    return True,received.decode("utf-8","replace")
+                if line.startswith(b"ERROR:"):
+                    return False,line.decode("utf-8","replace")
+                if not status and line.startswith(b"SUCCESS:"):
+                    return True,line.decode("utf-8","replace")
+    except OSError:
+        pass
+    return False,""
+
 def kill_client(name):
-    cmd = f'printf "kill {name}\\nquit\\n" | nc -w 2 127.0.0.1 7505'
-    subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not clean_name(name):
+        return False
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
+        return False
+    try:
+        deadline=time.monotonic()+3.5
+        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
+            ok,reply=management_command(sock,"kill "+name,deadline)
+            # Blocking an already disconnected account is valid, but an
+            # absent/partial management reply is never an acknowledgement.
+            return ok or (reply.startswith("ERROR:") and
+                          ("not found" in reply.lower() or "no matching" in reply.lower()))
+    except OSError:
+        return False
+    finally:
+        MANAGEMENT_LOCK.release()
 
 def kill_exact_session(name,remote,vip):
-    if not remote or any(c.isspace() for c in remote):
+    if not clean_name(name) or not remote or any(c.isspace() for c in remote):
         return False
-    host,sep,port = remote.rpartition(":")
+    host,sep,port=remote.rpartition(":")
     try:
-        if not sep or not 1 <= int(port) <= 65535:
+        if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
             return False
         ipaddress.ip_address(host.strip("[]"))
         ipaddress.ip_address(vip)
     except ValueError:
         return False
-    try:
-        status = subprocess.run(["nc","-w","3","127.0.0.1","7505"],input="status 3\nquit\n",capture_output=True,text=True,timeout=6)
-        if status.returncode or not any(len(row)>3 and row[0]=="CLIENT_LIST" and row[1]==name and row[2]==remote and row[3]==vip for row in csv.reader(status.stdout.splitlines(),delimiter="\t")):
-            return False
-        result = subprocess.run(["nc","-w","3","127.0.0.1","7505"],input="kill "+remote+"\nquit\n",capture_output=True,text=True,timeout=6)
-        return result.returncode==0 and "SUCCESS:" in result.stdout
-    except (OSError,subprocess.SubprocessError):
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
         return False
+    try:
+        deadline=time.monotonic()+7.5
+        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
+            ok,status=management_command(sock,"status 3",deadline)
+            if not ok:
+                print("NODE_KICK_STATUS_INCOMPLETE",flush=True)
+                return False
+            rows=list(csv.reader(status.splitlines(),delimiter="\t"))
+            if not any(row[:2]==["HEADER","CLIENT_LIST"] for row in rows):
+                print("NODE_KICK_STATUS_HEADER_MISSING",flush=True)
+                return False
+            matches=[row for row in rows if len(row)>3 and row[:4]==["CLIENT_LIST",name,remote,vip]]
+            if len(matches)!=1:
+                print("NODE_KICK_SESSION_NOT_UNIQUE",flush=True)
+                return False
+            ok,_=management_command(sock,"kill "+remote,deadline)
+            if not ok:
+                print("NODE_KICK_NO_ACK",flush=True)
+            return ok
+    except OSError:
+        print("NODE_KICK_MANAGEMENT_UNAVAILABLE",flush=True)
+        return False
+    finally:
+        MANAGEMENT_LOCK.release()
 
 
 class H(BaseHTTPRequestHandler):
@@ -1941,7 +2012,8 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/deny-node-client":
             (DENY_DIR / name).write_text("denied\n")
-            kill_client(name)
+            if not kill_client(name):
+                return send_json(self, 503, {"success": False, "message": "Access denied; management acknowledgement pending"})
 
             return send_json(
                 self,
@@ -1986,7 +2058,8 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/block-client":
             (BLOCK_DIR / name).write_text("blocked\n")
-            kill_client(name)
+            if not kill_client(name):
+                return send_json(self, 503, {"success": False, "message": "Block marker stored; management acknowledgement pending"})
             return send_json(self, 200, {"success": True, "message": "blocked", "name": name})
 
         if u.path == "/unblock-client":
