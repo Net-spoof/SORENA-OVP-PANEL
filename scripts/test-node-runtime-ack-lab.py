@@ -344,8 +344,14 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
     try:
         assert remote("preflight")["ready"]
         print("EXTERNAL_MASTER_PREFLIGHT=PASS",flush=True)
-        configure(name)
-        configured=True
+        if os.path.lexists("/etc/surena-node-uuid-persistent-lab.json"):
+            assert query("SELECT node_id FROM public.surena_node_uuid_mode")==[("sweden-qa",)]
+            verify_writer(ORIGINAL_WRITER)
+            assert_runtime_health(initial_wg)
+            print("PERSISTENT_NORMAL_WRITER_QA=PASS",flush=True)
+        else:
+            configure(name)
+            configured=True
         attempted=True
         info=remote("create")
         print("EXTERNAL_TEST_CLIENT_CREATED",name,flush=True)
@@ -565,4 +571,8 @@ assert_runtime_health(initial_wg)
 print("WIREGUARD_AND_ACCOUNTING_SERVICES_ACTIVE=PASS")
 print("REAL_MAIN_DB_UUID_REHEARSAL=PASS")
 print("AUTOMATIC_MAIN_DB_ACK_REHEARSAL=PASS")
+if os.path.lexists("/etc/surena-node-uuid-persistent-lab.json"):
+    verify_writer(ORIGINAL_WRITER)
+    assert query("SELECT node_id FROM public.surena_node_uuid_mode")==[("sweden-qa",)]
+    print("PERSISTENT_LAB_ACCOUNTING_AND_ACK=PASS")
 print("PERMANENT_PRODUCTION_CUTOVER=NOT_ENABLED")

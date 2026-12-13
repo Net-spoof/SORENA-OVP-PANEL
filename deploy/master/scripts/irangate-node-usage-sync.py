@@ -313,6 +313,11 @@ def main(baseline=False):
             continue
         candidates += 1
         node_id = str(node.get("id") or node.get("name") or node.get("agent_url"))
+        if node_id=="sweden-qa" and os.path.lexists("/etc/surena-node-uuid-persistent-lab.json"):
+            if baseline:
+                raise RuntimeError("legacy baseline forbidden for UUID node")
+            print("NODE_UUID_LEGACY_SYNC_EXCLUDED",node_id)
+            continue
         try:
             clients = fetch_usage(node)
         except Exception as e:

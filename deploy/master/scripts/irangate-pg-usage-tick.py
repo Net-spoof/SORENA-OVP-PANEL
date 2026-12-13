@@ -138,6 +138,46 @@ def runtime_lab_config():
         raise RuntimeError("invalid runtime lab configuration")
     return data
 
+def persistent_lab_config(dsn):
+    """Durable, database-bound activation on the isolated master only.
+
+    The marker alone never enables accounting. PostgreSQL owns the mode;
+    a mismatched disk/database pair must not fall back to legacy billing.
+    """
+    import stat
+    marker=Path("/etc/surena-node-uuid-persistent-lab.json")
+    db=psycopg2.connect(dsn,connect_timeout=5)
+    try:
+        db.set_session(readonly=True)
+        with db.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.surena_node_uuid_mode')")
+            exists=cur.fetchone()[0] is not None
+            if exists:
+                cur.execute("SELECT node_id,not_before,machine_id FROM public.surena_node_uuid_mode ORDER BY node_id")
+                rows=cur.fetchall()
+            else:rows=[]
+    finally:db.close()
+    if not rows and not os.path.lexists(marker):
+        return None
+    if len(rows)!=1 or not os.path.lexists(marker):
+        raise RuntimeError("UUID mode database/marker mismatch")
+    host_marker=Path("/etc/surena-isolated-test")
+    for p in (marker,host_marker):
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
+            raise RuntimeError("invalid persistent lab marker")
+    machine=Path("/etc/machine-id").read_text().strip()
+    if os.geteuid()!=0 or os.uname().nodename!="jsjss" or host_marker.read_text().strip()!=machine:
+        raise RuntimeError("persistent UUID mode is lab-only")
+    sid,epoch,mid=rows[0]
+    expected=dict(node_id="sweden-qa",not_before=epoch,machine_id=machine)
+    if (sid!="sweden-qa" or mid!=machine or type(epoch) is not int
+            or not 946684800<=epoch<=time.time()+60
+            or json.loads(marker.read_text())!=expected):
+        raise RuntimeError("persistent UUID activation mismatch")
+    return dict(expected,persistent=True,main_ack=True)
+
+
 def fetch_runtime_lab_snapshot(config):
     import re,urllib.request
     nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
@@ -163,20 +203,25 @@ def fetch_runtime_lab_snapshot(config):
     if obj.get("complete") is not True:raise ValueError("incomplete live inventory")
     events=[]
     for e in obj["events"]:
-        if e["client_name"]!=config["client_name"]:
+        if not re.fullmatch(r"surenaext[0-9a-f]{12}",e["client_name"]) or (not config.get("persistent") and e["client_name"]!=config["client_name"]):
             raise ValueError("unexpected live client during isolated rehearsal")
         events.append(dict(e,final=False))
     after=""
     for _ in range(8):
         obj=page("/accounting/finals?limit=128&after="+after)
-        events.extend(dict(e,final=True) for e in obj["events"] if e["client_name"]==config["client_name"])
+        if config.get("persistent"):
+            # Old lab finals belong to the legacy epoch. Leave them intact.
+            events.extend(dict(e,final=True) for e in obj["events"]
+                          if e["connected_since_time_t"]>=config["not_before"])
+        else:
+            events.extend(dict(e,final=True) for e in obj["events"] if e["client_name"]==config["client_name"])
         cursor=obj["next_after"]
         if cursor is None:break
         if not isinstance(cursor,str) or not re.fullmatch(r"[0-9a-f]{32}",cursor) or cursor<=after:
             raise ValueError("invalid final cursor")
         after=cursor
     else:raise ValueError("final page budget exceeded")
-    if any(type(e.get("connected_since_time_t")) is not int or e["connected_since_time_t"]<config["not_before"] for e in events):
+    if any(not re.fullmatch(r"surenaext[0-9a-f]{12}",e["client_name"]) or type(e.get("connected_since_time_t")) is not int or e["connected_since_time_t"]<config["not_before"] for e in events):
         raise ValueError("pre-cutover session refused")
     return parse_lab_node_uuid_snapshot(dict(version=1,complete=True,node_id="sweden-qa",events=events),"sweden-qa")[1]
 
@@ -225,7 +270,7 @@ def acknowledge_runtime_finals(dsn,config,rows):
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # Keep ACK work bounded per tick. Unacknowledged finals stay on node.
     batch=events[:128]
-    if any(e["client_name"]!=config["client_name"] for e in batch):
+    if any(not config.get("persistent") and e["client_name"]!=config["client_name"] for e in batch):
         raise ValueError("unexpected acknowledgement account")
     req=urllib.request.Request("http://127.0.0.1:5024/accounting/main-lab-ack-batch",
         data=json.dumps(batch,separators=(",",":")).encode(),method="POST",
@@ -772,6 +817,12 @@ if runtime_config and (args.node_uuid_lab or not args.apply):
 # Serialize snapshot and commit, including reset-triggered manual ticks.
 tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
 fcntl.flock(tick_lock, fcntl.LOCK_EX)
+if ENV==Path("/etc/irangate-db.env"):
+    persistent_config=persistent_lab_config(load_env()["IRANGATE_DB_DSN"])
+    if persistent_config:
+        if runtime_config or args.node_uuid_lab:
+            raise RuntimeError("persistent mode and temporary QA mode cannot coexist")
+        runtime_config=persistent_config
 items = []
 if args.apply and WIREGUARD_TOOL.is_file():
     try:
