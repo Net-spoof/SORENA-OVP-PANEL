@@ -138,7 +138,7 @@ def runtime_lab_config():
         raise RuntimeError("invalid runtime lab configuration")
     return data
 
-def persistent_lab_config(dsn):
+def persistent_lab_config(db):
     """Durable, database-bound activation on the isolated master only.
 
     The marker alone never enables accounting. PostgreSQL owns the mode;
@@ -146,17 +146,16 @@ def persistent_lab_config(dsn):
     """
     import stat
     marker=Path("/etc/surena-node-uuid-persistent-lab.json")
-    db=psycopg2.connect(dsn,connect_timeout=5)
     try:
-        db.set_session(readonly=True)
         with db.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
             cur.execute("SELECT to_regclass('public.surena_node_uuid_mode')")
             exists=cur.fetchone()[0] is not None
             if exists:
                 cur.execute("SELECT node_id,not_before,machine_id FROM public.surena_node_uuid_mode ORDER BY node_id")
                 rows=cur.fetchall()
             else:rows=[]
-    finally:db.close()
+    finally:db.rollback()
     if not rows and not os.path.lexists(marker):
         return None
     if len(rows)!=1 or not os.path.lexists(marker):
@@ -817,8 +816,11 @@ if runtime_config and (args.node_uuid_lab or not args.apply):
 # Serialize snapshot and commit, including reset-triggered manual ticks.
 tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
 fcntl.flock(tick_lock, fcntl.LOCK_EX)
+env=load_env()
+conn=psycopg2.connect(env["IRANGATE_DB_DSN"],connect_timeout=5)
+conn.autocommit=False
 if ENV==Path("/etc/irangate-db.env"):
-    persistent_config=persistent_lab_config(load_env()["IRANGATE_DB_DSN"])
+    persistent_config=persistent_lab_config(conn)
     if persistent_config:
         if runtime_config or args.node_uuid_lab:
             raise RuntimeError("persistent mode and temporary QA mode cannot coexist")
@@ -884,10 +886,6 @@ if args.apply and WIREGUARD_TOOL.is_file():
             raise ValueError("malformed WireGuard snapshot")
         x["_source_id"] = "wireguard"
         items.append(x)
-
-env = load_env()
-conn = psycopg2.connect(env["IRANGATE_DB_DSN"])
-conn.autocommit = False
 
 migration_mode = not ACCOUNTING_V2_MARKER.exists()
 local_session_v3_migration = not ACCOUNTING_V3_MARKER.exists()

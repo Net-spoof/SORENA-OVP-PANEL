@@ -10,8 +10,8 @@ root=Path(__file__).resolve().parents[1]
 db=psycopg2.connect(dsn)
 try:
     with db.cursor() as cur:
-        cur.execute("SELECT client_name FROM public.clients LIMIT 1")
-        name=cur.fetchone()[0]
+        name="persistent-fence-fixture"
+        cur.execute("INSERT INTO public.clients(client_name) VALUES(%s)",(name,))
         cur.execute("INSERT INTO public.traffic_sources(source_id,client_name,rx_bytes,tx_bytes,total_bytes) VALUES ('sweden-qa',%s,10,20,30)",(name,))
         cur.execute((root/"scripts/node-uuid-persistent-lab.sql").read_text())
         cur.execute("INSERT INTO public.surena_node_uuid_mode VALUES('sweden-qa',1797151697,%s)",("a"*32,))
