@@ -112,7 +112,8 @@ def parse_lab_node_uuid_snapshot(data,expected_source="uuid-qa"):
             current_received=rx,current_sent=tx,current_total=rx+tx,
             connected=not final,real_address=remote,virtual_ip=vip,
             connected_since=datetime.fromtimestamp(epoch,timezone.utc).isoformat(),
-            session_id=token,_node_identity=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest())
+            session_id=token,_node_identity=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest(),
+            _node_event={k:e[k] for k in ("event_id","client_name","connected_since_time_t","real_address","virtual_ip","bytes_received","bytes_sent","total_bytes")})
         merged[token]=(identity,row)
     return source,[row for _,row in merged.values()]
 
@@ -132,7 +133,8 @@ def runtime_lab_config():
         raise RuntimeError("wrong runtime lab host/release")
     data=json.loads(config.read_text())
     if (data.get("node_id")!="sweden-qa" or not re.fullmatch(r"surenaext[0-9a-f]{12}",data.get("client_name",""))
-            or type(data.get("not_before")) is not int or data["not_before"]>time.time()+60):
+            or type(data.get("not_before")) is not int or data["not_before"]>time.time()+60
+            or type(data.get("main_ack",False)) is not bool):
         raise RuntimeError("invalid runtime lab configuration")
     return data
 
@@ -177,6 +179,70 @@ def fetch_runtime_lab_snapshot(config):
     if any(type(e.get("connected_since_time_t")) is not int or e["connected_since_time_t"]<config["not_before"] for e in events):
         raise ValueError("pre-cutover session refused")
     return parse_lab_node_uuid_snapshot(dict(version=1,complete=True,node_id="sweden-qa",events=events),"sweden-qa")[1]
+
+
+def committed_runtime_ack_rows(dsn,rows):
+    """Select exact committed final watermarks using a separate read-only connection."""
+    pending={("sweden-qa@v7-"+r["_node_uuid"],r["client_name"]):r
+             for r in rows if not r["connected"]}
+    if not pending:return []
+    db=psycopg2.connect(dsn,connect_timeout=5)
+    try:
+        db.set_session(readonly=True)
+        with db.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout='5s'")
+            found=execute_values(cur,"""SELECT s.source_id,s.client_name,s.session_fingerprint,
+                s.rx_bytes,s.tx_bytes,s.total_bytes,s.connected,c.block_reason
+                FROM public.traffic_sources s JOIN (VALUES %s) AS v(source_id,client_name)
+                USING(source_id,client_name) JOIN public.clients c USING(client_name)""",
+                sorted(pending),page_size=500,fetch=True)
+        out=[]
+        for sid,name,fp,rx,tx,total,connected,reason in found:
+            r=pending[(sid,name)]
+            if (reason!="deleted" and connected is False and fp=="node-uuid-final:"+r["_node_identity"]
+                    and (rx,tx,total)==(r["current_received"],r["current_sent"],r["current_total"])):
+                out.append(r["_node_event"])
+        return out
+    finally:
+        db.close()
+
+def acknowledge_runtime_finals(dsn,config,rows):
+    """Only invoked after the main accounting transaction commits.
+
+    Lab receipts retain raw final/start evidence on disk. Neither older
+    shadow receipts nor unmatched/retired accounts are acknowledged here.
+    """
+    import urllib.request
+    events=committed_runtime_ack_rows(dsn,rows)
+    if not events:return
+    nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
+    matches=[n for n in nodes if n["id"]=="sweden-qa"]
+    if len(matches)!=1:raise ValueError("node inventory changed")
+    n=matches[0]
+    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!="13.61.148.112"
+            or not n["token"] or not n["enabled"] or n["is_local"]):
+        raise ValueError("node transport changed")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Keep ACK work bounded per tick. Unacknowledged finals stay on node.
+    batch=events[:128]
+    if any(e["client_name"]!=config["client_name"] for e in batch):
+        raise ValueError("unexpected acknowledgement account")
+    req=urllib.request.Request("http://127.0.0.1:5024/accounting/main-lab-ack-batch",
+        data=json.dumps(batch,separators=(",",":")).encode(),method="POST",
+        headers={"Authorization":"Bearer "+n["token"],"Content-Type":"application/json"})
+    with opener.open(req,timeout=5) as response:
+        raw=response.read(128*1024+1)
+    if len(raw)>128*1024:raise ValueError("oversized ack response")
+    obj=json.loads(raw)
+    if obj.get("success") is not True or obj.get("version")!=1:
+        raise ValueError("invalid ack response")
+    accepted=obj["accepted"]
+    refused=obj["refused"]
+    if (not isinstance(accepted,list) or not isinstance(refused,list)
+            or not all(a.get("success") is True and a.get("evidence_retained") is True for a in accepted)
+            or sorted([a["event_id"] for a in accepted]+refused)!=sorted(e["event_id"] for e in batch)):
+        raise ValueError("incomplete ack response")
+    print("NODE_MAIN_LAB_ACK",len(accepted),"pending",len(refused),flush=True)
 
 
 def load_ike_snapshot(path, max_age_seconds=90):
@@ -1245,6 +1311,13 @@ if args.apply:
             "V5_MIGRATION_REFUSED_NONZERO_DELTA bytes=" + str(added_total)
         )
     conn.commit()
+    if runtime_config and runtime_config.get("main_ack") and lab_complete:
+        try:
+            acknowledge_runtime_finals(env["IRANGATE_DB_DSN"],runtime_config,lab_rows)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,psycopg2.Error) as exc:
+            # Commit already succeeded; the node will offer unacknowledged
+            # events again. Do not mark the whole accounting tick failed.
+            print("NODE_MAIN_LAB_ACK_DEFERRED",type(exc).__name__,flush=True)
     # Acknowledge only after PostgreSQL commits. An interrupted ack is safe to replay.
     for path,row in final_batch:
         try:

@@ -6,7 +6,7 @@ from pathlib import Path
 src=(Path(__file__).resolve().parents[1]/"node/install-node.sh").read_text()
 code=src.split("<<'CONTROL_PY_EOF'\n",1)[1].split("\nCONTROL_PY_EOF\n",1)[0]
 compile(code,"node_control_server.py","exec")
-wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir","verified_capture_live"}
+wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir","verified_capture_live","main_lab_receipt","main_lab_ack_batch"}
 ns=dict(hashlib=hashlib,heapq=heapq,ipaddress=ipaddress,json=json,os=os,re=re,
         stat=stat,time=time,datetime=datetime,FINAL_CAPTURE_LIMIT=128,fcntl=fcntl,tempfile=tempfile,Path=Path)
 funcs=[n for n in ast.parse(code).body if isinstance(n,ast.FunctionDef) and n.name in wanted]
@@ -78,6 +78,27 @@ with tempfile.TemporaryDirectory() as d:
     path.write_text(json.dumps(row))
     assert ns["capture_ack"](root,event)["already_acknowledged"] is True
     assert not path.exists()
+    # Main-DB receipts must never mistake old shadow acknowledgements for
+    # a real committed master ledger.
+    reject(lambda:ns["main_lab_receipt"](root,token))
+    reject(lambda:ns["capture_ack"](root,event,"main-lab-ack-v1"))
+    new="d"*32
+    path,row=fixture(new,300,400)
+    row["client_name"]=name
+    path.write_text(json.dumps(row))
+    startpath=root/"starts"/("token-"+new+".json")
+    start=json.loads(startpath.read_text())
+    start["identity"][1]=name
+    start["alias"]=hashlib.sha256(json.dumps(start["identity"],separators=(",",":")).encode()).hexdigest()
+    startpath.write_text(json.dumps(start))
+    event2=ns["verified_capture_final"](root,new)
+    batch=ns["main_lab_ack_batch"](root,[event2])
+    assert len(batch["accepted"])==1 and not batch["refused"]
+    assert not path.exists() and ns["main_lab_receipt"](root,new)==event2
+    assert ns["main_lab_ack_batch"](root,[event2])["accepted"][0]["already_acknowledged"] is True
+    reject(lambda:ns["main_lab_ack_batch"](root,[event2,event2]))
+    assert ns["main_lab_ack_batch"](root,[dict(event2,total_bytes=1)])["refused"]==[new]
+    print("NODE_MAIN_ACK_KIND_AND_REPLAY=PASS")
 print("NODE_CAPTURE_EXPORT_REGRESSION=PASS")
 
 # Complete batch uses a single management response and two indexed start

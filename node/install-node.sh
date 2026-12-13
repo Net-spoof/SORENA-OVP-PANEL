@@ -2146,7 +2146,7 @@ def fsync_dir(path):
     try:os.fsync(fd)
     finally:os.close(fd)
 
-def capture_ack(root,event):
+def capture_ack(root,event,kind="shadow-lab-ack-v1"):
     """Lab-only acknowledgement; retain complete evidence in done marker.
 
     The caller must prove its shadow DB commit. The node independently
@@ -2157,6 +2157,8 @@ def capture_ack(root,event):
         raise ValueError("lab acknowledgement disabled")
     if not isinstance(event,dict) or not re.fullmatch(r"surenaext[0-9a-f]{12}",str(event.get("client_name",""))):
         raise ValueError("lab test account required")
+    if kind not in ("shadow-lab-ack-v1","main-lab-ack-v1"):
+        raise ValueError("invalid acknowledgement kind")
     token=event.get("event_id")
     if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
         raise ValueError("invalid event id")
@@ -2169,13 +2171,13 @@ def capture_ack(root,event):
         already=marker.exists()
         if already:
             receipt=capture_json(marker)
-            if receipt.get("kind")!="shadow-lab-ack-v1" or receipt.get("event")!=event:
+            if receipt.get("kind")!=kind or receipt.get("event")!=event:
                 raise ValueError("acknowledgement conflict")
         else:
             verified=verified_capture_final(root,token)
             if verified!=event:
                 raise ValueError("acknowledgement does not match final")
-            receipt={"kind":"shadow-lab-ack-v1","event":verified,
+            receipt={"kind":kind,"event":verified,
                      "raw_final":capture_json(final),
                      "start":capture_json(root/"starts"/("token-"+token+".json"))}
             if len(json.dumps(receipt).encode())>16384:
@@ -2189,6 +2191,9 @@ def capture_ack(root,event):
                 fsync_dir(marker.parent)
             finally:
                 Path(tmp).unlink(missing_ok=True)
+        # A retry after a crash between link and directory fsync must also
+        # make the receipt durable before unlinking the pending event.
+        fsync_dir(marker.parent)
         # If interrupted after marker publication, replay finishes cleanup.
         # If a replacement final appeared, preserve it and refuse the ACK.
         if final.exists():
@@ -2201,6 +2206,48 @@ def capture_ack(root,event):
     finally:
         os.close(fd)
 
+def main_lab_receipt(root,token):
+    if not (root/"capture-only").is_file() or not (root/"lab-ack-enabled").is_file():
+        raise ValueError("lab receipt export disabled")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise ValueError("invalid receipt token")
+    receipt=capture_json(root/"done"/token)
+    if receipt.get("kind")!="main-lab-ack-v1":
+        raise ValueError("not a main database receipt")
+    event=receipt["event"]
+    raw=receipt["raw_final"]
+    start=receipt["start"]
+    if (event["event_id"]!=token or raw["final_accounting_id"]!=token or start["token"]!=token
+            or not re.fullmatch(r"surenaext[0-9a-f]{12}",event["client_name"])
+            or raw["client_name"]!=event["client_name"] or raw["connected"] is not False
+            or raw["current_received"]!=event["bytes_received"]
+            or raw["current_sent"]!=event["bytes_sent"]
+            or raw["current_total"]!=event["total_bytes"]
+            or event["total_bytes"]!=event["bytes_received"]+event["bytes_sent"]
+            or raw["real_address"]!=event["real_address"] or raw["virtual_ip"]!=event["virtual_ip"]
+            or start["closed"] is not True
+            or start["identity"]!=["/etc/openvpn/openvpn-status.log",event["client_name"],
+                event["connected_since_time_t"],event["virtual_ip"]]
+            or start["endpoint"]!=event["real_address"]):
+        raise ValueError("receipt evidence mismatch")
+    return event
+
+def main_lab_ack_batch(root,events):
+    if not isinstance(events,list) or not 1<=len(events)<=128:
+        raise ValueError("invalid ack batch size")
+    if not all(isinstance(e,dict) and isinstance(e.get("event_id"),str) for e in events):
+        raise ValueError("invalid ack batch")
+    if len({e["event_id"] for e in events})!=len(events):
+        raise ValueError("duplicate ack token")
+    accepted=[]
+    refused=[]
+    for event in events:
+        try:
+            accepted.append(capture_ack(root,event,"main-lab-ack-v1"))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            refused.append(event["event_id"])
+    return {"success":True,"version":1,"accepted":accepted,"refused":refused}
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
@@ -2208,15 +2255,17 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
             return send_json(self,401,{"success":False,"message":"Unauthorized"})
-        if urlparse(self.path).path!="/accounting/lab-ack":
+        path=urlparse(self.path).path
+        if path not in ("/accounting/lab-ack","/accounting/main-lab-ack-batch"):
             return send_json(self,404,{"success":False,"message":"Not found"})
         try:
             self.connection.settimeout(5)
             n=int(self.headers.get("Content-Length","0"))
-            if not 1<=n<=4096:
+            if not 1<=n<=(65536 if path=="/accounting/main-lab-ack-batch" else 4096):
                 raise ValueError("invalid body length")
             event=json.loads(self.rfile.read(n))
-            result=capture_ack(FINAL_CAPTURE_ROOT,event)
+            result=(main_lab_ack_batch(FINAL_CAPTURE_ROOT,event) if path=="/accounting/main-lab-ack-batch"
+                    else capture_ack(FINAL_CAPTURE_ROOT,event))
             return send_json(self,200,result)
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
             return send_json(self,409,{"success":False,"message":"Lab acknowledgement refused"})
@@ -2231,6 +2280,18 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/health":
             return send_json(self, 200, {"success": True, "status": "ok"})
+
+        if u.path == "/accounting/main-lab-receipt":
+            if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
+                return send_json(self,401,{"success":False,"message":"Unauthorized"})
+            token=(q.get("event_id") or [""])[0]
+            try:
+                event=main_lab_receipt(FINAL_CAPTURE_ROOT,token)
+                return send_json(self,200,{"success":True,"version":1,"event":event})
+            except FileNotFoundError:
+                return send_json(self,404,{"success":False,"message":"Receipt pending"})
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return send_json(self,409,{"success":False,"message":"Receipt unverified"})
 
         if u.path == "/accounting/live-batch":
             if not TOKEN:
