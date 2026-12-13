@@ -1857,7 +1857,7 @@ write_control_server() {
   cat > "$AGENT_DIR/node_control_server.py" <<'CONTROL_PY_EOF'
 #!/usr/bin/env python3
 import os, json, re, subprocess, ipaddress, csv, socket, time, threading
-import hashlib, heapq, stat
+import hashlib, heapq, stat, fcntl, tempfile, hmac
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -2131,9 +2131,85 @@ def capture_live(root,name):
     finally:
         MANAGEMENT_LOCK.release()
 
+def fsync_dir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def capture_ack(root,event):
+    """Lab-only acknowledgement; retain complete evidence in done marker.
+
+    The caller must prove its shadow DB commit. The node independently
+    verifies exact identity and counters, and never accepts a guessed UUID.
+    This is not a production acknowledgement or permission to prune history.
+    """
+    if not (root/"capture-only").is_file() or not (root/"lab-ack-enabled").is_file():
+        raise ValueError("lab acknowledgement disabled")
+    if not isinstance(event,dict) or not re.fullmatch(r"surenaext[0-9a-f]{12}",str(event.get("client_name",""))):
+        raise ValueError("lab test account required")
+    token=event.get("event_id")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise ValueError("invalid event id")
+    fd=os.open(root/"starts",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        # Same inode lock as connect/disconnect hooks.
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        marker=root/"done"/token
+        final=root/"finals"/(token+".json")
+        already=marker.exists()
+        if already:
+            receipt=capture_json(marker)
+            if receipt.get("kind")!="shadow-lab-ack-v1" or receipt.get("event")!=event:
+                raise ValueError("acknowledgement conflict")
+        else:
+            verified=verified_capture_final(root,token)
+            if verified!=event:
+                raise ValueError("acknowledgement does not match final")
+            receipt={"kind":"shadow-lab-ack-v1","event":verified,
+                     "raw_final":capture_json(final),
+                     "start":capture_json(root/"starts"/("token-"+token+".json"))}
+            if len(json.dumps(receipt).encode())>16384:
+                raise ValueError("receipt exceeds evidence limit")
+            tmpfd,tmp=tempfile.mkstemp(prefix=".lab-ack-",dir=marker.parent)
+            try:
+                with os.fdopen(tmpfd,"w") as out:
+                    json.dump(receipt,out,separators=(",",":"))
+                    out.flush();os.fsync(out.fileno())
+                os.link(tmp,marker)
+                fsync_dir(marker.parent)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        # If interrupted after marker publication, replay finishes cleanup.
+        # If a replacement final appeared, preserve it and refuse the ACK.
+        if final.exists():
+            if verified_capture_final(root,token)!=event:
+                raise ValueError("final changed before cleanup")
+            final.unlink()
+            fsync_dir(final.parent)
+        return {"success":True,"event_id":token,"already_acknowledged":already,
+                "capture_only":True,"evidence_retained":True}
+    finally:
+        os.close(fd)
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
+
+    def do_POST(self):
+        if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
+            return send_json(self,401,{"success":False,"message":"Unauthorized"})
+        if urlparse(self.path).path!="/accounting/lab-ack":
+            return send_json(self,404,{"success":False,"message":"Not found"})
+        try:
+            self.connection.settimeout(5)
+            n=int(self.headers.get("Content-Length","0"))
+            if not 1<=n<=4096:
+                raise ValueError("invalid body length")
+            event=json.loads(self.rfile.read(n))
+            result=capture_ack(FINAL_CAPTURE_ROOT,event)
+            return send_json(self,200,result)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            return send_json(self,409,{"success":False,"message":"Lab acknowledgement refused"})
 
     def do_GET(self):
         if not auth_ok(self):

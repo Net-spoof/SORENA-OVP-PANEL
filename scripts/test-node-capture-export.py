@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Exercise embedded capture export without running its HTTP server."""
-import ast,hashlib,heapq,ipaddress,json,os,re,stat,tempfile,time
+import ast,hashlib,heapq,ipaddress,json,os,re,stat,tempfile,time,fcntl
 from datetime import datetime,timezone
 from pathlib import Path
 src=(Path(__file__).resolve().parents[1]/"node/install-node.sh").read_text()
 code=src.split("<<'CONTROL_PY_EOF'\n",1)[1].split("\nCONTROL_PY_EOF\n",1)[0]
 compile(code,"node_control_server.py","exec")
-wanted={"clean_name","capture_json","verified_capture_final","capture_final_page"}
+wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir"}
 ns=dict(hashlib=hashlib,heapq=heapq,ipaddress=ipaddress,json=json,os=os,re=re,
-        stat=stat,time=time,datetime=datetime,FINAL_CAPTURE_LIMIT=128)
+        stat=stat,time=time,datetime=datetime,FINAL_CAPTURE_LIMIT=128,fcntl=fcntl,tempfile=tempfile,Path=Path)
 funcs=[n for n in ast.parse(code).body if isinstance(n,ast.FunctionDef) and n.name in wanted]
 assert {n.name for n in funcs}==wanted
 exec(compile(ast.Module(body=funcs,type_ignores=[]),"capture","exec"),ns)
@@ -53,4 +53,29 @@ with tempfile.TemporaryDirectory() as d:
     reject(lambda:page(root))
     path.unlink();path.symlink_to(root/"finals"/(b+".json"))
     reject(lambda:page(root))
+    path.unlink()
+    token="c"*32
+    path,row=fixture(token,100,200)
+    name="surenaext123456abcdef"
+    row["client_name"]=name
+    path.write_text(json.dumps(row))
+    startpath=root/"starts"/("token-"+token+".json")
+    start=json.loads(startpath.read_text())
+    start["identity"][1]=name
+    start["alias"]=hashlib.sha256(json.dumps(start["identity"],separators=(",",":")).encode()).hexdigest()
+    startpath.write_text(json.dumps(start))
+    event=ns["verified_capture_final"](root,token)
+    reject(lambda:ns["capture_ack"](root,event))
+    (root/"lab-ack-enabled").touch()
+    reject(lambda:ns["capture_ack"](root,dict(event,total_bytes=301)))
+    assert path.exists()
+    assert ns["capture_ack"](root,event)["already_acknowledged"] is False
+    assert not path.exists()
+    assert ns["capture_ack"](root,event)["already_acknowledged"] is True
+    assert json.loads((root/"done"/token).read_text())["raw_final"]==row
+    reject(lambda:ns["capture_ack"](root,dict(event,total_bytes=301)))
+    # Interrupted cleanup after durable marker publication.
+    path.write_text(json.dumps(row))
+    assert ns["capture_ack"](root,event)["already_acknowledged"] is True
+    assert not path.exists()
 print("NODE_CAPTURE_EXPORT_REGRESSION=PASS")
