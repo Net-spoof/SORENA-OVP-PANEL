@@ -49,6 +49,8 @@ on:
       - 'scripts/run-node-ack-backup-qa-lab.sh'
       - 'scripts/activate-node-uuid-persistent-lab.py'
       - 'scripts/test-node-uuid-full-backup-lab.py'
+      - 'scripts/node-uuid-journal-recovery-lab.py'
+      - 'scripts/test-node-uuid-full-restore-lab.py'
       - 'scripts/node-uuid-persistent-lab.sql'
       - 'scripts/test-node-uuid-persistent-fence.py'
       - 'scripts/node-final-ledger-lab.py'
@@ -116,6 +118,8 @@ on:
       - 'scripts/run-node-ack-backup-qa-lab.sh'
       - 'scripts/activate-node-uuid-persistent-lab.py'
       - 'scripts/test-node-uuid-full-backup-lab.py'
+      - 'scripts/node-uuid-journal-recovery-lab.py'
+      - 'scripts/test-node-uuid-full-restore-lab.py'
       - 'scripts/node-uuid-persistent-lab.sql'
       - 'scripts/test-node-uuid-persistent-fence.py'
       - 'scripts/node-final-ledger-lab.py'
@@ -179,7 +183,7 @@ jobs:
           python3 scripts/inspect-node-uuid-cutover-lab.py --self-test
           python3 -m py_compile scripts/test-node-runtime-cutover-lab.py scripts/test-node-runtime-ack-lab.py
           bash -n scripts/run-node-ack-backup-qa-lab.sh
-          python3 -m py_compile scripts/activate-node-uuid-persistent-lab.py scripts/test-node-uuid-full-backup-lab.py
+          python3 -m py_compile scripts/activate-node-uuid-persistent-lab.py scripts/test-node-uuid-full-backup-lab.py scripts/node-uuid-journal-recovery-lab.py scripts/test-node-uuid-full-restore-lab.py
           python3 - <<'PY'
           from pathlib import Path
           source=Path('node/install-node.sh').read_text().split("<<'CONTROL_PY_EOF'\n",1)[1].split('\nCONTROL_PY_EOF\n',1)[0]

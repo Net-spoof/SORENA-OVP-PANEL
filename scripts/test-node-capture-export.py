@@ -104,6 +104,19 @@ with tempfile.TemporaryDirectory() as d:
     assert records[token]["receipt"]["kind"]=="shadow-lab-ack-v1"
     assert records[b]["pending"]["event"]["total_bytes"]==30
     assert ns["capture_lab_archive"](root)==checkpoint
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("recovery",Path(__file__).resolve().parent/"node-uuid-journal-recovery-lab.py")
+    recovery=importlib.util.module_from_spec(spec);spec.loader.exec_module(recovery)
+    rebuilt=root/"new-spool"
+    assert recovery.rebuild(checkpoint,rebuilt)==len(checkpoint["records"])
+    assert ns["capture_lab_archive"](rebuilt)==checkpoint
+    reject(lambda:recovery.rebuild(checkpoint,rebuilt))
+    broken=json.loads(json.dumps(checkpoint))
+    broken["records"][0]["pending"]["raw_final"]["current_total"]+=1
+    reject(lambda:recovery.rebuild(broken,root/"invalid-spool"))
+    assert not (root/"invalid-spool").exists()
+    assert ns["capture_lab_archive"](root)==checkpoint
+    print("FRESH_NODE_JOURNAL_REBUILD_REGRESSION=PASS")
     print("NODE_JOURNAL_CHECKPOINT=PASS")
     print("NODE_MAIN_ACK_KIND_AND_REPLAY=PASS")
 print("NODE_CAPTURE_EXPORT_REGRESSION=PASS")
