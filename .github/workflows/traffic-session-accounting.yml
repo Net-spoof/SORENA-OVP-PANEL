@@ -41,6 +41,8 @@ on:
       - 'scripts/test-node-guard-permissions.sh'
       - 'scripts/test-node-management-response.py'
       - 'scripts/test-node-capture-export.py'
+      - 'scripts/node-final-ledger-lab.py'
+      - 'scripts/test-node-final-ledger.py'
       - 'scripts/test-upgrade-runtime-gates.sh'
       - 'scripts/test-logrotate-access.py'
       - 'scripts/check-master-web-access.py'
@@ -94,6 +96,8 @@ on:
       - 'scripts/test-node-guard-permissions.sh'
       - 'scripts/test-node-management-response.py'
       - 'scripts/test-node-capture-export.py'
+      - 'scripts/node-final-ledger-lab.py'
+      - 'scripts/test-node-final-ledger.py'
       - 'scripts/test-upgrade-runtime-gates.sh'
       - 'scripts/test-logrotate-access.py'
       - 'scripts/check-master-web-access.py'
@@ -204,6 +208,14 @@ jobs:
         run: |
           pg_dump --version | grep -E 'PostgreSQL\) 16\.'
           pg_restore --version | grep -E 'PostgreSQL\) 16\.'
+      - name: Dedicated remote final-counter transaction rehearsal
+        env:
+          PGPASSWORD: testpass
+          SURENA_FINAL_TEST_DSN: postgresql://testuser:testpass@127.0.0.1:5432/surena_node_final_test
+          SURENA_FINAL_TEST_USERS: '10000'
+        run: |
+          createdb -h 127.0.0.1 -U testuser surena_node_final_test
+          python3 scripts/test-node-final-ledger.py
       - name: PostgreSQL mixed counters, retirement, 3000 accounts and replay
         env:
           SURENA_TEST_DSN: postgresql://testuser:testpass@127.0.0.1:5432/surena_test
