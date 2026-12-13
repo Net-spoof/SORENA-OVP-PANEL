@@ -88,12 +88,18 @@ def plan(state,db_rows,finals):
     return result
 
 def validate_retired_uuid_history(rows,canonical_dir):
-    """Allow only finalized, retired QA evidence, never an active migration."""
+    """Allow only disconnected, retired QA evidence, never an active migration.
+
+    A failed rehearsal may have retired an account before its final was
+    billed. Keep that live watermark and any remaining node evidence intact.
+    Never accept such a row as a committed final or acknowledge it.
+    """
     for source,name,reason,connected,fp,rx,tx,total in rows:
         if (not re.fullmatch(r"sweden-qa@v7-[0-9a-f]{32}",source)
                 or not re.fullmatch(r"surenaext[0-9a-f]{12}",name)
                 or reason!="deleted" or connected is not False
-                or not re.fullmatch(r"node-uuid-final:[0-9a-f]{64}",fp)
+                or not isinstance(fp,str)
+                or not re.fullmatch(r"node-uuid-(?:final|live):[0-9a-f]{64}",fp)
                 or total!=sum(counters(rx,tx))
                 or os.path.lexists(canonical_dir/(name+".json"))):
             raise RuntimeError("Unexpected UUID history: cutover refused")
@@ -124,8 +130,10 @@ def self_test():
         row=("sweden-qa@v7-"+"a"*32,"surenaext9cd11fefa820","deleted",False,
              "node-uuid-final:"+"b"*64,257590,250513,508103)
         assert validate_retired_uuid_history([row],root)==1
+        interrupted=row[:4]+("node-uuid-live:"+"b"*64,)+row[5:]
+        assert validate_retired_uuid_history([interrupted],root)==1
         for bad in (row[:2]+(None,)+row[3:],row[:3]+(True,)+row[4:],
-                    row[:4]+("node-uuid-live:"+"b"*64,)+row[5:]):
+                    row[:4]+("invalid:"+"b"*64,)+row[5:]):
             try:validate_retired_uuid_history([bad],root)
             except RuntimeError:pass
             else:raise AssertionError("unsafe UUID history accepted")
@@ -214,6 +222,8 @@ def main():
     assert canonical_dir.is_dir(),"canonical client inventory missing"
     retained=validate_retired_uuid_history(after[2],canonical_dir)
     print("RETIRED_QA_UUID_HISTORY_PRESERVED",retained,flush=True)
+    print("RETIRED_QA_INCOMPLETE_WATERMARKS_PRESERVED",
+          sum(r[4].startswith("node-uuid-live:") for r in after[2]),flush=True)
     assert state_before==state_after and before==after,"concurrent accounting update; retry"
     assert finals==final_inventory(),"final inventory changed; retry"
     result=plan(json.loads(state_after),after[0],finals)

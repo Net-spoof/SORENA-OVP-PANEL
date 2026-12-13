@@ -141,3 +141,39 @@ try:
         reject(lambda:ns["verified_capture_live"](root,status.replace("surenaext000000000000","otheruser",1),sample,None))
 finally:
     ns["capture_json"]=original
+
+# Test the real HTTP dispatch (not merely the helper), with an ephemeral
+# loopback listener and isolated spool. No installed daemon is accessed.
+import hmac,threading,urllib.request,urllib.error
+from urllib.parse import urlparse,parse_qs
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+tree=ast.parse(code)
+handler=[n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="H"]
+helpers=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("send_json","auth_ok")]
+assert len(handler)==1 and len(helpers)==2
+ns.update(hmac=hmac,urlparse=urlparse,parse_qs=parse_qs,BaseHTTPRequestHandler=BaseHTTPRequestHandler,TOKEN="test-token")
+exec(compile(ast.Module(body=helpers+handler,type_ignores=[]),"capture_http","exec"),ns)
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d)
+    for sub in ("starts","finals","done"):(root/sub).mkdir()
+    (root/"capture-only").touch()
+    (root/"lab-ack-enabled").touch()
+    ns["FINAL_CAPTURE_ROOT"]=root
+    with ThreadingHTTPServer(("127.0.0.1",0),ns["H"]) as server:
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        def call(path,auth=True):
+            req=urllib.request.Request("http://127.0.0.1:"+str(server.server_port)+path,
+                headers={"Authorization":"Bearer test-token"} if auth else {})
+            try:
+                with opener.open(req,timeout=3) as r:return r.status,json.load(r)
+            except urllib.error.HTTPError as e:return e.code,json.load(e)
+        try:
+            path="/accounting/main-lab-receipt?event_id="+"0"*32
+            assert call(path)==(404,{"success":False,"message":"Receipt pending"})
+            assert call(path,False)[0]==401
+            assert call("/accounting/main-lab-receipt?event_id=bad")[0]==409
+            assert call("/kick-session")[0]==400
+            print("NODE_MAIN_RECEIPT_HTTP_DISPATCH=PASS")
+        finally:
+            server.shutdown();thread.join(3)

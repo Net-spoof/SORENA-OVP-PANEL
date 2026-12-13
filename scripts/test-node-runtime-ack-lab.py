@@ -66,8 +66,15 @@ def receipt(token):
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=5) as response:
             obj=json.load(response)
     except urllib.error.HTTPError as e:
-        if e.code==404:return None
-        raise
+        try:
+            body=json.loads(e.read(4096))
+            message=body.get("message","")
+        except (ValueError,TypeError,AttributeError):
+            message=""
+        if e.code==404 and message=="Receipt pending":return None
+        known=("Invalid name","Not found","Unauthorized","Receipt unverified","Receipt pending")
+        print("NODE_RECEIPT_HTTP_ERROR",e.code,message if message in known else "unexpected response",flush=True)
+        raise RuntimeError("Node receipt API not ready") from None
     assert obj["success"] is True and obj["version"]==1 and obj["event"]["event_id"]==token
     return obj["event"]
 def systemd(*args):
@@ -116,6 +123,11 @@ def activate_writer(expected):
 ORIGINAL_WRITER="/usr/local/bin/irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply"
 initial_wg=assert_runtime_health()
 print("WIREGUARD_RUNTIME_PREFLIGHT=PASS",len(initial_wg),flush=True)
+# A missing, syntactically valid UUID must return the new API's explicit
+# pending response. Reject older Control versions before changing the timer
+# or creating any account.
+assert receipt(secrets.token_hex(16)) is None
+print("NODE_MAIN_RECEIPT_API_PREFLIGHT=PASS",flush=True)
 def configure(name):
     assert not CONFIG.exists() and not CONFIG.is_symlink() and not DROP.exists() and not DROP.is_symlink()
     assert not query("""SELECT 1 FROM traffic_sources s JOIN clients c USING(client_name)
