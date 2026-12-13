@@ -93,6 +93,12 @@ try:
         except RuntimeError:cur.execute("ROLLBACK TO SAVEPOINT wrong_seal")
         else:raise AssertionError("changed seal accepted")
         verify(cur,"sweden-qa",True)
+        spec=importlib.util.spec_from_file_location("uuid_maintenance",ROOT/"deploy/master/scripts/irangate_uuid_maintenance.py")
+        maintenance=importlib.util.module_from_spec(spec);spec.loader.exec_module(maintenance)
+        try:maintenance.require_inactive(cur)
+        except RuntimeError:pass
+        else:raise AssertionError("legacy restore bypass accepted active UUID database")
+        print("UUID_DATABASE_RESTORE_FENCE=PASS",flush=True)
         print("NORMAL_WRITER_FROZEN_BOUNDARY=PASS",flush=True)
         print("LEGACY_EXISTING_ACCOUNT_SETTLEMENT=PASS 10000 bytes=300000 seconds=%.3f"%elapsed,flush=True)
         print("LEGACY_RESET_ROLLBACK_REPLAY_AND_FENCE=PASS",flush=True)

@@ -453,7 +453,7 @@ done
 log "Backup and database export: $BACK"
 for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
-         irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore \
+         irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore irangate_uuid_maintenance.py \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
          irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
     if [[ -e "/usr/local/bin/$f" || -L "/usr/local/bin/$f" ]]; then
@@ -564,6 +564,7 @@ sync -f "$BACK"
 install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
+install -m 0755 "$SRC/deploy/master/scripts/irangate_uuid_maintenance.py" /usr/local/bin/irangate_uuid_maintenance.py
 install -m 0755 "$SRC/deploy/master/scripts/irangate-openvpn-accounting-hook.py" /usr/local/bin/irangate-openvpn-accounting-hook.py
 # Allow the unprivileged daemon to stat its own known acknowledgement token;
 # filenames cannot be listed and marker contents remain root-only.

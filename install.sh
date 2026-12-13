@@ -1681,6 +1681,10 @@ EOF
     # A fresh schema contains no history, so migration is safe before timers.
     if (( fresh_schema )); then
         python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply || return 1
+        # Provision dormant UUID schema only. No node is activated here.
+        PGPASSWORD="$db_password" psql -v ON_ERROR_STOP=1 --single-transaction \
+            -h 127.0.0.1 -p 5432 -U "$db_user" -d "$db_name" \
+            -f "$SCRIPT_DIR/scripts/node-uuid-persistent-lab.sql" || return 1
     else
         log_info "Existing schema retained; use safe code upgrade for hourly audit activation"
     fi

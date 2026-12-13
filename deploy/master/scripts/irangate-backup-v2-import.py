@@ -1409,6 +1409,8 @@ def restore_node_snapshots(
 
 
 def restore_pending_nodes() -> dict:
+    from irangate_uuid_maintenance import require_legacy_restore_safe
+    require_legacy_restore_safe()
     target_nodes = nodes_by_id(
         load_node_records(
             Path(
@@ -2915,10 +2917,8 @@ def perform_restore(
     archive_path: Path,
 ) -> dict:
 
-    # Lab journal restore/replacement must be reconciled before any
-    # filesystem or database mutation. Do not silently drop UUID evidence.
-    if os.path.lexists("/etc/surena-node-uuid-persistent-lab.json"):
-        raise RuntimeError("Persistent UUID lab: full server backup/restore or node replacement requires journal-aware maintenance")
+    from irangate_uuid_maintenance import require_legacy_restore_safe
+    require_legacy_restore_safe()
     safety_archive: Path | None = None
     validate_destination_panel_env()
 

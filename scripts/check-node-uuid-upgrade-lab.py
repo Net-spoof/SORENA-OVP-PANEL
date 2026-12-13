@@ -13,8 +13,8 @@ REVIEWED={
     "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094"),
     "irangate-node-usage-sync.py":("9d3de4ac25fb85eb18fe669871f0aa7656be6159",),
     "irangate-backup-v2-export.py":("fe4ee1c822af0d2fc8dae6db0cfaa31e0aa77165",),
-    "irangate-backup-v2-import.py":("54572ccc88f80bfeb592fd76e29bbb231bc33cf0",),
-    "irangate-node-migrate-restore":("edff9343e692c655cfb0b897a4bf8cd55f0e4758",),
+    "irangate-backup-v2-import.py":("54572ccc88f80bfeb592fd76e29bbb231bc33cf0","d40253b7c18c249214c44cb84e80ae2ec1dc11dd"),
+    "irangate-node-migrate-restore":("edff9343e692c655cfb0b897a4bf8cd55f0e4758","2b2c02a11857906ab532ebc680b12a470947e715"),
 }
 def blob(data):
     return hashlib.sha1(("blob "+str(len(data))+"\0").encode()+data).hexdigest()
@@ -25,6 +25,13 @@ def check_code(directory,reviewed=REVIEWED):
         path=directory/name
         if not path.is_file() or path.is_symlink() or blob(path.read_bytes()) not in accepted:
             raise RuntimeError("unreviewed UUID writer: "+name)
+    if reviewed is REVIEWED:
+        new_import=blob((directory/"irangate-backup-v2-import.py").read_bytes())=="d40253b7c18c249214c44cb84e80ae2ec1dc11dd"
+        new_migrate=blob((directory/"irangate-node-migrate-restore").read_bytes())=="2b2c02a11857906ab532ebc680b12a470947e715"
+        if new_import or new_migrate:
+            module=directory/"irangate_uuid_maintenance.py"
+            if not module.is_file() or module.is_symlink() or blob(module.read_bytes())!="1172d07b65502f1f40942f0bef0b2b12a5fe37e1":
+                raise RuntimeError("unreviewed UUID restore maintenance module")
 def root_file(path):
     s=path.lstat()
     if not stat.S_ISREG(s.st_mode) or s.st_uid!=0 or stat.S_IMODE(s.st_mode)!=0o600:
