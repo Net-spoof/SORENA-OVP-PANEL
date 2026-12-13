@@ -19,6 +19,24 @@ done
 export IRANGATE_NODE_BACKUP_ALLOW_PARTIAL=0
 archive="$(unshare --mount --propagation private bash -Eeuo pipefail -c '
     src="$1"; bin="$2"
+    # The exporter and validator must import the candidate modules, not the
+    # installed v5/v6 modules. Bind only inside this private namespace.
+    export PYTHONPATH="$src/deploy/master/scripts"
+    export PYTHONPYCACHEPREFIX="$src/.legacy-backup-pycache"
+    export PYTHONDONTWRITEBYTECODE=1
+    for module in irangate_local_snapshot.py irangate_uuid_maintenance.py; do
+        source="$PYTHONPATH/$module"
+        target="/usr/local/bin/$module"
+        [[ -f "$source" && ! -L "$source" ]]
+        if [[ -e "$target" || -L "$target" ]]; then
+            [[ -f "$target" && ! -L "$target" ]]
+            mount --bind "$source" "$target"
+        fi
+    done
+    # Match the script-directory import order used by the real exporter.
+    # Fail before export if a stale installed module shadows the candidate.
+    (cd /usr/local/bin && python3 -B -c "import irangate_local_snapshot as j, irangate_uuid_maintenance as u; from pathlib import Path; import sys; root=Path(sys.argv[1]); assert hasattr(j, \"FINAL_SPOOL\") and callable(j.journal_lock) and callable(j.final_events); assert Path(j.__file__).read_bytes()==(root/\"irangate_local_snapshot.py\").read_bytes(); assert Path(u.__file__).read_bytes()==(root/\"irangate_uuid_maintenance.py\").read_bytes()" "$PYTHONPATH")
+    echo LEGACY_BACKUP_CANDIDATE_MODULES=PASS >&2
     mount --bind "$src/scripts/backup-v2/irangate-backup-v2-export-wrapper" /usr/local/bin/irangate-backup-v2-export
     mount --bind "$src/deploy/master/scripts/irangate-backup-v2-export.py" /usr/local/bin/irangate-backup-v2-export.py
     mount --bind "$src/scripts/backup-v2/irangate-backup-v2-import-wrapper" /usr/local/bin/irangate-backup-v2-import

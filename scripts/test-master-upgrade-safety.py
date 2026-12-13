@@ -123,6 +123,39 @@ assert s.index('systemctl stop irangate-pg-usage-tick.timer',s.index('CHANGED=1\
 assert "5d5bd9bcbe627ca531f753173ed7dee39ad4a5b0" in legacy_branch
 assert 'SURENA_LEGACY_REHEARSED_SHA' in s and 'SURENA_OFFSITE_SSH' in s
 print("LEGACY_V6_SOURCE_GATE_REGRESSION=PASS")
+# Exercise candidate module imports with an obsolete v6 module on sys.path.
+# The namespace overlays an existing file, and PYTHONPATH handles absent
+# modules on v5. Verify the actual legacy-no-journal export path.
+import subprocess, sys, os
+offsite=(ROOT/"legacy-master-offsite-backup.sh").read_text()
+assert 'unshare --mount --propagation private' in offsite
+assert 'mount --bind "$source" "$target"' in offsite
+assert 'export PYTHONPATH="$src/deploy/master/scripts"' in offsite
+assert offsite.index('LEGACY_BACKUP_CANDIDATE_MODULES=PASS') < offsite.index('exec "$bin" --export-encrypted-backup')
+with tempfile.TemporaryDirectory() as tmp:
+    fixture=Path(tmp)
+    candidate=ROOT.parent/"deploy/master/scripts"
+    (fixture/"irangate_local_snapshot.py").write_text("SCHEMA_VERSION=6\n")
+    env=dict(os.environ,PYTHONPATH=str(candidate),PYTHONDONTWRITEBYTECODE="1")
+    probe="""import sys, importlib.util
+from pathlib import Path
+import irangate_local_snapshot as j
+assert j.SCHEMA_VERSION==6 and not hasattr(j,"FINAL_SPOOL")
+# Simulate the private bind overlay without modifying host files.
+sys.modules.pop("irangate_local_snapshot")
+(Path.cwd()/"irangate_local_snapshot.py").write_bytes((Path(sys.argv[1])/"irangate_local_snapshot.py").read_bytes())
+import irangate_local_snapshot as j
+j.FINAL_SPOOL=Path.cwd()/"absent-v7-spool"
+spec=importlib.util.spec_from_file_location("exporter",Path(sys.argv[1])/"irangate-backup-v2-export.py")
+e=importlib.util.module_from_spec(spec);spec.loader.exec_module(e)
+assert e.copy_final_accounting_spool(Path.cwd()) is False
+e.copy_quarantine_evidence(Path.cwd())
+import irangate_uuid_maintenance
+assert not j.FINAL_SPOOL.exists()
+"""
+    subprocess.run([sys.executable,"-B","-c",probe,str(candidate)],cwd=fixture,env=env,check=True)
+print("LEGACY_BACKUP_CANDIDATE_IMPORT_REGRESSION=PASS")
+
 
 # Hourly migration must happen only after a validated encrypted database
 # backup and before starting candidate accounting. Code rollback does not
