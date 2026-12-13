@@ -2073,8 +2073,15 @@ def verified_capture_live(root,status,sampled_ns,name):
         raise ValueError("unrecognized management fields")
     output=[]
     for fields in lines:
-        if fields[:2]!=["CLIENT_LIST",name]:
+        if not fields or fields[0]!="CLIENT_LIST":
             continue
+        if len(fields)<2:
+            raise ValueError("invalid management row")
+        if name is not None and fields[1]!=name:
+            continue
+        client=fields[1]
+        if not re.fullmatch(r"surenaext[0-9a-f]{12}",client):
+            raise ValueError("non-lab session in capture snapshot")
         if len(fields[1:])!=len(header):
             raise ValueError("invalid management row")
         row=dict(zip(header,fields[1:]))
@@ -2088,7 +2095,7 @@ def verified_capture_live(root,status,sampled_ns,name):
         endpoint=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port))
         if endpoint!=remote or not 946684800<=epoch<=time.time()+60:
             raise ValueError("invalid live identity")
-        identity=["/etc/openvpn/openvpn-status.log",name,epoch,vip]
+        identity=["/etc/openvpn/openvpn-status.log",client,epoch,vip]
         alias=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
         index=capture_json(root/"starts"/(alias+".json"))
         token=index["token"]
@@ -2107,7 +2114,7 @@ def verified_capture_live(root,status,sampled_ns,name):
         rx,tx=int(row["Bytes Received"]),int(row["Bytes Sent"])
         if min(rx,tx)<0 or rx+tx>2**63-1:
             raise ValueError("invalid live counters")
-        output.append({"event_id":token,"client_name":name,"connected_since_time_t":epoch,
+        output.append({"event_id":token,"client_name":client,"connected_since_time_t":epoch,
                        "real_address":endpoint,"virtual_ip":vip,"bytes_received":rx,
                        "bytes_sent":tx,"total_bytes":rx+tx})
     if len({r["event_id"] for r in output})!=len(output):
@@ -2115,7 +2122,7 @@ def verified_capture_live(root,status,sampled_ns,name):
     return output
 
 def capture_live(root,name):
-    if not (root/"capture-only").is_file() or not re.fullmatch(r"surenaext[0-9a-f]{12}",name):
+    if not (root/"capture-only").is_file() or (name is not None and not re.fullmatch(r"surenaext[0-9a-f]{12}",name)):
         raise ValueError("lab capture client required")
     if not MANAGEMENT_LOCK.acquire(timeout=1):
         raise RuntimeError("management busy")
@@ -2126,8 +2133,11 @@ def capture_live(root,name):
             ok,status=management_command(sock,"status 3",deadline)
         if not ok:
             raise RuntimeError("incomplete management response")
+        rows=verified_capture_live(root,status,sampled_ns,name)
+        if len(rows)>20000:
+            raise ValueError("capture live snapshot too large")
         return {"success":True,"version":1,"capture_only":True,
-                "events":verified_capture_live(root,status,sampled_ns,name)}
+                "complete":name is None,"events":rows}
     finally:
         MANAGEMENT_LOCK.release()
 
@@ -2221,6 +2231,16 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/health":
             return send_json(self, 200, {"success": True, "status": "ok"})
+
+        if u.path == "/accounting/live-batch":
+            if not TOKEN:
+                return send_json(self,403,{"success":False,"message":"Token required"})
+            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file():
+                return send_json(self,404,{"success":False,"message":"Lab capture disabled"})
+            try:
+                return send_json(self,200,capture_live(FINAL_CAPTURE_ROOT,None))
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
+                return send_json(self,503,{"success":False,"message":"Complete live evidence unavailable"})
 
         if u.path == "/accounting/live":
             if not TOKEN:

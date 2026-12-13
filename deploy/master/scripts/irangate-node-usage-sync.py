@@ -110,15 +110,21 @@ def process_node_clients(state, node_id, node_name, clients, now_iso, now_ts):
             continue
         grouped[name].append(c)
 
+    # Build the index once instead of scanning the entire retained ledger
+    # separately for each active account. Preserve the legacy delta rules.
+    by_account = defaultdict(dict)
+    prefix = node_id + ":"
+    for k, v in sessions.items():
+        if isinstance(k,str) and k.startswith(prefix) and isinstance(v,dict):
+            account, separator, session_id = k[len(prefix):].rpartition(":")
+            if separator and account in grouped:
+                by_account[account][k] = v
     output = []
     for name, rows in grouped.items():
         key = f"{node_id}:{name}"
         aggregate = dict(totals.get(key) or {"rx": 0, "tx": 0})
         legacy_last = last.get(key)
-        prior_sessions = {
-            k: v for k, v in sessions.items()
-            if k.startswith(key + ":") and isinstance(v, dict)
-        }
+        prior_sessions = by_account.get(name, {})
         fresh_legacy_cutover = legacy_last is not None and not prior_sessions
         active_rx = active_tx = 0
         delta_rx = delta_tx = 0
