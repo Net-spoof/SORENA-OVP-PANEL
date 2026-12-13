@@ -71,12 +71,15 @@ def configure(name):
     assert not query("""SELECT 1 FROM traffic_sources s JOIN clients c USING(client_name)
         WHERE s.source_id='sweden-qa' AND c.block_reason IS DISTINCT FROM 'deleted'""")
     assert not query("SELECT 1 FROM clients WHERE client_name=%s",(name,))
-    assert not query("SELECT 1 FROM active_sessions WHERE source_id='sweden-qa' AND last_seen>now()-interval '90 seconds'")
+    assert not query("SELECT 1 FROM active_sessions WHERE last_seen>now()-interval '90 seconds'")
+    subprocess.run([sys.executable,str(ROOT/"scripts/inspect-node-uuid-cutover-lab.py")],check=True,timeout=90)
     assert subprocess.check_output(["systemctl","show",UNIT,"-p","DropInPaths","--value"],text=True).strip()==""
+    original=subprocess.check_output(["systemctl","show",UNIT,"-p","ExecStart","--value"],text=True)
+    assert "/usr/local/bin/irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply" in original
     # Preserve the old binaries and release identity. The persistent drop-in
     # prevents reboot from silently switching this QA account to legacy billing.
-    stop_timer_idle()
     try:
+        stop_timer_idle()
         CONFIG.write_text(json.dumps(dict(node_id="sweden-qa",client_name=name,not_before=int(time.time()))))
         CONFIG.chmod(0o600)
         DROP.parent.mkdir(parents=True,exist_ok=True)
@@ -95,7 +98,11 @@ def restore(name):
     rows=query("SELECT block_reason FROM clients WHERE client_name=%s",(name,))
     assert not rows or rows==[("deleted",)],"retire QA account before restoring legacy writer"
     assert not query("SELECT 1 FROM active_sessions WHERE client_name=%s",(name,))
-    stop_timer_idle()
+    try:
+        stop_timer_idle()
+    except BaseException:
+        systemd("start",TIMER)
+        raise
     DROP.unlink();CONFIG.unlink()
     systemd("daemon-reload");systemd("start",TIMER);systemd("start",UNIT)
     print("ORIGINAL_TICK_RESTORED=PASS",flush=True)
