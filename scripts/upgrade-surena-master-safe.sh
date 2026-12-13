@@ -185,11 +185,36 @@ restore_runtime() {
 # Recognize the old runtime and require explicit exact source confirmation.
 if ! grep -q 'WIREGUARD_TOOL' /usr/local/bin/irangate-pg-usage-tick.py; then
     LEGACY=1
-    log "LEGACY_MASTER_DETECTED: pre-WireGuard accounting runtime; supported source $LEGACY_REV"
-    [[ "${SURENA_LEGACY_SOURCE_REV:-}" == "$LEGACY_REV" ]] || die "Confirm installed source revision with SURENA_LEGACY_SOURCE_REV=$LEGACY_REV after read-only audit"
     command -v git >/dev/null || die "git required to identify installed legacy accounting"
-    [[ "$(git hash-object /usr/local/bin/irangate-pg-usage-tick.py)" == 342cc54a9482e8fc5220b2afd7400c5a8c76136c ]] ||
-        die "Installed legacy usage-tick differs from 85933a2; audit local modifications before upgrading"
+    legacy_tick_hash="$(git hash-object /usr/local/bin/irangate-pg-usage-tick.py)"
+    # The v6 hotfix was deployed independently of the webpanel release marker.
+    # Recognize its exact accounting bundle; never infer provenance from CURRENT.
+    case "$legacy_tick_hash" in
+        342cc54a9482e8fc5220b2afd7400c5a8c76136c)
+            LEGACY_REV=85933a229c78eace8e98271fd4838c03cef99c8e
+            [[ ! -e /opt/irangate/traffic/pg_usage_accounting_v6.marker && ! -L /opt/irangate/traffic/pg_usage_accounting_v6.marker ]] ||
+                die "Legacy v5 writer with v6 marker; audit accounting before upgrade"
+            ;;
+        9e4aba55efd9663aad6d950cee2cbd437b67789f)
+            LEGACY_REV=5d5bd9bcbe627ca531f753173ed7dee39ad4a5b0
+            [[ "$(git hash-object /usr/local/bin/irangate_local_snapshot.py)" == b60c9e85564f206bb7f2819c00c1a492afa95773 ]] ||
+                die "Installed v6 snapshot identity module differs from reviewed hotfix"
+            [[ "$(git hash-object /usr/local/bin/irangate-local-status-snapshot.py)" == 1e743769871810ff52ecdbb33c6699117c31ef54 ]] ||
+                die "Installed v6 status collector differs from reviewed hotfix"
+            [[ -f /opt/irangate/traffic/pg_usage_accounting_v6.marker && ! -L /opt/irangate/traffic/pg_usage_accounting_v6.marker ]] ||
+                die "v6 accounting activation marker missing; reconcile before upgrade"
+            [[ "$(systemctl show irangate-pg-usage-tick.service -p DropInPaths --value)" == "" ]] ||
+                die "v6 accounting unit has overrides; audit effective writer before upgrade"
+            [[ "$(git hash-object /etc/systemd/system/irangate-pg-usage-tick.service)" == 75c699711a32fc2c1e4986cf50e430d72dfd356b ]] ||
+                die "Installed v6 accounting unit differs from reviewed hotfix"
+            [[ ! -e /var/lib/surena-openvpn-accounting/enabled && ! -L /var/lib/surena-openvpn-accounting/enabled ]] ||
+                die "Legacy v6 writer with active v7 capture; reconcile before upgrade"
+            log "LEGACY_V6_ACCOUNTING_BUNDLE_VERIFIED"
+            ;;
+        *) die "Unrecognized legacy usage-tick hash; audit local modifications before upgrading" ;;
+    esac
+    log "LEGACY_MASTER_DETECTED: pre-WireGuard accounting runtime; verified source $LEGACY_REV"
+    [[ "${SURENA_LEGACY_SOURCE_REV:-}" == "$LEGACY_REV" ]] || die "Confirm installed source revision with SURENA_LEGACY_SOURCE_REV=$LEGACY_REV after read-only audit"
     [[ ! -e "$WG_STATE" && ! -L "$WG_STATE" ]] || die "Unexpected managed WireGuard state on legacy accounting runtime"
 fi
 legacy_external_probe() {
