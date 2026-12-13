@@ -199,14 +199,26 @@ if ! grep -q 'WIREGUARD_TOOL' /usr/local/bin/irangate-pg-usage-tick.py; then
             LEGACY_REV=5d5bd9bcbe627ca531f753173ed7dee39ad4a5b0
             [[ "$(git hash-object /usr/local/bin/irangate_local_snapshot.py)" == b60c9e85564f206bb7f2819c00c1a492afa95773 ]] ||
                 die "Installed v6 snapshot identity module differs from reviewed hotfix"
-            [[ "$(git hash-object /usr/local/bin/irangate-local-status-snapshot.py)" == 1e743769871810ff52ecdbb33c6699117c31ef54 ]] ||
-                die "Installed v6 status collector differs from reviewed hotfix"
+            legacy_collector_hash="$(git hash-object /usr/local/bin/irangate-local-status-snapshot.py)"
+            # Reviewed follow-up collector prefers management status 3 when
+            # status v1 has unverifiable session identities. Keep exact hashes.
+            case "$legacy_collector_hash" in
+                1e743769871810ff52ecdbb33c6699117c31ef54|4a6181a3030ad4d413c4a98776bfcb7e7af71dd8) ;;
+                *) die "Installed v6 status collector differs from reviewed hotfix" ;;
+            esac
             [[ -f /opt/irangate/traffic/pg_usage_accounting_v6.marker && ! -L /opt/irangate/traffic/pg_usage_accounting_v6.marker ]] ||
                 die "v6 accounting activation marker missing; reconcile before upgrade"
             [[ "$(systemctl show irangate-pg-usage-tick.service -p DropInPaths --value)" == "" ]] ||
                 die "v6 accounting unit has overrides; audit effective writer before upgrade"
-            [[ "$(git hash-object /etc/systemd/system/irangate-pg-usage-tick.service)" == 75c699711a32fc2c1e4986cf50e430d72dfd356b ]] ||
-                die "Installed v6 accounting unit differs from reviewed hotfix"
+            legacy_unit_hash="$(git hash-object /etc/systemd/system/irangate-pg-usage-tick.service)"
+            case "$legacy_collector_hash:$legacy_unit_hash" in
+                1e743769871810ff52ecdbb33c6699117c31ef54:75c699711a32fc2c1e4986cf50e430d72dfd356b|4a6181a3030ad4d413c4a98776bfcb7e7af71dd8:bf64ef669d8ccf6cbef767d65d50f0fd0f62abdc) ;;
+                *) die "Installed v6 collector/unit combination differs from reviewed hotfix" ;;
+            esac
+            # The deployed semicolon unit is backed up and replaced by the
+            # candidate's && unit while accounting is quiesced, not beforehand.
+            [[ "$(systemctl show irangate-pg-usage-tick.service -p FragmentPath --value)" == /etc/systemd/system/irangate-pg-usage-tick.service ]] ||
+                die "Unexpected effective v6 accounting unit path"
             [[ ! -e /var/lib/surena-openvpn-accounting/enabled && ! -L /var/lib/surena-openvpn-accounting/enabled ]] ||
                 die "Legacy v6 writer with active v7 capture; reconcile before upgrade"
             log "LEGACY_V6_ACCOUNTING_BUNDLE_VERIFIED"

@@ -109,11 +109,17 @@ for fingerprint in ("342cc54a9482e8fc5220b2afd7400c5a8c76136c",
                     "9e4aba55efd9663aad6d950cee2cbd437b67789f",
                     "b60c9e85564f206bb7f2819c00c1a492afa95773",
                     "1e743769871810ff52ecdbb33c6699117c31ef54",
-                    "75c699711a32fc2c1e4986cf50e430d72dfd356b"):
+                    "75c699711a32fc2c1e4986cf50e430d72dfd356b",
+                    "4a6181a3030ad4d413c4a98776bfcb7e7af71dd8",
+                    "bf64ef669d8ccf6cbef767d65d50f0fd0f62abdc"):
     assert fingerprint in legacy_branch
 assert '*) die "Unrecognized legacy usage-tick hash' in legacy_branch
 assert "pg_usage_accounting_v6.marker" in legacy_branch
 assert "DropInPaths" in legacy_branch
+assert "FragmentPath" in legacy_branch
+assert "4a6181a3030ad4d413c4a98776bfcb7e7af71dd8:bf64ef669d8ccf6cbef767d65d50f0fd0f62abdc" in legacy_branch
+assert s.index('cp -a "/etc/systemd/system/$unit" "$BACK/units/"') < s.index('CHANGED=1\nif')
+assert s.index('systemctl stop irangate-pg-usage-tick.timer',s.index('CHANGED=1\nif')) < s.index('bash "$SRC/scripts/install-wireguard-master.sh" --install-only --no-packages')
 assert "5d5bd9bcbe627ca531f753173ed7dee39ad4a5b0" in legacy_branch
 assert 'SURENA_LEGACY_REHEARSED_SHA' in s and 'SURENA_OFFSITE_SSH' in s
 print("LEGACY_V6_SOURCE_GATE_REGRESSION=PASS")
