@@ -1119,26 +1119,60 @@ def apply_payload(extracted: Path) -> None:
         exist_ok=True,
     )
 
-    # Archive extraction and the caller umask must not make ACLs or CRLs
-    # inaccessible to OpenVPN after its privilege drop. Do not chmod PKI trees.
+    normalize_runtime_permissions()
+    verify_restored_acl()
+
+
+def normalize_runtime_permissions(root=Path("/etc/openvpn")) -> None:
+    # Archive extraction/copytree and restrictive umask can replace ownership.
+    # Restore the daemon's traversal permissions without exposing private keys.
     import grp
     gid = grp.getgrnam("nogroup").gr_gid
-    for directory in (Path("/etc/openvpn/blocked-clients"),
-                      Path("/etc/openvpn/node-denied-clients"),
-                      Path("/etc/openvpn/server")):
+    for directory in (root/"blocked-clients", root/"node-denied-clients", root/"server"):
+        if not directory.is_dir() or directory.is_symlink():
+            raise RuntimeError("Invalid restored OpenVPN runtime directory")
         os.chown(directory, 0, gid)
         directory.chmod(0o710)
-    guard = Path("/etc/openvpn/irangate-client-connect.sh")
-    if guard.is_file():
-        os.chown(guard, 0, gid)
-        guard.chmod(0o750)
+    guard = root/"irangate-client-connect.sh"
+    if not guard.is_file() or guard.is_symlink():
+        raise RuntimeError("Missing or invalid restored admission guard")
+    os.chown(guard, 0, gid)
+    guard.chmod(0o750)
     for key in ("server.key", "ta.key"):
-        path = Path("/etc/openvpn/server") / key
+        path = root/"server"/key
         if path.is_file():
             path.chmod(0o600)
-    crl = Path("/etc/openvpn/server/crl.pem")
+    crl = root/"server/crl.pem"
     if crl.is_file():
         crl.chmod(0o644)
+
+
+def verify_restored_acl(root=Path("/etc/openvpn")) -> None:
+    # Prove admission from the daemon UID, before restarting the listener.
+    # Use an unallocated random name and exclusive marker creation; never
+    # mutate a real user's block/deny state. This runs on restore and rollback.
+    name="surenaacl"+os.urandom(12).hex()
+    guard=root/"irangate-client-connect.sh"
+    directories=(root/"blocked-clients", root/"node-denied-clients")
+    if any((d/name).exists() or (d/name).is_symlink() for d in directories):
+        raise RuntimeError("ACL test name collision")
+    def admitted():
+        return subprocess.run(
+            ["runuser","-u","nobody","--","env","common_name="+name,str(guard)],
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,
+            check=False).returncode == 0
+    if not admitted():
+        raise RuntimeError("Restored ACL denies unblocked fixture")
+    for directory in directories:
+        marker=directory/name
+        fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        try:
+            os.close(fd)
+            if admitted():
+                raise RuntimeError("Restored ACL allows blocked fixture")
+        finally:
+            marker.unlink()
+    print("NODE_RESTORED_ACL_RUNTIME=PASS",file=sys.stderr,flush=True)
 
 
 def service_active() -> bool:
