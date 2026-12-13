@@ -57,15 +57,50 @@ def state(name):
     return [int(v) for v in rows[0]]
 def systemd(*args):
     subprocess.run(["systemctl",*args],check=True,timeout=120,stdout=subprocess.DEVNULL)
-def stop_timer_idle():
-    systemd("stop",TIMER)
+WG_UNIT="irangate-wireguard.service"
+WG_SUSPENDED=Path("/run/irangate-wireguard-accounting-suspended.json")
+def wg_interfaces():
+    names=subprocess.check_output(["wg","show","interfaces"],text=True).split()
+    if not names:
+        raise RuntimeError("No WireGuard kernel interfaces")
+    return set(names)
+def assert_runtime_health(expected=None):
+    for unit in (TIMER,WG_UNIT,"irangate-pg-enforcer.timer","irangate-node-usage-sync.timer"):
+        systemd("is-active","--quiet",unit)
+    if WG_SUSPENDED.exists():
+        raise RuntimeError("WireGuard accounting suspension marker exists")
+    names=wg_interfaces()
+    if expected is not None and names!=expected:
+        raise RuntimeError("WireGuard interfaces changed during rehearsal")
+    return names
+def wait_tick_idle():
+    # Never stop the accounting timer: WireGuard BindsTo this timer.
+    # A oneshot invocation already in flight must finish before changing
+    # its ExecStart or removing the lab configuration.
     end=time.monotonic()+100
     while time.monotonic()<end:
         status=subprocess.check_output(["systemctl","show",UNIT,"-p","ActiveState","--value"],text=True).strip()
         if status=="inactive":return
         if status=="failed":raise RuntimeError("accounting service failed")
-        time.sleep(.5)
+        time.sleep(.25)
     raise RuntimeError("accounting tick did not become idle")
+def verify_writer(expected):
+    actual=subprocess.check_output(["systemctl","show",UNIT,"-p","ExecStart","--value"],text=True)
+    if expected not in actual:
+        raise RuntimeError("Unexpected accounting writer after reload")
+def activate_writer(expected):
+    # Reload definitions without stopping the timer or WireGuard. No QA
+    # account is active at either boundary. Finish any old invocation,
+    # then exercise the selected writer.
+    systemd("daemon-reload")
+    verify_writer(expected)
+    wait_tick_idle()
+    systemd("start",UNIT)
+    verify_writer(expected)
+    assert_runtime_health(initial_wg)
+ORIGINAL_WRITER="/usr/local/bin/irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply"
+initial_wg=assert_runtime_health()
+print("WIREGUARD_RUNTIME_PREFLIGHT=PASS",len(initial_wg),flush=True)
 def configure(name):
     assert not CONFIG.exists() and not CONFIG.is_symlink() and not DROP.exists() and not DROP.is_symlink()
     assert not query("""SELECT 1 FROM traffic_sources s JOIN clients c USING(client_name)
@@ -74,23 +109,22 @@ def configure(name):
     assert not query("SELECT 1 FROM active_sessions WHERE last_seen>now()-interval '90 seconds'")
     subprocess.run([sys.executable,str(ROOT/"scripts/inspect-node-uuid-cutover-lab.py")],check=True,timeout=90)
     assert subprocess.check_output(["systemctl","show",UNIT,"-p","DropInPaths","--value"],text=True).strip()==""
-    original=subprocess.check_output(["systemctl","show",UNIT,"-p","ExecStart","--value"],text=True)
-    assert "/usr/local/bin/irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply" in original
+    verify_writer(ORIGINAL_WRITER)
+    assert_runtime_health(initial_wg)
     # Preserve the old binaries and release identity. The persistent drop-in
     # prevents reboot from silently switching this QA account to legacy billing.
     try:
-        stop_timer_idle()
+        wait_tick_idle()
         CONFIG.write_text(json.dumps(dict(node_id="sweden-qa",client_name=name,not_before=int(time.time()))))
         CONFIG.chmod(0o600)
         DROP.parent.mkdir(parents=True,exist_ok=True)
         DROP.write_text("[Service]\nExecStart=\nExecStart=/bin/bash -lc '/usr/local/bin/irangate-local-status-snapshot.py && /usr/bin/python3 "+str(candidate)+" --apply --node-uuid-runtime-lab'\n")
         DROP.chmod(0o600)
-        systemd("daemon-reload")
-        systemd("start",TIMER)
-        systemd("start",UNIT)
+        activate_writer(str(candidate)+" --apply --node-uuid-runtime-lab")
     except BaseException:
-        DROP.unlink(missing_ok=True);CONFIG.unlink(missing_ok=True)
-        systemd("daemon-reload");systemd("start",TIMER)
+        DROP.unlink(missing_ok=True)
+        activate_writer(ORIGINAL_WRITER)
+        CONFIG.unlink(missing_ok=True)
         raise
     print("RUNTIME_LAB_TICK_ENABLED=PASS",flush=True)
 def restore(name):
@@ -98,14 +132,13 @@ def restore(name):
     rows=query("SELECT block_reason FROM clients WHERE client_name=%s",(name,))
     assert not rows or rows==[("deleted",)],"retire QA account before restoring legacy writer"
     assert not query("SELECT 1 FROM active_sessions WHERE client_name=%s",(name,))
-    try:
-        stop_timer_idle()
-    except BaseException:
-        systemd("start",TIMER)
-        raise
-    DROP.unlink();CONFIG.unlink()
-    systemd("daemon-reload");systemd("start",TIMER);systemd("start",UNIT)
+    wait_tick_idle()
+    DROP.unlink()
+    # Keep config present until in-flight candidate work is finished.
+    activate_writer(ORIGINAL_WRITER)
+    CONFIG.unlink()
     print("ORIGINAL_TICK_RESTORED=PASS",flush=True)
+    print("WIREGUARD_RUNTIME_PRESERVED=PASS",flush=True)
 
 
 REMOTE=r'''
@@ -484,5 +517,7 @@ with tempfile.TemporaryDirectory(prefix="surena-external-qa-") as directory:
         print("EXTERNAL_LAB_CLEANUP="+("PASS" if cleanup else "FAILED"),flush=True)
     if not success or not cleanup:
         raise SystemExit(1)
+assert_runtime_health(initial_wg)
+print("WIREGUARD_AND_ACCOUNTING_SERVICES_ACTIVE=PASS")
 print("REAL_MAIN_DB_UUID_REHEARSAL=PASS")
 print("PERMANENT_CUTOVER_AND_ACK=NOT_ENABLED")
