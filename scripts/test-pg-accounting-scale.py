@@ -32,7 +32,14 @@ with tempfile.TemporaryDirectory() as tmp:
         (traffic/f"pg_usage_accounting_v{i}.marker").touch()
     # Run the actual production consumer in a temporary filesystem sandbox.
     code=(SCRIPTS/"irangate-pg-usage-tick.py").read_text()
-    code=code.replace("/opt/irangate",str(root)).replace("/etc/irangate-db.env",str(root/"db.env")).replace("/run/lock/irangate-pg-usage-tick.lock",str(root/"tick.lock")).replace("/usr/local/sbin/irangate-wireguard",str(root/"wg"))
+    # Redirect the configuration assignment only, not the production-path
+    # comparisons that protect persistent UUID mode and the lab-only flags.
+    env_assignment='ENV = Path("/etc/irangate-db.env")'
+    assert code.count(env_assignment)==1
+    code=code.replace(env_assignment,'ENV = Path('+repr(str(root/"db.env"))+')')
+    code=code.replace("/opt/irangate",str(root)).replace("/run/lock/irangate-pg-usage-tick.lock",str(root/"tick.lock")).replace("/usr/local/sbin/irangate-wireguard",str(root/"wg"))
+    assert 'if ENV==Path("/etc/irangate-db.env"):' in code
+    print("SCALE_TICK_PRODUCTION_MODE_FENCE_PRESERVED=PASS",flush=True)
     tick=root/"tick.py"; tick.write_text(code)
     spool=root/"journal";spool.mkdir()
     for sub in ("starts","finals"): (spool/sub).mkdir()
@@ -436,9 +443,29 @@ with tempfile.TemporaryDirectory() as tmp:
     # mocked database. Only the systemd checkpoint and filesystem stores are isolated.
     from unittest.mock import patch
     import fcntl
-    spec=importlib.util.spec_from_file_location("live_backup",SCRIPTS/"irangate-backup-v2-export.py")
+    # The disposable database has no UUID generation. Its backup checkpoint
+    # must consult its own filesystem marker, never the active master's marker.
+    marker=root/"fixture-uuid-mode.json"
+    exporter_source=(SCRIPTS/"irangate-backup-v2-export.py").read_text()
+    marker_assignment='marker=Path("/etc/surena-node-uuid-persistent-lab.json")'
+    assert exporter_source.count(marker_assignment)==1
+    exporter_fixture=root/"irangate-backup-v2-export.py"
+    exporter_fixture.write_text(exporter_source.replace(marker_assignment,'marker=Path('+repr(str(marker))+')'))
+    spec=importlib.util.spec_from_file_location("live_backup",exporter_fixture)
     export=importlib.util.module_from_spec(spec);spec.loader.exec_module(export)
     stage=root/"checkpoint";stage.mkdir()
+    with psycopg2.connect(dsn) as db,db.cursor() as cur:
+        assert export.capture_uuid_lab_checkpoint(stage,cur) is False
+        marker.touch()
+        try:
+            export.capture_uuid_lab_checkpoint(stage,cur)
+        except RuntimeError as exc:
+            assert "UUID" in str(exc)
+        else:
+            raise AssertionError("Orphaned UUID marker incorrectly accepted")
+        finally:
+            marker.unlink()
+    print("SCALE_BACKUP_UUID_MARKER_ISOLATION=PASS",flush=True)
     state=root/"wg-state.json";state.write_text(json.dumps({"peers":{}}))
     with patch.object(export,"read_env_file",return_value={"IRANGATE_DB_DSN":dsn}), patch.object(export,"systemctl_is_active",return_value=True), patch.object(export.subprocess,"run") as systemd, patch.object(export,"copy_final_accounting_spool",return_value=True),patch.object(export,"copy_traffic_state",return_value=True):
         with export.live_accounting_checkpoint(stage,root/"checkpoint.lock",state,root/"wg.lock") as (snapshot,final_present,traffic_present):
