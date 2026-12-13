@@ -99,3 +99,44 @@ assert query("SELECT count(*) FROM public.surena_lab_final_receipts WHERE client
 print("FINAL_BATCH_SCALE=PASS",n,"first_seconds",round(elapsed,3),"replay_seconds",round(replay_elapsed,3),"delta_bytes",first[1],flush=True)
 print("NODE_FINAL_TRANSACTION_LAB=PASS",flush=True)
 print("LIVE_CONSUMER_AND_ACK=NOT_INSTALLED",flush=True)
+
+# Fresh UUID path shares live and final watermarks; no caller-supplied baseline.
+unified=load("unified",ROOT/"scripts/node-session-ledger-lab.py")
+with connect() as db,db.cursor() as cur:
+    unified.setup(cur)
+    cur.execute("INSERT INTO public.clients(client_name) VALUES ('uuidqa'),('uuidshort')")
+def uuid_apply(rows):
+    with connect() as db,db.cursor() as cur:
+        return unified.apply_batch(cur,rows)
+live=(*event("uuidqa",19000,20742)[:8],False)
+final=(*live[:6],128848,128855,True)
+short=(*event("uuidshort",120000,130000)[:8],True)
+assert uuid_apply([live])==39742
+assert uuid_apply([live])==0
+assert uuid_apply([final,short])==217961+250000
+assert uuid_apply([live,short])==0
+assert uuid_apply([final])==0
+assert state("uuidqa")==[(257703,257703,257703)]
+assert state("uuidshort")==[(250000,250000,250000)]
+assert query("SELECT final,rx,tx FROM public.surena_lab_node_sessions WHERE client_name='uuidqa'")==[(True,128848,128855)]
+for bad in ((*final[:6],128849,128855,False),(*final[:6],1,2,True),(*final[:2],"uuidshort",*final[3:])):
+    try:uuid_apply([bad])
+    except (RuntimeError,ValueError,psycopg2.Error):pass
+    else:raise AssertionError("conflicting live/final UUID accepted")
+print("UUID_LIVE_FINAL_STALE_REPLAY=PASS",flush=True)
+# Batch test on another fresh set, not the previously charged legacy fixtures.
+names2=["uuidscale%05d"%i for i in range(n)]
+with connect() as db,db.cursor() as cur:
+    execute_values(cur,"INSERT INTO public.clients(client_name) VALUES %s",[(name,) for name in names2],page_size=500)
+live_rows=[(*event(name,30000,20000)[:8],False) for name in names2]
+final_rows=[(*r[:6],120000,130000,True) for r in live_rows]
+def uuid_sweep(rows):
+    start=time.monotonic()
+    delta=sum(uuid_apply(rows[i:i+512]) for i in range(0,n,512))
+    return delta,round(time.monotonic()-start,3)
+a,ta=uuid_sweep(live_rows);b,tb=uuid_sweep(final_rows);c,tc=uuid_sweep(live_rows);d,td=uuid_sweep(final_rows)
+assert (a,b,c,d)==(n*50000,n*200000,0,0)
+assert query("SELECT count(*),sum(total_bytes) FROM public.traffic_totals WHERE client_name LIKE 'uuidscale%'")==[(n,n*250000)]
+assert query("SELECT count(*),sum(delta_total) FROM public.traffic_totals_audit WHERE client_name LIKE 'uuidscale%' AND hourly_bucket IS NOT NULL")==[(n,n*250000)]
+assert query("SELECT count(*) FROM public.surena_lab_node_sessions WHERE client_name LIKE 'uuidscale%' AND final")==[(n,)]
+print("UUID_LIVE_FINAL_SCALE=PASS",n,"live_seconds",ta,"final_seconds",tb,"stale_seconds",tc,"replay_seconds",td,flush=True)

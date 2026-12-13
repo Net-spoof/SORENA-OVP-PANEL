@@ -2057,6 +2057,80 @@ def capture_final_page(root,after="",limit=FINAL_CAPTURE_LIMIT):
     return {"success":True,"version":1,"capture_only":True,"events":rows,
             "next_after":tokens[limit-1] if len(tokens)>limit else None}
 
+def verified_capture_live(root,status,sampled_ns,name):
+    """Match one management sample to the immutable connect token.
+
+    Lab read-only endpoint. Never fall back to an old epoch or guessed UUID.
+    """
+    lines=[line.split("\t") for line in status.splitlines()]
+    headers=[r[2:] for r in lines if r[:2]==["HEADER","CLIENT_LIST"]]
+    if len(headers)!=1 or not any(r==["END"] for r in lines):
+        raise ValueError("incomplete management snapshot")
+    header=headers[0]
+    required=("Common Name","Real Address","Virtual Address","Bytes Received",
+              "Bytes Sent","Connected Since (time_t)")
+    if len(set(header))!=len(header) or not set(required).issubset(header):
+        raise ValueError("unrecognized management fields")
+    output=[]
+    for fields in lines:
+        if fields[:2]!=["CLIENT_LIST",name]:
+            continue
+        if len(fields[1:])!=len(header):
+            raise ValueError("invalid management row")
+        row=dict(zip(header,fields[1:]))
+        epoch=int(row["Connected Since (time_t)"])
+        vip=str(ipaddress.IPv4Address(row["Virtual Address"]))
+        remote=row["Real Address"]
+        host,sep,port=remote.rpartition(":")
+        if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
+            raise ValueError("invalid live endpoint")
+        addr=str(ipaddress.ip_address(host.strip("[]")))
+        endpoint=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port))
+        if endpoint!=remote or not 946684800<=epoch<=time.time()+60:
+            raise ValueError("invalid live identity")
+        identity=["/etc/openvpn/openvpn-status.log",name,epoch,vip]
+        alias=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
+        index=capture_json(root/"starts"/(alias+".json"))
+        token=index["token"]
+        if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+            raise ValueError("invalid live token")
+        immutable=capture_json(root/"starts"/("token-"+token+".json"))
+        for record in (index,immutable):
+            if (record.get("identity")!=identity or record.get("alias")!=alias
+                    or record.get("endpoint")!=endpoint or record.get("token")!=token
+                    or type(record.get("opened_ns")) is not int
+                    or record["opened_ns"]>sampled_ns or record.get("closed")
+                    or record.get("routes",{}).get(endpoint)!=token):
+                raise ValueError("unverified live sample")
+        if (root/"finals"/(token+".json")).exists() or (root/"done"/token).exists():
+            raise ValueError("sample raced with disconnect")
+        rx,tx=int(row["Bytes Received"]),int(row["Bytes Sent"])
+        if min(rx,tx)<0 or rx+tx>2**63-1:
+            raise ValueError("invalid live counters")
+        output.append({"event_id":token,"client_name":name,"connected_since_time_t":epoch,
+                       "real_address":endpoint,"virtual_ip":vip,"bytes_received":rx,
+                       "bytes_sent":tx,"total_bytes":rx+tx})
+    if len({r["event_id"] for r in output})!=len(output):
+        raise ValueError("duplicate live token")
+    return output
+
+def capture_live(root,name):
+    if not (root/"capture-only").is_file() or not re.fullmatch(r"surenaext[0-9a-f]{12}",name):
+        raise ValueError("lab capture client required")
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
+        raise RuntimeError("management busy")
+    try:
+        deadline=time.monotonic()+6
+        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
+            sampled_ns=time.time_ns()
+            ok,status=management_command(sock,"status 3",deadline)
+        if not ok:
+            raise RuntimeError("incomplete management response")
+        return {"success":True,"version":1,"capture_only":True,
+                "events":verified_capture_live(root,status,sampled_ns,name)}
+    finally:
+        MANAGEMENT_LOCK.release()
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
@@ -2071,6 +2145,16 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/health":
             return send_json(self, 200, {"success": True, "status": "ok"})
+
+        if u.path == "/accounting/live":
+            if not TOKEN:
+                return send_json(self,403,{"success":False,"message":"Token required"})
+            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file() or not re.fullmatch(r"surenaext[0-9a-f]{12}",name):
+                return send_json(self,404,{"success":False,"message":"Lab capture client required"})
+            try:
+                return send_json(self,200,capture_live(FINAL_CAPTURE_ROOT,name))
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
+                return send_json(self,503,{"success":False,"message":"Live evidence unavailable or unverified"})
 
         if u.path == "/accounting/finals":
             if not TOKEN:
