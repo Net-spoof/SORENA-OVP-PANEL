@@ -2957,6 +2957,8 @@ def perform_restore(
             import_root,
         )
 
+        if os.path.lexists(import_root/"config/node-uuid-lab"):
+            fail("UUID checkpoint archive requires journal-aware restore; no data changed")
         if (import_root / "config/wireguard-master.json").is_file():
             if not Path("/usr/local/sbin/irangate-wireguard").is_file() or not shutil.which("wg"):
                 fail("Install the WireGuard-capable Master runtime before restoring this archive")

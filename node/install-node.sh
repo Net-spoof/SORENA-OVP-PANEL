@@ -2232,6 +2232,54 @@ def main_lab_receipt(root,token):
         raise ValueError("receipt evidence mismatch")
     return event
 
+def capture_lab_archive(root):
+    """Bounded immutable recovery checkpoint; does not change the journal."""
+    if not (root/"capture-only").is_file() or not (root/"lab-ack-enabled").is_file():
+        raise ValueError("lab archive disabled")
+    fd=os.open(root/"starts",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        deadline=time.monotonic()+2
+        pending={}
+        receipts={}
+        for directory,pattern,target in (("finals",r"([0-9a-f]{32})\.json",pending),
+                                         ("done",r"([0-9a-f]{32})",receipts)):
+            with os.scandir(root/directory) as entries:
+                for entry in entries:
+                    if time.monotonic()>deadline or len(pending)+len(receipts)>=4096:
+                        raise ValueError("journal checkpoint budget exceeded")
+                    match=re.fullmatch(pattern,entry.name)
+                    if match:
+                        target[match[1]]=Path(entry.path)
+        records=[]
+        size=0
+        for token in sorted(set(pending)|set(receipts)):
+            if time.monotonic()>deadline:
+                raise ValueError("journal checkpoint deadline exceeded")
+            record={"event_id":token}
+            if token in pending:
+                event=verified_capture_final(root,token)
+                record["pending"]={"event":event,"raw_final":capture_json(pending[token]),
+                    "start":capture_json(root/"starts"/("token-"+token+".json"))}
+            if token in receipts:
+                receipt=capture_json(receipts[token])
+                if receipt.get("kind") not in ("main-lab-ack-v1","shadow-lab-ack-v1"):
+                    raise ValueError("unknown receipt kind")
+                if receipt.get("event",{}).get("event_id")!=token:
+                    raise ValueError("receipt token mismatch")
+                if receipt["kind"]=="main-lab-ack-v1":
+                    main_lab_receipt(root,token)
+                if "pending" in record and any(record["pending"][k]!=receipt[k] for k in ("event","raw_final","start")):
+                    raise ValueError("pending and receipt disagree")
+                record["receipt"]=receipt
+            size+=len(json.dumps(record,separators=(",",":")).encode())
+            if size>8*1024*1024:
+                raise ValueError("journal checkpoint size exceeded")
+            records.append(record)
+        return {"success":True,"version":1,"capture_only":True,"complete":True,"records":records}
+    finally:os.close(fd)
+
+
 def main_lab_ack_batch(root,events):
     if not isinstance(events,list) or not 1<=len(events)<=128:
         raise ValueError("invalid ack batch size")
@@ -2280,6 +2328,14 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/health":
             return send_json(self, 200, {"success": True, "status": "ok"})
+
+        if u.path == "/accounting/lab-journal-checkpoint":
+            if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
+                return send_json(self,401,{"success":False,"message":"Unauthorized"})
+            try:
+                return send_json(self,200,capture_lab_archive(FINAL_CAPTURE_ROOT))
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return send_json(self,503,{"success":False,"message":"Complete journal checkpoint unavailable"})
 
         if u.path == "/accounting/main-lab-receipt":
             if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):

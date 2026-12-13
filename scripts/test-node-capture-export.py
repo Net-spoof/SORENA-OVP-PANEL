@@ -6,7 +6,7 @@ from pathlib import Path
 src=(Path(__file__).resolve().parents[1]/"node/install-node.sh").read_text()
 code=src.split("<<'CONTROL_PY_EOF'\n",1)[1].split("\nCONTROL_PY_EOF\n",1)[0]
 compile(code,"node_control_server.py","exec")
-wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir","verified_capture_live","main_lab_receipt","main_lab_ack_batch"}
+wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir","verified_capture_live","main_lab_receipt","main_lab_ack_batch","capture_lab_archive"}
 ns=dict(hashlib=hashlib,heapq=heapq,ipaddress=ipaddress,json=json,os=os,re=re,
         stat=stat,time=time,datetime=datetime,FINAL_CAPTURE_LIMIT=128,fcntl=fcntl,tempfile=tempfile,Path=Path)
 funcs=[n for n in ast.parse(code).body if isinstance(n,ast.FunctionDef) and n.name in wanted]
@@ -98,6 +98,13 @@ with tempfile.TemporaryDirectory() as d:
     assert ns["main_lab_ack_batch"](root,[event2])["accepted"][0]["already_acknowledged"] is True
     reject(lambda:ns["main_lab_ack_batch"](root,[event2,event2]))
     assert ns["main_lab_ack_batch"](root,[dict(event2,total_bytes=1)])["refused"]==[new]
+    checkpoint=ns["capture_lab_archive"](root)
+    records={r["event_id"]:r for r in checkpoint["records"]}
+    assert records[new]["receipt"]["event"]==event2
+    assert records[token]["receipt"]["kind"]=="shadow-lab-ack-v1"
+    assert records[b]["pending"]["event"]["total_bytes"]==30
+    assert ns["capture_lab_archive"](root)==checkpoint
+    print("NODE_JOURNAL_CHECKPOINT=PASS")
     print("NODE_MAIN_ACK_KIND_AND_REPLAY=PASS")
 print("NODE_CAPTURE_EXPORT_REGRESSION=PASS")
 
@@ -174,6 +181,10 @@ with tempfile.TemporaryDirectory() as d:
             assert call(path,False)[0]==401
             assert call("/accounting/main-lab-receipt?event_id=bad")[0]==409
             assert call("/kick-session")[0]==400
+            assert call("/accounting/lab-journal-checkpoint",False)[0]==401
+            status,archive=call("/accounting/lab-journal-checkpoint")
+            assert status==200 and archive["complete"] is True and archive["records"]==[]
+            print("NODE_JOURNAL_HTTP_CHECKPOINT=PASS")
             print("NODE_MAIN_RECEIPT_HTTP_DISPATCH=PASS")
         finally:
             server.shutdown();thread.join(3)
