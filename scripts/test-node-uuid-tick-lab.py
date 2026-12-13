@@ -90,6 +90,8 @@ with tempfile.TemporaryDirectory(prefix="surena-tick-uuid-") as directory:
     print("FINAL_STALE_LIVE_NO_RESURRECTION=PASS",flush=True)
     snap([dict(final,bytes_received=1,total_bytes=128856)],legacy);run(False)
     assert totals("uuiduser")==[(258703,)]
+    snap([dict(final,client_name="other")],legacy);run(False)
+    assert totals("other")==[(12345,)]
     print("CONFLICT_ROLLBACK=PASS",flush=True)
     query("UPDATE traffic_totals SET rx_bytes=0,tx_bytes=0,total_bytes=0 WHERE client_name='uuiduser'")
     snap([final],legacy);run()

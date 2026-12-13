@@ -717,6 +717,11 @@ with conn.cursor() as cur:
         cur.execute("SELECT EXISTS(SELECT 1 FROM traffic_sources WHERE source_id=%s)",(lab_source,))
         if cur.fetchone()[0]:
             raise RuntimeError("Legacy source history present: UUID cutover refused")
+        expected_names={lab_source+"@v7-"+r["_node_uuid"]:r["client_name"] for r in lab_rows}
+        if expected_names:
+            cur.execute("SELECT source_id,client_name FROM traffic_sources WHERE source_id=ANY(%s)",(list(expected_names),))
+            if any(expected_names[sid]!=name for sid,name in cur.fetchall()):
+                raise RuntimeError("UUID reused for different account")
     canonical_dir = Path("/opt/irangate/database/clients")
     if not canonical_dir.is_dir():
         raise RuntimeError("Canonical client inventory missing")

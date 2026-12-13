@@ -6,7 +6,7 @@ from pathlib import Path
 src=(Path(__file__).resolve().parents[1]/"node/install-node.sh").read_text()
 code=src.split("<<'CONTROL_PY_EOF'\n",1)[1].split("\nCONTROL_PY_EOF\n",1)[0]
 compile(code,"node_control_server.py","exec")
-wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir"}
+wanted={"clean_name","capture_json","verified_capture_final","capture_final_page","capture_ack","fsync_dir","verified_capture_live"}
 ns=dict(hashlib=hashlib,heapq=heapq,ipaddress=ipaddress,json=json,os=os,re=re,
         stat=stat,time=time,datetime=datetime,FINAL_CAPTURE_LIMIT=128,fcntl=fcntl,tempfile=tempfile,Path=Path)
 funcs=[n for n in ast.parse(code).body if isinstance(n,ast.FunctionDef) and n.name in wanted]
@@ -79,3 +79,44 @@ with tempfile.TemporaryDirectory() as d:
     assert ns["capture_ack"](root,event)["already_acknowledged"] is True
     assert not path.exists()
 print("NODE_CAPTURE_EXPORT_REGRESSION=PASS")
+
+# Complete batch uses a single management response and two indexed start
+# reads per session. A non-lab or ambiguous session invalidates the batch.
+from unittest.mock import patch
+sample=time.time_ns()
+epoch=int(time.time())
+header="HEADER\tCLIENT_LIST\tCommon Name\tReal Address\tVirtual Address\tBytes Received\tBytes Sent\tConnected Since (time_t)"
+records={}
+lines=[header]
+n=10000
+for i in range(n):
+    name="surenaext%012x"%i
+    token="%032x"%(i+1)
+    vip=str(ipaddress.IPv4Address(0x0a580001+i))
+    remote="192.0.2.1:1234"
+    ident=["/etc/openvpn/openvpn-status.log",name,epoch,vip]
+    alias=hashlib.sha256(json.dumps(ident,separators=(",",":")).encode()).hexdigest()
+    rec=dict(token=token,identity=ident,alias=alias,endpoint=remote,opened_ns=sample-1,
+             closed=False,routes={remote:token})
+    records[alias+".json"]=rec
+    records["token-"+token+".json"]=rec
+    lines.append("\t".join(("CLIENT_LIST",name,remote,vip,"100","200",str(epoch))))
+status="\n".join(lines+["END"])+"\n"
+original=ns["capture_json"]
+calls=[0]
+def read_fixture(path):
+    calls[0]+=1
+    return records[path.name]
+try:
+    ns["capture_json"]=read_fixture
+    with tempfile.TemporaryDirectory() as d:
+        root=Path(d)
+        start=time.monotonic()
+        result=ns["verified_capture_live"](root,status,sample,None)
+        assert len(result)==n and calls[0]==2*n
+        assert all(r["total_bytes"]==300 for r in result)
+        print("NODE_BULK_LIVE_IDENTITY_SCALE=PASS",n,"seconds",round(time.monotonic()-start,3))
+        reject(lambda:ns["verified_capture_live"](root,status.replace("END\n",""),sample,None))
+        reject(lambda:ns["verified_capture_live"](root,status.replace("surenaext000000000000","otheruser",1),sample,None))
+finally:
+    ns["capture_json"]=original
