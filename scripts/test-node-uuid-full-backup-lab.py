@@ -2,7 +2,7 @@
 """Validate a real encrypted master backup with a UUID journal checkpoint.
 Only the isolated QA master. Never restore into the main database.
 """
-import fcntl,hashlib,importlib.util,json,os,shutil,stat,subprocess,tempfile
+import argparse,fcntl,hashlib,importlib.util,json,os,shutil,stat,subprocess,sys,tempfile
 from pathlib import Path
 import psycopg2
 ROOT=Path(__file__).resolve().parents[1]
@@ -27,6 +27,9 @@ def blob(path):
     data=path.read_bytes()
     return hashlib.sha1(("blob "+str(len(data))+"\0").encode()+data).hexdigest()
 def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--archive',type=Path,help='Validate an existing encrypted master backup without reinstalling code or exporting again')
+    args=parser.parse_args()
     before=health()
     env={}
     for line in Path("/etc/irangate-db.env").read_text().splitlines():
@@ -38,39 +41,49 @@ def main():
         assert cur.fetchall()==[(mode["node_id"],mode["not_before"],mode["machine_id"])]
         cur.execute("SELECT 1 FROM active_sessions WHERE last_seen>now()-interval '90 seconds'")
         assert not cur.fetchone(),"lab must be idle"
-    backup=Path(tempfile.mkdtemp(prefix="/root/surena-uuid-backup-code."))
-    names={"irangate-backup-v2-export.py":"25d8cd5e2b4fddc5cdfbe8ebdc567d9100ed1566",
-           "irangate-backup-v2-import.py":"8bcce0767b0887104d035dd88025a6dc1632a61b"}
-    for name,old in names.items():
-        dest=Path("/usr/local/bin")/name
-        src=SCRIPTS/name
-        assert dest.is_file() and not dest.is_symlink()
-        assert blob(dest) in (old,blob(src)),"unexpected installed backup writer"
-        compile(src.read_bytes(),name,"exec")
-        shutil.copy2(dest,backup/name)
-    # Install restore refusal first, so an archive can never be silently
-    # interpreted as a legacy restore on this lab.
-    for name in reversed(tuple(names)):
-        dest=Path("/usr/local/bin")/name
-        fd,tmp=tempfile.mkstemp(prefix=".surena-backup-",dir=dest.parent)
-        try:
-            with os.fdopen(fd,"wb") as out:
-                out.write((SCRIPTS/name).read_bytes());os.fchmod(out.fileno(),0o755)
-                out.flush();os.fsync(out.fileno())
-            os.replace(tmp,dest)
-        finally:Path(tmp).unlink(missing_ok=True)
-    print("UUID_BACKUP_WRITER_INSTALLED=PASS",flush=True)
-    print("PREVIOUS_BACKUP_CODE",backup,flush=True)
     # Use the actual encrypted coordinator, not a raw tar left on disk.
     env=os.environ.copy()
     env["IRANGATE_NODE_BACKUP_ALLOW_PARTIAL"]="0"
     env["IRANGATE_BACKUP_PROFILE"]="full"
     env.pop("SURENA_BACKUP_PASSWORD_FILE",None)
-    output=run("/usr/local/bin/irangate-backup-v2-export",env=env,capture_output=True,timeout=1600)
-    archive=Path(output.stdout.strip().splitlines()[-1])
+    if args.archive is not None:
+        archive=args.archive
+        assert archive.parent==Path("/opt/irangate/backups/v2")
+        assert not archive.is_symlink() and archive.is_file() and archive.stat().st_uid==0
+        print("EXISTING_ENCRYPTED_BACKUP_REUSED=PASS",flush=True)
+    else:
+        backup=Path(tempfile.mkdtemp(prefix="/root/surena-uuid-backup-code."))
+        names={"irangate-backup-v2-export.py":"25d8cd5e2b4fddc5cdfbe8ebdc567d9100ed1566",
+               "irangate-backup-v2-import.py":"8bcce0767b0887104d035dd88025a6dc1632a61b"}
+        for name,old in names.items():
+            dest=Path("/usr/local/bin")/name
+            src=SCRIPTS/name
+            assert dest.is_file() and not dest.is_symlink()
+            assert blob(dest) in (old,blob(src)),"unexpected installed backup writer"
+            compile(src.read_bytes(),name,"exec")
+            shutil.copy2(dest,backup/name)
+        # Install restore refusal first, so an archive can never be silently
+        # interpreted as a legacy restore on this lab.
+        for name in reversed(tuple(names)):
+            dest=Path("/usr/local/bin")/name
+            fd,tmp=tempfile.mkstemp(prefix=".surena-backup-",dir=dest.parent)
+            try:
+                with os.fdopen(fd,"wb") as out:
+                    out.write((SCRIPTS/name).read_bytes());os.fchmod(out.fileno(),0o755)
+                    out.flush();os.fsync(out.fileno())
+                os.replace(tmp,dest)
+            finally:Path(tmp).unlink(missing_ok=True)
+        print("UUID_BACKUP_WRITER_INSTALLED=PASS",flush=True)
+        print("PREVIOUS_BACKUP_CODE",backup,flush=True)
+        output=run("/usr/local/bin/irangate-backup-v2-export",env=env,capture_output=True,timeout=1600)
+        archive=Path(output.stdout.strip().splitlines()[-1])
     assert archive.is_file() and not archive.is_symlink() and archive.stat().st_size>0
     assert archive.name.endswith(".enc") and archive.stat().st_mode&0o077==0
     print("ENCRYPTED_MASTER_BACKUP=PASS",archive,flush=True)
+    # Import the exact repository sibling modules, not arbitrary CWD modules.
+    sys.path.insert(0,str(SCRIPTS))
+    import irangate_local_snapshot
+    assert Path(irangate_local_snapshot.__file__).resolve()==SCRIPTS/"irangate_local_snapshot.py"
     spec=importlib.util.spec_from_file_location("backup_validation",SCRIPTS/"irangate-backup-v2-import.py")
     importer=importlib.util.module_from_spec(spec);spec.loader.exec_module(importer)
     with tempfile.TemporaryDirectory(prefix="surena-uuid-verify-") as directory:
