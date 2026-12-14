@@ -67,9 +67,11 @@ PANEL_DOMAIN=""
 run_wg_probe preflight
 # Skipping the external probe must not bypass mandatory local runtime checks.
 SURENA_ALLOW_LOCAL_WG_RECOVERY=1
-wg=0;timer=1;iface=1
+# A restarted service alone is insufficient: a failed interface health check
+# must still block publication when the external probe is intentionally absent.
+wg=1;timer=1;iface=0
 reject restore_runtime post-upgrade
-wg=1
+iface=1
 unset SURENA_ALLOW_LOCAL_WG_RECOVERY
 rm "$WG_STATE"
 wg=0;timer=0
