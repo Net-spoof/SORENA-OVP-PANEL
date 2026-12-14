@@ -53,10 +53,26 @@ def get_nodes():
 
 def node_url(node, path, name):
     agent = node.get("agent_url", "")
-    parsed = urllib.parse.urlparse(agent)
-    if not parsed.scheme or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlparse(agent)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return ""
+        host = parsed.hostname
+    except (ValueError, TypeError):
         return ""
-    return f"{parsed.scheme}://{parsed.hostname}:5024{path}?name={urllib.parse.quote(name)}"
+    if ":" in host:
+        host = "[" + host + "]"
+    return f"{parsed.scheme}://{host}:5024{path}?name={urllib.parse.quote(name, safe='')}"
+
+
+class NoNodeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def node_acknowledges(payload, name):
+    return (isinstance(payload, dict) and payload.get("success") is True
+            and payload.get("name") == name)
 
 def call_node(node, path, name):
     url = node_url(node, path, name)
@@ -64,6 +80,8 @@ def call_node(node, path, name):
         return False, "empty_url"
 
     token = node.get("token", "")
+    if not token:
+        return False, "missing_token"
     req = urllib.request.Request(url, headers={
         "Authorization": "Bearer " + token,
     })
@@ -71,10 +89,14 @@ def call_node(node, path, name):
     node_name = node.get("id") or node.get("name") or "node"
 
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            payload = json.loads(r.read().decode("utf-8", "replace"))
-        if not isinstance(payload, dict) or payload.get("success") is not True:
-            raise RuntimeError("node did not acknowledge successful action")
+        opener = urllib.request.build_opener(NoNodeRedirect(), urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as r:
+            raw = r.read(8193)
+            if len(raw) > 8192:
+                raise RuntimeError("oversized node acknowledgement")
+            payload = json.loads(raw)
+        if not node_acknowledges(payload, name):
+            raise RuntimeError("node did not acknowledge exact client action")
         print(f"NODE OK {node_name}: {path} {name}")
         return True, "ok"
     except Exception as e:
@@ -340,11 +362,23 @@ def local_unblock(name):
     print(f"LOCAL UNBLOCK {name}")
     return True
 
+def is_remote_node(node):
+    return (not node.get("is_local") and node.get("agent_url") != "local"
+            and str(node.get("id") or "").lower() != "local")
+
+
+def node_transport_identity(node):
+    # No token or credentials in persisted enforcement results. Detect a
+    # replacement under the same logical node ID if its control URL changed.
+    return hashlib.sha256(node_url(node, "/block-client", "").encode()).hexdigest()
+
+
 def remote_actions(name, action):
-    nodes = [n for n in get_nodes() if not n.get("is_local")]
+    nodes = [n for n in get_nodes() if is_remote_node(n)]
     def invoke(node):
         ok,msg = call_node(node, action, name)
-        return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg}
+        return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg,
+                "transport":node_transport_identity(node)}
     if not nodes:
         return []
     with ThreadPoolExecutor(max_workers=min(8,len(nodes))) as pool:
@@ -455,7 +489,7 @@ def block_everywhere(name):
 
     return results
 
-def backend_retry_targets(prior_results, nodes):
+def backend_retry_targets(prior_results, nodes, action=None):
     """Pure plan: redo only failed backends; successful ones are untouched."""
     if not isinstance(prior_results, dict):
         return []
@@ -474,11 +508,17 @@ def backend_retry_targets(prior_results, nodes):
         if isinstance(item, dict)
     }
     for node in nodes:
-        if node.get("is_local"):
+        if not is_remote_node(node):
             continue
         name = str(node.get("id") or node.get("name") or "")
         old = old_nodes.get(name)
         if old is not None and old.get("ok") is False:
+            targets.append(("node", node))
+        elif action == "block" and name and (
+                old is None or (old.get("transport") and
+                old["transport"] != node_transport_identity(node))):
+            # A newly configured/replaced node must not escape an existing
+            # block. Never infer permission to unblock an unknown node.
             targets.append(("node", node))
     return targets
 
@@ -488,7 +528,7 @@ def redo_failed_backends(name, action, prior, nodes):
     if action not in ("block", "unblock"):
         raise ValueError("invalid backend action")
     updated = json.loads(json.dumps(prior))
-    targets = backend_retry_targets(updated, nodes)
+    targets = backend_retry_targets(updated, nodes, action)
     for kind, node in targets:
         if kind == "local":
             try:
@@ -513,10 +553,18 @@ def redo_failed_backends(name, action, prior, nodes):
             node_name = str(node.get("id") or node.get("name") or "")
             endpoint = "/block-client" if action == "block" else "/unblock-client"
             ok, msg = call_node(node, endpoint, name)
-            for item in (updated.get("nodes") or []):
+            item_update = {"node": node_name, "ok": bool(ok),
+                           "message": str(msg)[:500], "transport": node_transport_identity(node)}
+            entries = updated.get("nodes")
+            if not isinstance(entries, list):
+                entries = []
+                updated["nodes"] = entries
+            for item in entries:
                 if isinstance(item, dict) and str(item.get("node") or "") == node_name:
-                    item.update({"ok": bool(ok), "message": str(msg)[:500]})
+                    item.update(item_update)
                     break
+            else:
+                entries.append(item_update)
     return updated, len(targets)
 
 
@@ -614,10 +662,16 @@ def load_live_panel_clients():
 
 
 def safe_int(value):
-    try:
-        return int(float(value or 0))
-    except (ValueError, TypeError, OverflowError):
+    # Do not round integer byte counts through IEEE-754 floating point.
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        return int(value)
+    if isinstance(value, float) and value.is_integer() and abs(value) <= 2**53:
+        return int(value)
+    return None
 
 
 def safe_date(value):
@@ -804,6 +858,23 @@ def guard_enforcer_self_test():
                                   "nodes": [{"node": "finland", "ok": True}]},
                                  catalog) == []
     assert backend_retry_targets({}, catalog) == []
+    old_node = {"id":"same", "agent_url":"http://192.0.2.1:8091"}
+    replacement = {"id":"same", "agent_url":"http://192.0.2.2:8091"}
+    added = {"id":"new", "agent_url":"http://192.0.2.3:8091"}
+    old_ack = {"nodes":[{"node":"same","ok":True,"transport":node_transport_identity(old_node)}]}
+    assert backend_retry_targets(old_ack, [old_node], "block") == []
+    assert backend_retry_targets(old_ack, [replacement, added], "block") == [("node", replacement), ("node", added)]
+    assert backend_retry_targets(old_ack, [replacement, added], "unblock") == []
+    assert node_acknowledges({"success":True,"name":"Alice"}, "Alice")
+    assert not node_acknowledges({"success":True,"name":"alice"}, "Alice")
+    assert not node_acknowledges({"success":True}, "Alice")
+    assert safe_int(9007199254740993) == 9007199254740993
+    assert safe_int(None) is None and safe_int("1.5") is None
+    from unittest.mock import patch
+    with patch(__name__ + ".call_node", return_value=(True, "ok")):
+        repaired, attempts = redo_failed_backends("Alice", "block", old_ack, [replacement, added])
+        assert attempts == 2 and backend_retry_targets(repaired, [replacement, added], "block") == []
+    print("NODE_BLOCK_REPLACEMENT_RETRY=PASS")
     assert backend_retry_targets({"wireguard": {"ok": False}}, catalog) == [("wireguard", None)]
     from tempfile import TemporaryDirectory
     with TemporaryDirectory() as tmp:
@@ -1124,7 +1195,7 @@ with conn.cursor() as cur:
     for name, limitb, expiry, block_reason, qb_reason, details_raw, current_reason in retry_block_rows:
         details = load_db_details(details_raw)
         prior = details.get("block_results")
-        targets = backend_retry_targets(prior, configured_nodes)
+        targets = backend_retry_targets(prior, configured_nodes, "block")
         if not targets:
             continue
         if current_reason is None:
@@ -1163,7 +1234,7 @@ with conn.cursor() as cur:
             applied_guarded_actions += 1
             retry_attempts += 1
             retry_backends += attempts
-            retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes)))
+            retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes, "block")))
             conn.commit()
 
     print()
