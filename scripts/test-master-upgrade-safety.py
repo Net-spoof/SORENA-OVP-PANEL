@@ -205,7 +205,10 @@ assert "OPENVPN_V7_AUTO_ACTIVATION_PENDING" in s
 assert "OPENVPN_V7_MAINTENANCE_REQUIRED" not in s
 assert "irangate-openvpn-final-accounting-activate.timer" in s
 assert "irangate-enable-openvpn-final-accounting.py" in s
-assert "OPENVPN_V7_TIMER_WAS_ACTIVE" in s
+assert "OPENVPN_V7_TIMER_WAS_ACTIVE && safe_to_resume && DONE != 1" in s
+assert "install -d -o root -g nogroup -m 0750 \"$OPENVPN_V7_SPOOL\"" in s
+assert "install -d -o root -g root -m 0750 \"$OPENVPN_V7_SPOOL\"" not in s
+assert "Could not pause the OpenVPN V7 activation timer" in s
 service=(ROOT/"irangate-openvpn-final-accounting-activate.service").read_text()
 timer=(ROOT/"irangate-openvpn-final-accounting-activate.timer").read_text()
 assert "ConditionPathExists=/var/lib/surena-openvpn-accounting/activation-pending" in service

@@ -498,6 +498,16 @@ if [[ "$MODE" == --apply ]] && systemctl is-active --quiet irangate-openvpn-fina
     systemctl stop irangate-openvpn-final-accounting-activate.timer ||
         die "Could not pause the OpenVPN V7 activation timer"
 fi
+# Do not replace the helper while a timer-triggered activation is mid-cutover.
+for n in $(seq 1 600); do
+    if ! systemctl is-active --quiet irangate-openvpn-final-accounting-activate.service; then
+        break
+    fi
+    sleep 1
+done
+if systemctl is-active --quiet irangate-openvpn-final-accounting-activate.service; then
+    die "OpenVPN V7 activation is still running; retry the panel update after it finishes"
+fi
 
 mkdir "$WORK/source" "$WORK/build"
 log "Downloading pinned public source $REV"
@@ -846,7 +856,9 @@ else
     done
     [[ -f /usr/local/bin/irangate-openvpn-accounting-hook.py && ! -L /usr/local/bin/irangate-openvpn-accounting-hook.py ]] || v7_ready=0
     if (( v7_ready )); then
-        if ! install -d -o root -g root -m 0750 "$OPENVPN_V7_SPOOL"; then
+        if [[ -L "$OPENVPN_V7_SPOOL" || ( -e "$OPENVPN_V7_SPOOL" && ! -d "$OPENVPN_V7_SPOOL" ) ]]; then
+            log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: unsafe accounting state directory" >&2
+        elif [[ ! -d "$OPENVPN_V7_SPOOL" ]] && ! install -d -o root -g nogroup -m 0750 "$OPENVPN_V7_SPOOL"; then
             log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: cannot prepare accounting state directory" >&2
         elif [[ -L "$OPENVPN_V7_PENDING" || -d "$OPENVPN_V7_PENDING" ]]; then
             log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: unsafe pending marker path; inspect manually" >&2
