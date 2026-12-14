@@ -201,8 +201,42 @@ with tempfile.TemporaryDirectory() as tmp:
     assert key=="management:7505" and path==str(status)
     conf.write_text(configured)
     assert v7.plan(conf)[0]==configured
-assert "OPENVPN_V7_MAINTENANCE_REQUIRED" in s
-print("OPENVPN_V7_IDLE_AND_IDEMPOTENCE_REGRESSION=PASS")
+assert "OPENVPN_V7_AUTO_ACTIVATION_PENDING" in s
+assert "OPENVPN_V7_MAINTENANCE_REQUIRED" not in s
+assert "irangate-openvpn-final-accounting-activate.timer" in s
+assert "irangate-enable-openvpn-final-accounting.py" in s
+assert "--defer-if-busy" in s
+assert "OPENVPN_V7_TIMER_WAS_ACTIVE" in s
+service=(ROOT/"irangate-openvpn-final-accounting-activate.service").read_text()
+timer=(ROOT/"irangate-openvpn-final-accounting-activate.timer").read_text()
+assert "ConditionPathExists=/var/lib/surena-openvpn-accounting/activation-pending" in service
+assert "ConditionPathExists=!/var/lib/surena-openvpn-accounting/enabled" in service
+assert "ExecStart=/usr/bin/python3 -I /usr/local/sbin/irangate-enable-openvpn-final-accounting.py --apply --defer-if-busy" in service
+assert "OnUnitActiveSec=60s" in timer
+assert "WantedBy=timers.target" in timer
+
+# Management failures and active sessions must defer, never be mistaken for idle.
+class FakeManagement:
+    def __init__(self,payload): self.payload=payload
+    def __enter__(self): return self
+    def __exit__(self,*args): return False
+    def settimeout(self,value): pass
+    def sendall(self,value): pass
+    def recv(self,size):
+        payload=self.payload
+        self.payload=b""
+        return payload
+with patch.object(v7.socket,"create_connection",return_value=FakeManagement(empty)):
+    v7.require_idle(7505)
+for response in (empty.replace("END\\n","CLIENT_LIST\\talice\\t192.0.2.1:1234\\nEND\\n"), "ENTER PASSWORD:\\n"):
+    with patch.object(v7.socket,"create_connection",return_value=FakeManagement(response.encode())):
+        try:
+            v7.require_idle(7505)
+        except v7.NotIdle:
+            pass
+        else:
+            raise AssertionError("active or unverifiable listener accepted as idle")
+print("OPENVPN_V7_IDLE_DEFER_AND_IDEMPOTENCE_REGRESSION=PASS")
 
 
 # Candidate and rollback writer allowlist must not accept modified code.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Activate deferred SURENA OpenVPN V7 final accounting when listeners are idle
+ConditionPathExists=/var/lib/surena-openvpn-accounting/activation-pending
+ConditionPathExists=!/var/lib/surena-openvpn-accounting/enabled
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/irangate-enable-openvpn-final-accounting.py --apply --defer-if-busy
+TimeoutStartSec=10min

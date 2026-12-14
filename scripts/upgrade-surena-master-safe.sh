@@ -23,6 +23,7 @@ BACK=""
 CHANGED=0
 DONE=0
 TICK_TIMER_WAS_ACTIVE=0
+OPENVPN_V7_TIMER_WAS_ACTIVE=0
 WG_WAS_ACTIVE=0
 WG_EXPECTED=0
 WG_STATE=/etc/irangate/wireguard-master.json
@@ -401,16 +402,16 @@ restart_legacy_timers() {
 rollback_code() {
     local unit file loaded
     systemctl stop irangate-webpanel || return 1
-    for unit in irangate-wireguard.service irangate-pg-usage-tick.timer irangate-pg-usage-tick.service; do
+    for unit in irangate-wireguard.service irangate-pg-usage-tick.timer irangate-pg-usage-tick.service irangate-openvpn-final-accounting-activate.service irangate-openvpn-final-accounting-activate.timer; do
         loaded="$(systemctl show -p LoadState --value "$unit")" || return 1
         if [[ "$loaded" != not-found ]]; then
             systemctl stop "$unit" || return 1
         fi
     done
-    for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
+    for unit in irangate-wireguard.service irangate-pg-usage-tick.service irangate-openvpn-final-accounting-activate.service irangate-openvpn-final-accounting-activate.timer; do
         if [[ -f "$BACK/units/$unit" ]]; then
             cp -a "$BACK/units/$unit" "/etc/systemd/system/$unit" || return 1
-        elif [[ "$unit" == irangate-wireguard.service ]]; then
+        elif [[ "$unit" == irangate-wireguard.service || "$unit" == irangate-openvpn-final-accounting-activate.service || "$unit" == irangate-openvpn-final-accounting-activate.timer ]]; then
             rm -f "/etc/systemd/system/$unit" || return 1
         fi
     done
@@ -458,6 +459,7 @@ rollback_code() {
 
 on_exit() {
     local rc=$?
+    local safe_to_resume=0
     trap - EXIT
     release_credential_lock
     if [[ "$CHANGED" -eq 1 && "$DONE" -ne 1 ]]; then
@@ -470,16 +472,32 @@ on_exit() {
             restart_legacy_timers || log "MANUAL SERVICE RECOVERY REQUIRED" >&2
             rc=1
         elif rollback_code; then
+            safe_to_resume=1
             log "CODE_ROLLBACK_RUNTIME_AND_DATA_CONTINUITY_PASS (not a full data restore)"
         else
             log "MANUAL RECOVERY REQUIRED: $BACK" >&2
             rc=1
         fi
+    else
+        safe_to_resume=1
+    fi
+    if (( OPENVPN_V7_TIMER_WAS_ACTIVE && safe_to_resume )); then
+        systemctl start irangate-openvpn-final-accounting-activate.timer ||
+            log "Could not resume the previously active OpenVPN V7 activation timer" >&2
     fi
     rm -rf -- "$WORK"
     exit "$rc"
 }
 trap on_exit EXIT
+
+# Keep the deferred V7 activator out of the way while the release and its
+# accounting writers are being replaced. Resume it on rollback; the successful
+# cutover schedules it again after CURRENT is committed.
+if [[ "$MODE" == --apply ]] && systemctl is-active --quiet irangate-openvpn-final-accounting-activate.timer; then
+    OPENVPN_V7_TIMER_WAS_ACTIVE=1
+    systemctl stop irangate-openvpn-final-accounting-activate.timer ||
+        die "Could not pause the OpenVPN V7 activation timer"
+fi
 
 mkdir "$WORK/source" "$WORK/build"
 log "Downloading pinned public source $REV"
@@ -590,7 +608,7 @@ if (( LEGACY )); then
     "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/legacy-wg.dump.enc" < "$WORK/legacy-wg.json"
     "$BACK/recovery-webpanel" --verify-rollback "$BACK/legacy-wg.dump.enc"
 fi
-for unit in irangate-wireguard.service irangate-pg-usage-tick.service; do
+for unit in irangate-wireguard.service irangate-pg-usage-tick.service irangate-openvpn-final-accounting-activate.service irangate-openvpn-final-accounting-activate.timer; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
 log "Backup and database export: $BACK"
@@ -605,7 +623,7 @@ for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
         printf "%s\n" "/usr/local/bin/$f" >> "$BACK/absent-code.txt"
     fi
 done
-for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard irangate-openvpn-port-locations; do
+for f in irangate-ikev2 irangate-ikev2-credential-audit irangate-ikev2-backup-guard irangate-ikev2-stats-snapshot irangate-wireguard irangate-openvpn-port-locations irangate-enable-openvpn-final-accounting.py; do
     if [[ -e "/usr/local/sbin/$f" || -L "/usr/local/sbin/$f" ]]; then
         cp -a "/usr/local/sbin/$f" "$BACK/sbin/"
     else
@@ -725,6 +743,10 @@ if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then
     bash "$SRC/scripts/install-wireguard-master.sh" --install-only --no-packages
 fi
 install -m 0755 "$SRC/scripts/ovp-panel" /usr/local/bin/ovp-panel
+install -m 0755 "$SRC/scripts/enable-openvpn-final-accounting.py" /usr/local/sbin/irangate-enable-openvpn-final-accounting.py
+install -m 0644 "$SRC/scripts/irangate-openvpn-final-accounting-activate.service" /etc/systemd/system/irangate-openvpn-final-accounting-activate.service
+install -m 0644 "$SRC/scripts/irangate-openvpn-final-accounting-activate.timer" /etc/systemd/system/irangate-openvpn-final-accounting-activate.timer
+systemctl daemon-reload
 install -m 0755 "$SRC/deploy/master/scripts/irangate-node-migrate-restore" /usr/local/bin/irangate-node-migrate-restore
 install -m 0755 "$SRC/scripts/irangate-openvpn-port-locations" /usr/local/sbin/irangate-openvpn-port-locations
 [[ ! -f "$SRC/scripts/irangate-routing" ]] ||
@@ -808,8 +830,46 @@ log "SUCCESS: SURENA Master code updated to $REV"
 log "Rollback data retained: $BACK"
 log "Existing quotas and usage were NOT reset."
 log "Inactive traffic timers were intentionally NOT auto-enabled; reconcile accounting first."
-if [[ -f /var/lib/surena-openvpn-accounting/enabled ]]; then
+OPENVPN_V7_SPOOL=/var/lib/surena-openvpn-accounting
+OPENVPN_V7_PENDING="$OPENVPN_V7_SPOOL/activation-pending"
+OPENVPN_V7_TIMER=irangate-openvpn-final-accounting-activate.timer
+OPENVPN_V7_SERVICE=irangate-openvpn-final-accounting-activate.service
+if [[ -f "$OPENVPN_V7_SPOOL/enabled" && ! -L "$OPENVPN_V7_SPOOL/enabled" ]]; then
+    [[ ! -L "$OPENVPN_V7_PENDING" ]] && rm -f "$OPENVPN_V7_PENDING"
+    systemctl disable --now "$OPENVPN_V7_TIMER" >/dev/null 2>&1 || true
     log "OPENVPN_V7_MARKER_PRESENT: existing final accounting configuration preserved"
 else
-    log "OPENVPN_V7_MAINTENANCE_REQUIRED: after reconciling accounting markers, run python3 -I /opt/surena-releases/$REV/scripts/enable-openvpn-final-accounting.py --apply in an idle maintenance window"
+    v7_ready=1
+    for version in 2 3 4 5 6; do
+        marker="/opt/irangate/traffic/pg_usage_accounting_v${version}.marker"
+        [[ -f "$marker" && ! -L "$marker" ]] || { v7_ready=0; break; }
+    done
+    [[ -f /usr/local/bin/irangate-openvpn-accounting-hook.py && ! -L /usr/local/bin/irangate-openvpn-accounting-hook.py ]] || v7_ready=0
+    if (( v7_ready )); then
+        install -d -o root -g root -m 0750 "$OPENVPN_V7_SPOOL"
+        if [[ -L "$OPENVPN_V7_PENDING" || -d "$OPENVPN_V7_PENDING" ]]; then
+            log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: unsafe pending marker path; inspect manually" >&2
+        else
+            if [[ ! -e "$OPENVPN_V7_PENDING" ]]; then
+                install -m 0600 /dev/null "$OPENVPN_V7_PENDING"
+            else
+                chmod 0600 "$OPENVPN_V7_PENDING"
+            fi
+            if systemctl daemon-reload && systemctl enable --now "$OPENVPN_V7_TIMER"; then
+                systemctl start "$OPENVPN_V7_SERVICE" ||
+                    log "OPENVPN_V7_AUTO_ACTIVATION_ATTEMPT_FAILED: timer will retry; inspect journal"
+                if [[ -f "$OPENVPN_V7_SPOOL/enabled" && ! -L "$OPENVPN_V7_SPOOL/enabled" ]]; then
+                    rm -f "$OPENVPN_V7_PENDING"
+                    systemctl disable --now "$OPENVPN_V7_TIMER" >/dev/null 2>&1 || true
+                    log "OPENVPN_V7_AUTO_ACTIVATION_PASS"
+                else
+                    log "OPENVPN_V7_AUTO_ACTIVATION_PENDING: activation will retry every minute when all OpenVPN listeners are idle"
+                fi
+            else
+                log "OPENVPN_V7_AUTO_ACTIVATION_SCHEDULING_FAILED: pending marker retained; systemd timer could not be enabled" >&2
+            fi
+        fi
+    else
+        log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: accounting migrations v2-v6 or the V7 hook are missing; no listener was restarted" >&2
+    fi
 fi
