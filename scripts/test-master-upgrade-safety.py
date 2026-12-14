@@ -155,6 +155,24 @@ assert not j.FINAL_SPOOL.exists()
 """
     subprocess.run([sys.executable,"-B","-c",probe,str(candidate)],cwd=fixture,env=env,check=True)
 print("LEGACY_BACKUP_CANDIDATE_IMPORT_REGRESSION=PASS")
+# Supplemental archive must not duplicate mutable live accounting or logs.
+# The strict canonical exporter captures recoverable state under its lock.
+assert "--exclude=etc/openvpn/logs --exclude=opt/irangate/traffic" in offsite
+assert "--ignore-failed-read" not in offsite
+assert "LEGACY_OFFSITE_RESUMED_BACKUP_VERIFIED" in offsite
+assert 'node_snapshot_summary' in offsite and 'n["failed"]==0' in offsite
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    for name in ("etc/openvpn/logs/openvpn.log","opt/irangate/traffic/usage_state.json","etc/openvpn/server.conf","opt/irangate/database/clients/user.json"):
+        path=root/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text("fixture")
+    out=subprocess.check_output(["tar","-C",tmp,"-cf","-","--exclude=etc/openvpn/logs","--exclude=opt/irangate/traffic","etc","opt"])
+    members=subprocess.check_output(["tar","-tf","-"],input=out,text=False).decode().splitlines()
+    assert "etc/openvpn/server.conf" in members and "opt/irangate/database/clients/user.json" in members
+    assert not any(x.startswith(("etc/openvpn/logs","opt/irangate/traffic")) for x in members)
+print("LEGACY_SUPPLEMENTAL_VOLATILE_EXCLUSION_REGRESSION=PASS")
+
 
 
 # Hourly migration must happen only after a validated encrypted database
