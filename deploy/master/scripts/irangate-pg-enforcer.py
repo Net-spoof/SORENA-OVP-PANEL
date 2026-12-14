@@ -295,8 +295,8 @@ def node_kick_exact(source_id,name,remote,vip):
         return False,"node control URL/token unavailable"
     url += "&real_address="+urllib.parse.quote(remote,safe="")+"&virtual_ip="+urllib.parse.quote(vip,safe="")
     req = urllib.request.Request(url,headers={"Authorization":"Bearer "+token})
-    opener = urllib.request.build_opener(NoNodeRedirect(),urllib.request.ProxyHandler({}))
     try:
+        opener = urllib.request.build_opener(NoNodeRedirect(),urllib.request.ProxyHandler({}))
         with opener.open(req,timeout=10) as response:
             raw=response.read(8193)
         if len(raw)>8192:
@@ -945,14 +945,18 @@ def guard_enforcer_self_test():
         assert "/kick-session?name=alice" in called_url
         assert "real_address=192.0.2.1%3A443" in called_url
         assert "virtual_ip=10.8.0.2" in called_url
+    missing_api=MagicMock()
+    missing_api.open.side_effect=urllib.error.HTTPError(
+        "http://192.0.2.10:5024/kick-session",404,"Not Found",{},None)
     with patch(__name__+".find_node_for_source",return_value=node), \
-         patch(__name__+".urllib.request.build_opener",side_effect=urllib.error.HTTPError(
-             "http://192.0.2.10:5024/kick-session",404,"Not Found",{},None)):
+         patch(__name__+".urllib.request.build_opener",return_value=missing_api):
         assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
             False,"node_control_endpoint_missing; update node control agent")
+    stale_session=MagicMock()
+    stale_session.open.side_effect=urllib.error.HTTPError(
+        "http://192.0.2.10:5024/kick-session",409,"Conflict",{},None)
     with patch(__name__+".find_node_for_source",return_value=node), \
-         patch(__name__+".urllib.request.build_opener",side_effect=urllib.error.HTTPError(
-             "http://192.0.2.10:5024/kick-session",409,"Conflict",{},None)):
+         patch(__name__+".urllib.request.build_opener",return_value=stale_session):
         assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
             False,"node_session_not_verified; session identity did not match live OpenVPN state")
     print("NODE_TARGETED_SESSION_KICK_API_SELF_TEST=PASS")
