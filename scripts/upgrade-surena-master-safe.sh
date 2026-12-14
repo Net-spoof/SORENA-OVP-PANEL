@@ -34,6 +34,7 @@ LEGACY_ACCOUNTING_STARTED=0
 LEGACY_TIMERS=()
 LEGACY_QUIESCED=0
 STAGING_FAULT=0
+CREDENTIAL_LOCK_HELD=0
 
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
@@ -292,6 +293,95 @@ fi
 run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
+# BEGIN IKEV2 CUTOVER GUARD
+# The full backup can take minutes while the old panel is still serving.
+# Establish the exact credential baseline only after quiescing its writers.
+# Keep the canonical mutation lock through code installation and health check.
+credential_files=(/opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf /etc/swanctl/conf.d/irangate-ikev2-mschapv2.conf)
+credential_lock_path=/opt/irangate/ikev2/.credentials.lock
+declare -A credential_hash
+acquire_credential_lock() {
+    local f present=0
+    for f in "${credential_files[@]}"; do
+        if [[ -e "$f" || -L "$f" ]]; then present=1; fi
+    done
+    if (( ! present )) && [[ ! -e "$(dirname "$credential_lock_path")" ]]; then
+        return 0
+    fi
+    [[ -d "$(dirname "$credential_lock_path")" && ! -L "$(dirname "$credential_lock_path")" ]] || return 1
+    [[ ! -L "$credential_lock_path" ]] || return 1
+    if [[ -e "$credential_lock_path" ]]; then
+        [[ -f "$credential_lock_path" && "$(stat -c %u "$credential_lock_path")" == 0 ]] || return 1
+    fi
+    exec 7>>"$credential_lock_path"
+    CREDENTIAL_LOCK_HELD=1
+    flock -x -w 30 7 || return 1
+    [[ "$(stat -Lc '%d:%i' "/proc/self/fd/7")" == "$(stat -Lc '%d:%i' "$credential_lock_path")" ]]
+}
+release_credential_lock() {
+    if (( CREDENTIAL_LOCK_HELD )); then
+        exec 7>&-
+        CREDENTIAL_LOCK_HELD=0
+    fi
+}
+record_credential_hashes() {
+    local f
+    for f in "${credential_files[@]}"; do
+        if [[ -e "$f" || -L "$f" ]]; then
+            [[ -f "$f" && ! -L "$f" ]] || return 1
+            credential_hash["$f"]="$(sha256sum "$f" | cut -d' ' -f1)" || return 1
+        else
+            credential_hash["$f"]=MISSING
+        fi
+    done
+}
+check_credential_hashes() {
+    local f current
+    if (( CREDENTIAL_LOCK_HELD )); then
+        [[ "$(stat -Lc '%d:%i' "/proc/self/fd/7")" == "$(stat -Lc '%d:%i' "$credential_lock_path")" ]] || return 1
+    fi
+    for f in "${credential_files[@]}"; do
+        if [[ -e "$f" || -L "$f" ]]; then
+            [[ -f "$f" && ! -L "$f" ]] || return 1
+            current="$(sha256sum "$f" | cut -d' ' -f1)" || return 1
+        else
+            current=MISSING
+        fi
+        [[ "$current" == "${credential_hash[$f]:-UNSET}" ]] || return 1
+    done
+}
+save_cutover_credentials() {
+    local f path name dest remote expected actual
+    local -a paths=()
+    for f in "${credential_files[@]}"; do
+        [[ "${credential_hash[$f]}" == MISSING ]] || paths+=("${f#/}")
+    done
+    (( ${#paths[@]} )) || return 0
+    name=ikev2-cutover-credentials.tar.gz.enc
+    path="$BACK/$name"
+    # Retain exact late credentials in authenticated encryption, not plaintext.
+    tar -C / -czf - "${paths[@]}" | "$BACK/recovery-webpanel" --seal-rollback-stream "$BACK/.pending-ikev2-cutover.tar.gz.enc" || return 1
+    "$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending-ikev2-cutover.tar.gz.enc" || return 1
+    mv -T "$BACK/.pending-ikev2-cutover.tar.gz.enc" "$path" || return 1
+    sync -f "$BACK" || return 1
+    check_credential_hashes || return 1
+    if (( LEGACY )); then
+        dest="$SURENA_OFFSITE_SSH"
+        remote="$(cat "$BACK/offsite-location.txt")" || return 1
+        [[ "$remote" == "$dest:"* ]] || return 1
+        remote="${remote#"$dest:"}"
+        [[ "$remote" =~ ^/[a-zA-Z0-9_./-]+/upgrade\.[a-zA-Z0-9]+$ && "$remote" != *..* ]] || return 1
+        local -a opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2)
+        expected="$(sha256sum "$path" | cut -d' ' -f1)" || return 1
+        timeout 45 ssh "${opts[@]}" "$dest" "umask 077; set -C; cat > '$remote/$name'; chmod 600 '$remote/$name'; sync -f '$remote/$name'" < "$path" || return 1
+        actual="$(timeout 45 ssh "${opts[@]}" "$dest" "cat '$remote/$name'" | sha256sum | cut -d' ' -f1)" || return 1
+        [[ "$expected" == "$actual" ]] || return 1
+        printf '%s  %s\n' "$expected" "$name" >> "$BACK/offsite-sha256.txt" || return 1
+    fi
+    log "IKEV2_CUTOVER_CREDENTIAL_BACKUP_VERIFIED"
+}
+# END IKEV2 CUTOVER GUARD
+
 check_data_continuity() {
     "$BACK/recovery-webpanel" --open-rollback-stream "$BACK/data-continuity.json.dump.enc" |
         python3 -I "$BACK/upgrade-data-guard.py" check
@@ -365,6 +455,7 @@ rollback_code() {
 on_exit() {
     local rc=$?
     trap - EXIT
+    release_credential_lock
     if [[ "$CHANGED" -eq 1 && "$DONE" -ne 1 ]]; then
         log "Recovery requested using $BACK"
         if (( LEGACY && LEGACY_ACCOUNTING_STARTED )); then
@@ -511,11 +602,9 @@ cp -a "$FRONT" "$BACK/frontend"
 # directly into authenticated encryption; no raw dump or tar is created.
 declare -a sensitive=(opt/irangate/webpanel/nodes.json opt/irangate/database/clients)
 if (( UUID_ACTIVE )); then sensitive+=(etc/surena-node-uuid-persistent-lab.json); fi
-declare -A credential_hash
 for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf /etc/irangate/wireguard-master.json; do
     if [[ -f "$f" ]]; then
         sensitive+=("${f#/}")
-        credential_hash["$f"]="$(sha256sum "$f" | cut -d' ' -f1)"
     fi
 done
 # The staging names are not published until the producer also exits cleanly.
@@ -556,8 +645,6 @@ if (( LEGACY )); then
     [[ "${SURENA_LEGACY_REHEARSAL:-0}" == 1 || "${SURENA_LEGACY_REHEARSED_SHA:-}" == "$REV" ]] || die "Rehearse exact candidate on an isolated legacy VM and confirm SURENA_LEGACY_REHEARSED_SHA"
     bash "$SRC/scripts/legacy-master-offsite-backup.sh" "$SRC" "$BACK/recovery-webpanel" "$BACK" "$REV" || die "Full offsite encrypted backup failed; live code unchanged"
 fi
-ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
-ORIG_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 # Recheck after the potentially lengthy backup, just before touching code.
 # An accounting failure during staging is a blocker, not a reason to
 # silently classify a configured tunnel as disabled.
@@ -598,6 +685,13 @@ fi
 "$BACK/recovery-webpanel" --verify-rollback "$BACK/.pending-data-continuity.dump.enc"
 mv -T "$BACK/.pending-data-continuity.dump.enc" "$BACK/data-continuity.json.dump.enc"
 sync -f "$BACK"
+acquire_credential_lock || die "Could not acquire IKEv2 credential mutation lock; no code installed"
+python3 -I "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --live || die "IKEv2 credentials inconsistent at cutover; no code installed"
+record_credential_hashes || die "Could not establish IKEv2 credential baseline"
+save_cutover_credentials || die "Could not verify latest encrypted IKEv2 credential backup; no code installed"
+ORIG_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
+ORIG_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
+log "IKEV2_CUTOVER_BASELINE_CAPTURED (writers quiesced; no passwords printed)"
 install -m 0755 "$WORK/build/webpanel" "$BIN"
 install -m 0755 "$WORK/build/cli" "$CLI"
 install -m 0755 "$SRC/deploy/master/scripts/irangate_local_snapshot.py" /usr/local/bin/irangate_local_snapshot.py
@@ -644,6 +738,7 @@ ln -sfn /usr/local/bin/ovp-panel /usr/local/bin/surena-panel
 # migration is compatible with older writers, which still log raw records.
 # Code rollback deliberately retains the additive schema and live history.
 python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply || die "Hourly audit migration failed; no destructive database recovery attempted"
+check_credential_hashes || die "IKEv2 credential data changed during code installation"
 if (( STAGING_FAULT )); then die "ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE"; fi
 systemctl start irangate-webpanel
 OK=0
@@ -659,14 +754,12 @@ NOW_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -t
 NOW_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 [[ "$NOW_CLIENTS" == "$ORIG_CLIENTS" && "$NOW_NODES" == "$ORIG_NODES" ]] ||
     die "Client count or nodes metadata unexpectedly changed"
-for f in /opt/irangate/ikev2/users.tsv /etc/swanctl/conf.d/irangate-ikev2-users.conf; do
-    if [[ -n "${credential_hash[$f]:-}" ]]; then
-        [[ -f "$f" && "$(sha256sum "$f" | cut -d' ' -f1)" == "${credential_hash[$f]}" ]] ||
-            die "Credential data changed unexpectedly during code-only upgrade: $f"
-    fi
-done
+check_credential_hashes || die "IKEv2 credential data changed during candidate startup"
 /usr/local/sbin/irangate-ikev2-credential-audit --strict
 /usr/local/sbin/irangate-ikev2-backup-guard --live
+check_credential_hashes || die "IKEv2 credential data changed during final parity check"
+log "IKEV2_CUTOVER_CREDENTIAL_CONTINUITY_PASS"
+release_credential_lock
 # Install the narrow logrotate exception independently of VPN runtime.
 # Preserve a verified maintenance fix even if a later code rollback occurs.
 python3 "$SRC/deploy/master/scripts/irangate-install-logrotate-access" || die "OpenVPN logrotate access repair failed"

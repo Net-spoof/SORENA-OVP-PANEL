@@ -227,3 +227,46 @@ assert s.index('capture --source "$SRC/deploy/master/scripts"') < s.index('CHANG
 assert 'UUID continuity failed' in s
 assert 'check --baseline "$BACK/uuid-baseline.json" || return 1' in s
 print("UUID_UPGRADE_AND_ROLLBACK_REVIEWED_WRITERS=PASS")
+
+# The staged full archive can precede a legitimate password rotation. The
+# code-only guard must take the late baseline after stopping the writers,
+# while still rejecting any actual change after the cutover baseline.
+import subprocess
+cutover = s.split("# BEGIN IKEV2 CUTOVER GUARD\n",1)[1].split("# END IKEV2 CUTOVER GUARD",1)[0]
+assert 'credential_hash[' not in s[s.index('declare -a sensitive='):s.index('CHANGED=1\nif')]
+assert s.index('systemctl stop irangate-webpanel',s.index('CHANGED=1\nif')) < s.index('acquire_credential_lock || die')
+assert s.index('acquire_credential_lock || die') < s.index('record_credential_hashes || die') < s.index('save_cutover_credentials || die') < s.index('install -m 0755 "$WORK/build/webpanel"')
+assert s.index('check_credential_hashes || die "IKEv2 credential data changed during code installation"') < s.index('systemctl start irangate-webpanel\nOK=0')
+assert s.index('IKEV2_CUTOVER_CREDENTIAL_CONTINUITY_PASS') < s.index('restore_runtime post-upgrade || die')
+assert 'release_credential_lock\n    if [[ "$CHANGED"' in s
+assert 'timeout 45 ssh' in cutover
+assert '[[ "$expected" == "$actual" ]] || return 1' in cutover
+with tempfile.TemporaryDirectory() as tmp:
+    # Shell fixture, no real /etc, no real secrets or service changes.
+    fixture = r'''
+set -Eeuo pipefail
+CREDENTIAL_LOCK_HELD=0
+credential_files=("$1/users.tsv" "$1/users.conf" "$1/connection.conf")
+credential_lock_path="$1/.credentials.lock"
+printf 'old\n' > "${credential_files[0]}"
+printf 'new-before-cutover\n' > "${credential_files[0]}"
+printf 'conf\n' > "${credential_files[1]}"
+printf 'connection\n' > "${credential_files[2]}"
+acquire_credential_lock
+record_credential_hashes
+check_credential_hashes
+# A separate process cannot take the mutation lock.
+if flock -n "$credential_lock_path" true; then exit 91; fi
+printf 'unexpected\n' > "${credential_files[0]}"
+if check_credential_hashes; then exit 92; fi
+printf 'new-before-cutover\n' > "${credential_files[0]}"
+check_credential_hashes
+rm "${credential_files[1]}"
+if check_credential_hashes; then exit 93; fi
+printf 'conf\n' > "${credential_files[1]}"
+check_credential_hashes
+release_credential_lock
+flock -n "$credential_lock_path" true
+'''
+    subprocess.run(["bash","-c",cutover+"\n"+fixture,"fixture",tmp],check=True)
+print("IKEV2_CUTOVER_LATE_BASELINE_AND_LOCK_REGRESSION=PASS")
