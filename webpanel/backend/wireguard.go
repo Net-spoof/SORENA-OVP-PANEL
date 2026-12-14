@@ -25,6 +25,7 @@ type masterWireGuardStatus struct {
 	Enabled   bool                `json:"enabled"`
 	Running   bool                `json:"running"`
 	Host      string              `json:"host,omitempty"`
+	Flag      string              `json:"flag,omitempty"`
 	Port      int                 `json:"port,omitempty"`
 	DNS       []string            `json:"dns,omitempty"`
 	MTU       int                 `json:"mtu,omitempty"`
@@ -97,12 +98,12 @@ func wireGuardLocationSelected(data map[string]interface{}, id string) bool {
 	return false
 }
 
-func subscriptionWireGuardLocations(data map[string]interface{}, token, version string) []map[string]interface{} {
+func subscriptionWireGuardLocations(data map[string]interface{}, token, version string, status masterWireGuardStatus) []map[string]interface{} {
 	result := []map[string]interface{}{}
 	if !wireGuardSelected(data) {
 		return result
 	}
-	for _, loc := range getMasterWireGuardStatus().Locations {
+	for _, loc := range status.Locations {
 		if loc.Enabled && loc.Running && wireGuardLocationSelected(data, loc.ID) {
 			result = append(result, map[string]interface{}{"Name": loc.Name, "Port": loc.Port, "URL": "/sub/" + token + "/wireguard/" + loc.ID + "/download?v=" + version})
 		}
@@ -287,6 +288,7 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Host              string    `json:"host"`
+		Flag              *string   `json:"flag,omitempty"`
 		Port              *int      `json:"port,omitempty"`
 		ConfirmPortChange bool      `json:"confirm_port_change,omitempty"`
 		DNS               *[]string `json:"dns,omitempty"`

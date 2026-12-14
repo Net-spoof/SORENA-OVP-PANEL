@@ -147,6 +147,9 @@
                 <p id="wireguardStatusText" class="text-sm text-gray-500">Checking WireGuard...</p>
                 <label for="wireguardServerHost" class="block text-sm font-medium">WireGuard Server IP / Domain</label>
                 <input id="wireguardServerHost" type="text" required disabled class="w-full px-4 py-2 border rounded-lg" placeholder="wg.example.com">
+                <label for="wireguardFlag" class="block text-sm font-medium">WireGuard Location Flag</label>
+                <input id="wireguardFlag" type="text" disabled maxlength="4" dir="ltr" class="w-full px-4 py-2 border rounded-lg" placeholder="🇩🇪">
+                <p class="text-xs text-gray-500">Enter a country flag emoji (e.g. 🇩🇪 🇫🇮 🇹🇷). It appears on the subscription download button. Leave empty to hide it.</p>
                 <label for="wireguardPort" class="block text-sm font-medium">WireGuard UDP Port</label>
                 <input id="wireguardPort" type="number" required disabled min="1" max="65535" step="1" class="w-full px-4 py-2 border rounded-lg" placeholder="51820">
                 <p class="text-xs text-gray-500">Changing the UDP port requires clients to download updated profiles. Existing keys, IPs and usage are retained.</p>
@@ -732,11 +735,12 @@
             const input = document.getElementById('wireguardServerHost');
             const status = document.getElementById('wireguardStatusText');
             const button = document.getElementById('wireguardSave');
+            const flag = document.getElementById("wireguardFlag");
             const port = document.getElementById("wireguardPort");
             const dns = document.getElementById("wireguardDNS");
             const mtu = document.getElementById("wireguardMTU");
             const address = document.getElementById("wireguardAddress");
-            input.disabled = button.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = true;
+            input.disabled = button.disabled = flag.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = true;
             try {
                 const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + localStorage.getItem('token')}});
                 const result = await res.json();
@@ -745,6 +749,7 @@
                 status.textContent = data.enabled ? ('UDP ' + data.port + ' — ' + (data.running ? 'Running' : 'Stopped')) : 'Not configured';
                 if (data.enabled) {
                     input.value = data.host;
+                    flag.value = data.flag || "";
                     port.value = data.port;
                     wireguardLoadedPort = Number(data.port);
                     dns.value = (data.dns || ["1.1.1.1"]).join(", ");
@@ -752,7 +757,7 @@
                     address.value = data.address || "10.77.0.1/16";
                     wireguardLoadedAddress = address.value;
                     wireguardPeerCount = data.peer_count || 0;
-                    input.disabled = button.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = false;
+                    input.disabled = button.disabled = flag.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = false;
                 }
             } catch (_) { status.textContent = 'Unavailable'; }
         }
@@ -773,6 +778,7 @@
                 mtu: Number(document.getElementById('wireguardMTU').value),
                 address,
                 port,
+                flag: document.getElementById('wireguardFlag').value.trim(),
                 confirm_port_change: portChanged,
                 confirm_readdress: changed
             };

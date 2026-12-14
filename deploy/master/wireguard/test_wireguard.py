@@ -345,3 +345,27 @@ with tempfile.TemporaryDirectory() as d:
         stop.assert_not_called()
         start.assert_not_called()
 print("WIREGUARD_PRIMARY_PORT_MIGRATION_REGRESSION=PASS")
+
+# Presentation-only metadata must not change the live listener or peer state.
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    old = dict(host="wg.example.com", port=51820, address="172.25.0.1/16",
+               private="server-secret", public="server-public", peers={"alice":dict(id="a"*32,rx=123,tx=456)})
+    with patch.object(wg,"STATE",root/"state.json"), patch.object(wg,"iface_identity",return_value="boot:1"), patch.object(wg,"run") as run, patch.object(wg,"start") as start, patch.object(wg,"stop_interface") as stop:
+        wg.save(old)
+        updated=wg.update_settings(old,dict(flag="🇩🇪"))
+        assert wg.public_settings(updated)["flag"]=="🇩🇪"
+        assert json.loads(wg.STATE.read_text())["flag"]=="🇩🇪"
+        assert {k:v for k,v in updated.items() if k!="flag"}==old
+        assert wg.update_settings(updated,dict(host="new.example.com"))["flag"]=="🇩🇪"
+        for invalid in ("<script>", "DE", "🇩", None, 123):
+            before=wg.STATE.read_bytes()
+            try: wg.update_settings(updated,dict(flag=invalid))
+            except wg.SettingsError: pass
+            else: raise AssertionError("invalid flag accepted")
+            assert wg.STATE.read_bytes()==before
+        assert wg.public_settings(wg.update_settings(updated,dict(flag="")))["flag"]==""
+        run.assert_not_called()
+        start.assert_not_called()
+        stop.assert_not_called()
+print("WIREGUARD_SUBSCRIPTION_FLAG_REGRESSION=PASS")

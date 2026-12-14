@@ -828,8 +828,19 @@ def config(state, name):
             + str(state["port"]) + "\nPersistentKeepalive = 25\n")
 
 
+def validate_flag(value):
+    # A country flag is two regional indicators, or empty to clear it.
+    if not isinstance(value, str):
+        raise SettingsError("Enter a country flag emoji or leave empty")
+    value = value.strip()
+    if value and (len(value) != 2 or not all(0x1F1E6 <= ord(c) <= 0x1F1FF for c in value)):
+        raise SettingsError("Enter a country flag emoji or leave empty")
+    return value
+
+
 def public_settings(state):
     return dict(enabled=True, host=state["host"], port=state["port"],
+                flag=validate_flag(state.get("flag", "")),
                 dns=validate_dns(state.get("dns", DEFAULT_DNS)),
                 mtu=validate_mtu(state.get("mtu", DEFAULT_MTU)),
                 address=str(server_address(state)), peer_count=len(state["peers"]),
@@ -982,6 +993,7 @@ def update_settings(state, request):
     dns = validate_dns(request.get("dns", state.get("dns", DEFAULT_DNS)))
     mtu = validate_mtu(request.get("mtu", state.get("mtu", DEFAULT_MTU)))
     address = validate_address(request.get("address", str(server_address(state))))
+    flag = validate_flag(request.get("flag", state.get("flag", "")))
     changed = address != server_address(state)
     port = request.get("port", state["port"])
     if type(port) is not int or not 1 <= port <= 65535:
@@ -1001,6 +1013,8 @@ def update_settings(state, request):
         check_udp_port_available(port)
         updated = copy.deepcopy(state)
         updated.update(host=host, dns=dns, mtu=mtu, address=str(address), port=port)
+        if "flag" in request:
+            updated["flag"] = flag
         return change_primary_port(state, updated, running)
     if changed:
         check_openvpn_reservations(state["port"],address)
@@ -1015,6 +1029,8 @@ def update_settings(state, request):
     if not changed:
         updated = copy.deepcopy(state)
         updated.update(host=host, dns=dns, mtu=mtu, address=str(address))
+        if "flag" in request:
+            updated["flag"] = flag
         save(updated)
         return updated
 
@@ -1030,6 +1046,8 @@ def update_settings(state, request):
             previous = copy.deepcopy(state)
         updated = copy.deepcopy(state)
         updated.update(host=host, dns=dns, mtu=mtu, address=str(address))
+        if "flag" in request:
+            updated["flag"] = flag
         for name, peer in updated["peers"].items():
             peer.update(ip=assignments[name], raw_rx=0, raw_tx=0, interface=None)
         save(updated)

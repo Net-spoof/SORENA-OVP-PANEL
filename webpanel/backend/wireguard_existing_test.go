@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,5 +31,23 @@ func TestExistingWireGuardEnrollmentRejectsPathTraversal(t *testing.T) {
 	enableExistingClientWireGuardHandler(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid name: %d", rec.Code)
+	}
+}
+
+func TestWireGuardFlagStatusMetadata(t *testing.T) {
+	var status masterWireGuardStatus
+	if err := json.Unmarshal([]byte(`{"enabled":true,"flag":"🇩🇪","port":51820}`), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Flag != "🇩🇪" || status.Port != 51820 {
+		t.Fatal("flag metadata not retained")
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]interface{}
+	if err := json.Unmarshal(data, &fields); err != nil || fields["flag"] != "🇩🇪" {
+		t.Fatal("flag missing from public status")
 	}
 }
