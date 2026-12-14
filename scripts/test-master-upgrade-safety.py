@@ -270,3 +270,29 @@ flock -n "$credential_lock_path" true
 '''
     subprocess.run(["bash","-c",cutover+"\n"+fixture,"fixture",tmp],check=True)
 print("IKEV2_CUTOVER_LATE_BASELINE_AND_LOCK_REGRESSION=PASS")
+
+# Bounded retry for changing live counts; never accept rejected identities
+# or persistently missing sessions. Exercise the actual embedded function.
+import ast
+import time
+from types import SimpleNamespace
+probe=s.split("<<'PY_LEGACY_STATUS'\n",1)[1].split("\nPY_LEGACY_STATUS",1)[0]
+fn=next(n for n in ast.parse(probe).body if isinstance(n,ast.FunctionDef) and n.name=="verify_legacy_status")
+scope={"time":time}
+exec(compile(ast.Module(body=[fn],type_ignores=[]),"<legacy-status-probe>","exec"),scope)
+verify=scope["verify_legacy_status"]
+samples=iter([(11,0),(10,0),(12,0)])
+sleeps=[]
+collector=SimpleNamespace(read_status_files=lambda:[None]*12,
+    choose_snapshot=lambda rows:(lambda v:({"sessions":[None]*v[0]},v[1],"management_status3"))(next(samples)))
+verify(collector,attempts=3,pause=sleeps.append)
+assert sleeps==[3,3]
+for count,rejected in ((11,0),(12,1)):
+    collector.choose_snapshot=lambda rows,c=count,r=rejected:({"sessions":[None]*c},r,"management_status3")
+    try:
+        verify(collector,attempts=2,pause=lambda seconds:None)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("unsafe legacy status accepted")
+print("LEGACY_OPENVPN_CHURN_RETRY_REGRESSION=PASS")

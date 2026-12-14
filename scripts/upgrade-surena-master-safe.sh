@@ -507,11 +507,22 @@ from pathlib import Path
 directory=Path(sys.argv[1]);sys.path.insert(0,str(directory))
 spec=importlib.util.spec_from_file_location("legacy_snapshot_probe",directory/"irangate-local-status-snapshot.py")
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-rows=module.read_status_files()
-payload,rejected,origin=module.choose_snapshot(rows)
-if rejected or len(payload["sessions"])<len(rows):
+import time
+def verify_legacy_status(collector, attempts=20, pause=time.sleep):
+    # A status file and Management are sampled at different times.
+    # Retry a changing live population without relaxing the identity gate.
+    for attempt in range(1, attempts+1):
+        rows=collector.read_status_files()
+        payload,rejected,origin=collector.choose_snapshot(rows)
+        count=len(payload["sessions"])
+        if not rejected and count>=len(rows):
+            print("LEGACY_OPENVPN_STATUS_PROBE", "PASS" if count else "NO_ACTIVE_SESSION_NOT_PROOF")
+            return
+        print("LEGACY_OPENVPN_STATUS_RETRY",attempt,"file_rows=",len(rows),"valid=",count,"rejected=",rejected,flush=True)
+        if attempt<attempts:
+            pause(3)
     raise SystemExit("Legacy local OpenVPN sessions cannot be identified safely by the new collector")
-print("LEGACY_OPENVPN_STATUS_PROBE", "PASS" if payload["sessions"] else "NO_ACTIVE_SESSION_NOT_PROOF")
+verify_legacy_status(module)
 PY_LEGACY_STATUS
     log "LEGACY_WIREGUARD_BASELINE_CAPTURED (no configuration changed)"
 fi
