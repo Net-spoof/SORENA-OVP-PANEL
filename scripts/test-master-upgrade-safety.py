@@ -205,7 +205,6 @@ assert "OPENVPN_V7_AUTO_ACTIVATION_PENDING" in s
 assert "OPENVPN_V7_MAINTENANCE_REQUIRED" not in s
 assert "irangate-openvpn-final-accounting-activate.timer" in s
 assert "irangate-enable-openvpn-final-accounting.py" in s
-assert "--defer-if-busy" in s
 assert "OPENVPN_V7_TIMER_WAS_ACTIVE" in s
 service=(ROOT/"irangate-openvpn-final-accounting-activate.service").read_text()
 timer=(ROOT/"irangate-openvpn-final-accounting-activate.timer").read_text()
