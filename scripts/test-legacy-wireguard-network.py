@@ -71,9 +71,15 @@ with tempfile.TemporaryDirectory() as tmp:
                peers={"alice":dict(id="a"*32,public=public,ip="10.79.0.2",rx=100,tx=200)})
     wg.save(state)
     wg.listener_accept_rule(49500,True)
-    identity=wg.iface_identity()
+    # unshare --net alone keeps the original sysfs mount. Read the actual
+    # namespace-local interface identity using netlink instead of host sysfs.
+    def netns_identity():
+        rows=json.loads(cmd("ip","-j","link","show","dev",wg.IFACE))
+        assert len(rows)==1 and rows[0]["ifalias"]==wg.ALIAS
+        return str(rows[0]["ifindex"])
+    identity=netns_identity()
     counters=cmd("wg","show",wg.IFACE,"transfer")
-    with patch.object(wg,"accounting_service_wants_runtime",return_value=True), patch.object(wg,"database_eligibility"):
+    with patch.object(wg,"iface_identity",side_effect=netns_identity), patch.object(wg,"accounting_service_wants_runtime",return_value=True), patch.object(wg,"database_eligibility"):
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as busy:
             busy.bind(("127.0.0.1",49501))
             busy.connect(("127.0.0.1",9))
