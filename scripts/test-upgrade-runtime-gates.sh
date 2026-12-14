@@ -60,8 +60,17 @@ panel=1
 restore_runtime rollback
 PANEL_DOMAIN=panel.example.com
 reject run_wg_probe preflight
+SURENA_ALLOW_LOCAL_WG_RECOVERY=1
+run_wg_probe preflight
+unset SURENA_ALLOW_LOCAL_WG_RECOVERY
 PANEL_DOMAIN=""
 run_wg_probe preflight
+# Skipping the external probe must not bypass mandatory local runtime checks.
+SURENA_ALLOW_LOCAL_WG_RECOVERY=1
+wg=0;timer=1;iface=1
+reject restore_runtime post-upgrade
+wg=1
+unset SURENA_ALLOW_LOCAL_WG_RECOVERY
 rm "$WG_STATE"
 wg=0;timer=0
 runtime_baseline
