@@ -7,6 +7,7 @@ import subprocess
 import socket
 import urllib.request
 import urllib.parse
+import urllib.error
 import base64
 import hashlib
 import hmac
@@ -284,20 +285,41 @@ def ikev2_kick_session(name, fingerprint):
 
 def node_kick_exact(source_id,name,remote,vip):
     node = find_node_for_source(source_id)
-    if not node or not valid_remote_endpoint(remote) or not vip:
+    if not node or not valid_remote_endpoint(remote) or not isinstance(vip,str) or not vip:
         return False,"invalid node/session"
-    # Old node agents return 404, never fall back to a broad block/unblock.
+    # Never use a broad block/unblock fallback: only the exact live session
+    # may be terminated. Bypass ambient HTTP(S)_PROXY settings for node APIs.
     url = node_url(node,"/kick-session",name)
-    if not url or not node.get("token"):
+    token = node.get("token","")
+    if not url or not token:
         return False,"node control URL/token unavailable"
     url += "&real_address="+urllib.parse.quote(remote,safe="")+"&virtual_ip="+urllib.parse.quote(vip,safe="")
-    req = urllib.request.Request(url,headers={"Authorization":"Bearer "+node.get("token","")})
+    req = urllib.request.Request(url,headers={"Authorization":"Bearer "+token})
     try:
-        with urllib.request.urlopen(req,timeout=10) as response:
-            body=json.load(response)
-        return body.get("success") is True,"node targeted session termination"
-    except (OSError,ValueError):
-        return False,"node targeted kick unavailable; update node control agent"
+        opener = urllib.request.build_opener(NoNodeRedirect(),urllib.request.ProxyHandler({}))
+        with opener.open(req,timeout=10) as response:
+            raw=response.read(8193)
+        if len(raw)>8192:
+            return False,"node control response too large"
+        body=json.loads(raw.decode("utf-8"))
+        if not isinstance(body,dict):
+            return False,"invalid node control response"
+        if body.get("success") is not True:
+            return False,"node rejected targeted session termination"
+        if (body.get("kick_session_api") != 2 or body.get("name") != name
+                or body.get("real_address") != remote or body.get("virtual_ip") != vip):
+            return False,"node_session_ack_mismatch; update node control agent"
+        return True,"node targeted session termination acknowledged"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False,"node_control_endpoint_missing; update node control agent"
+        if exc.code in (401,403):
+            return False,"node_control_auth_failed; verify node token"
+        if exc.code == 409:
+            return False,"node_session_not_verified; session identity did not match live OpenVPN state"
+        return False,"node_control_http_error_"+str(exc.code)
+    except (OSError,ValueError,UnicodeDecodeError,TypeError):
+        return False,"node_control_unreachable_or_invalid_response"
 
 
 def ikev2_cmd(*args):
@@ -902,6 +924,51 @@ def guard_enforcer_self_test():
     assert not valid_remote_endpoint("192.0.2.1:443\nquit")
     assert not valid_remote_endpoint("192.0.2.1:99999")
     assert live_openvpn_match("CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
+    # Remote node control calls must bypass proxies and distinguish a stale
+    # node API from a live-session identity mismatch; never use broad fallback.
+    from unittest.mock import MagicMock
+    class _NodeResponse:
+        def __enter__(self): return self
+        def __exit__(self,*args): return False
+        def read(self,n=-1): return b'{"success":true,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.2"}'
+    node={"id":"finland","agent_url":"http://192.0.2.10:8091","token":"test-token"}
+    opener=MagicMock()
+    opener.open.return_value=_NodeResponse()
+    with patch(__name__+".find_node_for_source",return_value=node), \
+         patch(__name__+".urllib.request.build_opener",return_value=opener) as build:
+        assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
+            True,"node targeted session termination acknowledged")
+        handlers=build.call_args.args
+        assert any(isinstance(h,urllib.request.ProxyHandler) and h.proxies=={} for h in handlers)
+        called_url=opener.open.call_args.args[0].full_url
+        assert "/kick-session?name=alice" in called_url
+        assert "real_address=192.0.2.1%3A443" in called_url
+        assert "virtual_ip=10.8.0.2" in called_url
+    for invalid_ack in (
+        {"success":True},
+        {"success":True,"kick_session_api":2,"name":"bob","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.2"},
+        {"success":True,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:444","virtual_ip":"10.8.0.2"},
+        {"success":True,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.3"},
+    ):
+        bad=MagicMock()
+        bad.open.return_value.__enter__.return_value.read.return_value=json.dumps(invalid_ack).encode()
+        with patch(__name__+".find_node_for_source",return_value=node), patch(__name__+".urllib.request.build_opener",return_value=bad):
+            assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")[0] is False
+    missing_api=MagicMock()
+    missing_api.open.side_effect=urllib.error.HTTPError(
+        "http://192.0.2.10:5024/kick-session",404,"Not Found",{},None)
+    with patch(__name__+".find_node_for_source",return_value=node), \
+         patch(__name__+".urllib.request.build_opener",return_value=missing_api):
+        assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
+            False,"node_control_endpoint_missing; update node control agent")
+    stale_session=MagicMock()
+    stale_session.open.side_effect=urllib.error.HTTPError(
+        "http://192.0.2.10:5024/kick-session",409,"Conflict",{},None)
+    with patch(__name__+".find_node_for_source",return_value=node), \
+         patch(__name__+".urllib.request.build_opener",return_value=stale_session):
+        assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
+            False,"node_session_not_verified; session identity did not match live OpenVPN state")
+    print("NODE_TARGETED_SESSION_KICK_API_SELF_TEST=PASS")
     assert not live_openvpn_match("CLIENT_LIST\tbob\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
     # Session termination must share the collector's identity resolution and
     # never fall back to killing a different SA of the same (or another) user.

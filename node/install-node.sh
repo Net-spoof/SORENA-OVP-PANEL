@@ -2005,8 +2005,11 @@ def kill_exact_session(name,remote,vip):
             if not any(row[:2]==["HEADER","CLIENT_LIST"] for row in rows):
                 print("NODE_KICK_STATUS_HEADER_MISSING",flush=True)
                 return False
-            matches=[row for row in rows if len(row)>3 and row[:4]==["CLIENT_LIST",name,remote,vip]]
-            if len(matches)!=1:
+            # The management kill command targets the remote endpoint, not
+            # the user name. Refuse an ambiguous endpoint even when one row
+            # matches the requested user and virtual address.
+            matches=[row for row in rows if len(row)>2 and row[0]=="CLIENT_LIST" and row[2]==remote]
+            if len(matches)!=1 or matches[0][:4]!=["CLIENT_LIST",name,remote,vip]:
                 print("NODE_KICK_SESSION_NOT_UNIQUE",flush=True)
                 return False
             ok,_=management_command(sock,"kill "+remote,deadline)
@@ -2361,7 +2364,7 @@ class H(BaseHTTPRequestHandler):
         name = clean_name((q.get("name") or [""])[0])
 
         if u.path == "/health":
-            return send_json(self, 200, {"success": True, "status": "ok"})
+            return send_json(self, 200, {"success": True, "status": "ok", "kick_session_api": 2})
 
         if u.path == "/accounting/lab-journal-checkpoint":
             if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
@@ -2430,7 +2433,9 @@ class H(BaseHTTPRequestHandler):
             remote=(q.get("real_address") or [""])[0]
             vip=(q.get("virtual_ip") or [""])[0]
             ok=kill_exact_session(name,remote,vip)
-            return send_json(self,200 if ok else 409,{"success":ok,"message":"Session terminated" if ok else "Session not verified"})
+            return send_json(self,200 if ok else 409,{"success":ok,
+                "message":"Session terminated" if ok else "Session not verified",
+                "kick_session_api":2,"name":name,"real_address":remote,"virtual_ip":vip})
 
         if u.path == "/deny-node-client":
             (DENY_DIR / name).write_text("denied\n")
