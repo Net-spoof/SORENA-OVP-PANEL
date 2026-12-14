@@ -304,9 +304,12 @@ def node_kick_exact(source_id,name,remote,vip):
         body=json.loads(raw.decode("utf-8"))
         if not isinstance(body,dict):
             return False,"invalid node control response"
-        if body.get("success") is True:
-            return True,"node targeted session termination acknowledged"
-        return False,"node rejected targeted session termination"
+        if body.get("success") is not True:
+            return False,"node rejected targeted session termination"
+        if (body.get("kick_session_api") != 2 or body.get("name") != name
+                or body.get("real_address") != remote or body.get("virtual_ip") != vip):
+            return False,"node_session_ack_mismatch; update node control agent"
+        return True,"node targeted session termination acknowledged"
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return False,"node_control_endpoint_missing; update node control agent"
@@ -927,7 +930,7 @@ def guard_enforcer_self_test():
     class _NodeResponse:
         def __enter__(self): return self
         def __exit__(self,*args): return False
-        def read(self,n=-1): return b'{"success":true,"message":"Session terminated"}'
+        def read(self,n=-1): return b'{"success":true,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.2"}'
     node={"id":"finland","agent_url":"http://192.0.2.10:8091","token":"test-token"}
     opener=MagicMock()
     opener.open.return_value=_NodeResponse()
@@ -941,6 +944,16 @@ def guard_enforcer_self_test():
         assert "/kick-session?name=alice" in called_url
         assert "real_address=192.0.2.1%3A443" in called_url
         assert "virtual_ip=10.8.0.2" in called_url
+    for invalid_ack in (
+        {"success":True},
+        {"success":True,"kick_session_api":2,"name":"bob","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.2"},
+        {"success":True,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:444","virtual_ip":"10.8.0.2"},
+        {"success":True,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.3"},
+    ):
+        bad=MagicMock()
+        bad.open.return_value.__enter__.return_value.read.return_value=json.dumps(invalid_ack).encode()
+        with patch(__name__+".find_node_for_source",return_value=node), patch(__name__+".urllib.request.build_opener",return_value=bad):
+            assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")[0] is False
     missing_api=MagicMock()
     missing_api.open.side_effect=urllib.error.HTTPError(
         "http://192.0.2.10:5024/kick-session",404,"Not Found",{},None)
