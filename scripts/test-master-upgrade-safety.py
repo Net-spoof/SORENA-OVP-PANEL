@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 def load(name):
