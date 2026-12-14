@@ -296,3 +296,32 @@ for count,rejected in ((11,0),(12,1)):
     else:
         raise AssertionError("unsafe legacy status accepted")
 print("LEGACY_OPENVPN_CHURN_RETRY_REGRESSION=PASS")
+
+
+# Managed menu dispatch: use the exact release channel and safe upgrader,
+# never the old checkout repair or a recursively acquired upgrade lock.
+menu=(ROOT/"ovp-panel").read_text()
+managed=menu.split("# BEGIN MANAGED MENU UPDATE\n",1)[1].split("# END MANAGED MENU UPDATE",1)[0]
+assert 'branch=perf/pg-accounting-scale' in managed
+assert 'git ls-remote --exit-code' in managed
+assert 'd["status"]=="ahead"' in managed and 'd["merge_base_commit"]["sha"]==sys.argv[2]' in managed
+assert 'flock' not in managed
+assert managed.index('MANAGED_UPDATE_NO_NEW_SOURCE') < managed.index('bash "$work/upgrade.sh" --apply "$latest"')
+assert 'SURENA_WG_PROBE=/etc/irangate/update-wg-probe' in managed
+assert 'managed_update_panel apply\n        return $?' in menu
+assert '--check-update)' in menu
+with tempfile.TemporaryDirectory() as tmp:
+    import subprocess
+    root=Path(tmp)
+    current="a"*40
+    adopted="b"*40
+    (root/"CURRENT").write_text(current+"\n")
+    (root/"MENU_BASELINE").write_text(current+" "+adopted+"\n")
+    (root/"MENU_BASELINE").chmod(0o600)
+    fixture=managed.replace("/opt/surena-releases/CURRENT",str(root/"CURRENT")).replace("/opt/surena-releases/MENU_BASELINE",str(root/"MENU_BASELINE"))
+    fixture=fixture.replace('== 0:600','== "$(id -u):600"').replace('== 0 ]]','== "$(id -u)" ]]')
+    stub="git() { printf '%s\\t%s\\n' '"+adopted+"' refs/heads/perf/pg-accounting-scale; }\n"
+    result=subprocess.run(["bash","-c",stub+fixture+"\nmanaged_update_panel apply"],check=True,capture_output=True,text=True)
+    assert "MANAGED_UPDATE_NO_NEW_SOURCE" in result.stdout
+    assert (root/"CURRENT").read_text()==current+"\n"
+print("MANAGED_MENU_UPDATE_NOOP_REGRESSION=PASS")
