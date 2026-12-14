@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit maintenance activation. Restarts only changed, verified idle listeners."""
+"""Safely activate final accounting, deferring until every changed listener is idle."""
 import argparse
 import grp
 import json
@@ -87,14 +87,14 @@ def require_idle(port):
     try:
         with socket.create_connection(("127.0.0.1",port),timeout=5) as conn:
             conn.settimeout(5)
-            conn.sendall(b"status 3\\n")
+            conn.sendall(b"status 3\n")
             data=b""
             while len(data)<4*1024*1024:
                 chunk=conn.recv(65536)
                 if not chunk:
                     break
                 data+=chunk
-                if b"\\nEND\\r\\n" in data or b"\\nEND\\n" in data:
+                if b"\nEND\r\n" in data or b"\nEND\n" in data:
                     break
     except (OSError, TimeoutError) as exc:
         raise NotIdle(f"Management port {port}: status unavailable; activation deferred") from exc
@@ -102,7 +102,7 @@ def require_idle(port):
     response=data.decode("utf-8",errors="replace")
     if not verified_idle_response(response):
         rows=response.splitlines()
-        reason="active sessions" if any(row.startswith("CLIENT_LIST\\t") for row in rows) else "unverified management status"
+        reason="active sessions" if any(row.startswith("CLIENT_LIST\t") for row in rows) else "unverified management status"
         raise NotIdle(f"Management port {port}: {reason}; activation deferred")
 
 

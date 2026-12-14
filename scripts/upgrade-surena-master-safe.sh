@@ -481,7 +481,7 @@ on_exit() {
     else
         safe_to_resume=1
     fi
-    if (( OPENVPN_V7_TIMER_WAS_ACTIVE && safe_to_resume )); then
+    if (( OPENVPN_V7_TIMER_WAS_ACTIVE && safe_to_resume && DONE != 1 )); then
         systemctl start irangate-openvpn-final-accounting-activate.timer ||
             log "Could not resume the previously active OpenVPN V7 activation timer" >&2
     fi
@@ -829,7 +829,7 @@ DONE=1
 log "SUCCESS: SURENA Master code updated to $REV"
 log "Rollback data retained: $BACK"
 log "Existing quotas and usage were NOT reset."
-log "Inactive traffic timers were intentionally NOT auto-enabled; reconcile accounting first."
+log "Previously inactive PostgreSQL usage timers remain disabled; V7 activation uses its own idle-safe timer."
 OPENVPN_V7_SPOOL=/var/lib/surena-openvpn-accounting
 OPENVPN_V7_PENDING="$OPENVPN_V7_SPOOL/activation-pending"
 OPENVPN_V7_TIMER=irangate-openvpn-final-accounting-activate.timer
@@ -846,16 +846,18 @@ else
     done
     [[ -f /usr/local/bin/irangate-openvpn-accounting-hook.py && ! -L /usr/local/bin/irangate-openvpn-accounting-hook.py ]] || v7_ready=0
     if (( v7_ready )); then
-        install -d -o root -g root -m 0750 "$OPENVPN_V7_SPOOL"
-        if [[ -L "$OPENVPN_V7_PENDING" || -d "$OPENVPN_V7_PENDING" ]]; then
+        if ! install -d -o root -g root -m 0750 "$OPENVPN_V7_SPOOL"; then
+            log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: cannot prepare accounting state directory" >&2
+        elif [[ -L "$OPENVPN_V7_PENDING" || -d "$OPENVPN_V7_PENDING" ]]; then
             log "OPENVPN_V7_AUTO_ACTIVATION_BLOCKED: unsafe pending marker path; inspect manually" >&2
         else
+            marker_ready=1
             if [[ ! -e "$OPENVPN_V7_PENDING" ]]; then
-                install -m 0600 /dev/null "$OPENVPN_V7_PENDING"
+                install -m 0600 /dev/null "$OPENVPN_V7_PENDING" || marker_ready=0
             else
-                chmod 0600 "$OPENVPN_V7_PENDING"
+                chmod 0600 "$OPENVPN_V7_PENDING" || marker_ready=0
             fi
-            if systemctl daemon-reload && systemctl enable --now "$OPENVPN_V7_TIMER"; then
+            if (( marker_ready )) && systemctl daemon-reload && systemctl enable --now "$OPENVPN_V7_TIMER"; then
                 systemctl start "$OPENVPN_V7_SERVICE" ||
                     log "OPENVPN_V7_AUTO_ACTIVATION_ATTEMPT_FAILED: timer will retry; inspect journal"
                 if [[ -f "$OPENVPN_V7_SPOOL/enabled" && ! -L "$OPENVPN_V7_SPOOL/enabled" ]]; then
@@ -867,6 +869,9 @@ else
                 fi
             else
                 log "OPENVPN_V7_AUTO_ACTIVATION_SCHEDULING_FAILED: pending marker retained; systemd timer could not be enabled" >&2
+                if (( OPENVPN_V7_TIMER_WAS_ACTIVE )); then
+                    systemctl start "$OPENVPN_V7_TIMER" >/dev/null 2>&1 || true
+                fi
             fi
         fi
     else

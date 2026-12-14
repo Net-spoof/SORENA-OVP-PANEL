@@ -226,9 +226,9 @@ class FakeManagement:
         payload=self.payload
         self.payload=b""
         return payload
-with patch.object(v7.socket,"create_connection",return_value=FakeManagement(empty)):
+with patch.object(v7.socket,"create_connection",return_value=FakeManagement(empty.encode())):
     v7.require_idle(7505)
-for response in (empty.replace("END\\n","CLIENT_LIST\\talice\\t192.0.2.1:1234\\nEND\\n"), "ENTER PASSWORD:\\n"):
+for response in (empty.replace("END\n","CLIENT_LIST\talice\t192.0.2.1:1234\nEND\n"), "ENTER PASSWORD:\n"):
     with patch.object(v7.socket,"create_connection",return_value=FakeManagement(response.encode())):
         try:
             v7.require_idle(7505)
@@ -236,6 +236,13 @@ for response in (empty.replace("END\\n","CLIENT_LIST\\talice\\t192.0.2.1:1234\\n
             pass
         else:
             raise AssertionError("active or unverifiable listener accepted as idle")
+with patch.object(v7.socket,"create_connection",side_effect=OSError("management unavailable")):
+    try:
+        v7.require_idle(7505)
+    except v7.NotIdle:
+        pass
+    else:
+        raise AssertionError("unavailable management socket accepted as idle")
 print("OPENVPN_V7_IDLE_DEFER_AND_IDEMPOTENCE_REGRESSION=PASS")
 
 
