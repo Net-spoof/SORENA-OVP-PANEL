@@ -287,6 +287,8 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Host             string    `json:"host"`
+		Port             *int      `json:"port,omitempty"`
+		ConfirmPortChange bool     `json:"confirm_port_change,omitempty"`
 		DNS              *[]string `json:"dns,omitempty"`
 		MTU              *int      `json:"mtu,omitempty"`
 		Address          *string   `json:"address,omitempty"`

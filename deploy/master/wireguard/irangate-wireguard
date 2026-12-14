@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import stat
+import socket
 import sys
 import tempfile
 import time
@@ -216,10 +217,33 @@ def public_locations(root):
     return rows
 
 
+def check_udp_port_available(port):
+    # Listening-only ss misses connected UDP sockets. Test real wildcard
+    # binds in both families, without reuse flags, before any mutation.
+    if run("ss", "-H", "-uan", "sport", "=", ":" + str(port)).stdout.strip():
+        raise SettingsError("UDP port already occupied")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ipv4:
+            ipv4.bind(("0.0.0.0", port))
+            if socket.has_ipv6:
+                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as ipv6:
+                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    ipv6.bind(("::", port))
+    except OSError:
+        raise SettingsError("UDP port already occupied or unavailable") from None
+
+
+def check_legacy_port_reservation(port):
+    for path in LEGACY_WG_CONFIG_DIR.glob("*.conf"):
+        for line in path.read_text().splitlines():
+            key, sep, value = line.split("#", 1)[0].partition("=")
+            if sep and key.strip().lower() == "listenport" and int(value.strip()) == port:
+                raise SettingsError("UDP port reserved by legacy WireGuard config")
+
+
 def check_initial_setup(port, address):
     # All checks are read-only and precede key generation/state writes.
-    if run("ss", "-H", "-lun", "sport", "=", ":" + str(port)).stdout.strip():
-        raise SettingsError("WireGuard UDP port already in use")
+    check_udp_port_available(port)
     if run("ip", "link", "show", "dev", IFACE, check=False).returncode == 0:
         raise SettingsError("Managed interface name already exists")
     check_openvpn_reservations(port, address)
@@ -894,6 +918,60 @@ def accounting_recovered(state):
     print("WIREGUARD_ACCOUNTING_RECOVERED")
 
 
+def listener_accept_rule(port, enabled):
+    base = ("iptables", "-w", "5", "-t", "filter")
+    rule = ("-p", "udp", "--dport", str(port), "-j", "ACCEPT")
+    exists = run(*base, "-C", "INPUT", *rule, check=False).returncode == 0
+    if enabled and not exists:
+        run(*base, "-I", "INPUT", "1", *rule)
+    elif not enabled and exists:
+        run(*base, "-D", "INPUT", *rule)
+    return exists
+
+
+def change_primary_port(state, updated, running):
+    old_port, new_port = state["port"], updated["port"]
+    # Do not recreate the interface: kernel peer state, keys and byte
+    # counters remain intact. Routing uses the stable wireguard-master
+    # tag and interface, rather than the public UDP endpoint.
+    if not running:
+        save(updated)
+        return updated
+    if not accounting_service_wants_runtime() or ACCOUNTING_SUSPENDED.exists():
+        raise SettingsError("WireGuard accounting must be healthy before changing its port")
+    database_eligibility()
+    def actual_port():
+        return int(run("wg", "show", IFACE, "listen-port").stdout.strip())
+    if actual_port() != old_port:
+        raise SettingsError("Runtime port differs from saved port; reconcile before changing settings")
+    new_rule_existed = None
+    old_rule_removed = False
+    try:
+        new_rule_existed = listener_accept_rule(new_port, True)
+        run("wg", "set", IFACE, "listen-port", str(new_port))
+        if actual_port() != new_port:
+            raise RuntimeError("WireGuard did not apply new port")
+        old_rule_removed = listener_accept_rule(old_port, False)
+        save(updated)
+        return updated
+    except Exception:
+        try:
+            if old_rule_removed:
+                listener_accept_rule(old_port, True)
+            if actual_port() != old_port:
+                # Restore ingress before restoring the old listener.
+                listener_accept_rule(old_port, True)
+                run("wg", "set", IFACE, "listen-port", str(old_port))
+            if actual_port() != old_port:
+                raise RuntimeError("Previous WireGuard port not restored")
+            if new_rule_existed is False:
+                listener_accept_rule(new_port, False)
+            save(state)
+        except Exception:
+            raise SettingsError("Port change failed and rollback needs administrator attention; check WireGuard service") from None
+        raise SettingsError("Port change failed; previous WireGuard port restored") from None
+
+
 def update_settings(state, request):
     if not isinstance(request, dict):
         raise SettingsError("Invalid settings request")
@@ -905,8 +983,25 @@ def update_settings(state, request):
     mtu = validate_mtu(request.get("mtu", state.get("mtu", DEFAULT_MTU)))
     address = validate_address(request.get("address", str(server_address(state))))
     changed = address != server_address(state)
+    port = request.get("port", state["port"])
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise SettingsError("Invalid UDP port")
+    port_changed = port != state["port"]
     assignments = {}
     running = bool(iface_identity())
+    if port_changed:
+        if changed:
+            raise SettingsError("Save the port and address changes separately")
+        if state["peers"] and request.get("confirm_port_change") is not True:
+            raise SettingsError("Confirm the port change; clients need updated profiles")
+        check_openvpn_reservations(port, address)
+        check_legacy_port_reservation(port)
+        if any(x["port"] == port for x in state.get("locations", {}).values() if not x.get("retired", False)):
+            raise SettingsError("UDP port already allocated to a WireGuard location")
+        check_udp_port_available(port)
+        updated = copy.deepcopy(state)
+        updated.update(host=host, dns=dns, mtu=mtu, address=str(address), port=port)
+        return change_primary_port(state, updated, running)
     if changed:
         check_openvpn_reservations(state["port"],address)
         if any(address.network.overlaps(server_address(x).network) for x in state.get("locations", {}).values() if not x.get("retired", False)):

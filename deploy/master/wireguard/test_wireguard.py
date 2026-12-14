@@ -290,3 +290,58 @@ with tempfile.TemporaryDirectory() as d:
         invoke("setup")
         assert json.loads(wg.STATE.read_text())["address"] == wg.DEFAULT_ADDRESS
 print("WIREGUARD_INITIAL_CUSTOM_ADDRESS_REGRESSION=PASS")
+
+# Port-only edit preserves kernel interface, all peer credentials/counters,
+# additional locations, and the original binding on failure.
+with tempfile.TemporaryDirectory() as d:
+    from types import SimpleNamespace
+    root = Path(d)
+    old = dict(host="vpn.example.com", port=49503, address="10.79.0.1/16",
+               private="server-secret", public="server-public", peers={"alice":dict(id="a"*32,
+               private="client-secret", public="client-public", ip="10.79.0.2",
+               rx=123, tx=456, raw_rx=12, raw_tx=34, interface="boot:123")},
+               locations={"other":dict(port=49505)})
+    kernel = {"port":49503, "rules":{49503}, "fail":False}
+    def fake_run(*args, **kwargs):
+        if args[:2]==("wg","show"):
+            return SimpleNamespace(stdout=str(kernel["port"]))
+        if args[:2]==("wg","set"):
+            target=int(args[-1])
+            if kernel["fail"] and target==49504:
+                raise RuntimeError("simulated bind race")
+            kernel["port"]=target
+            return SimpleNamespace(stdout="")
+        if args[0]=="iptables":
+            port=int(args[args.index("--dport")+1])
+            if "-C" in args:
+                return SimpleNamespace(returncode=0 if port in kernel["rules"] else 1)
+            if "-I" in args: kernel["rules"].add(port)
+            if "-D" in args: kernel["rules"].remove(port)
+            return SimpleNamespace(returncode=0)
+        raise AssertionError(args)
+    with patch.object(wg,"STATE",root/"state.json"), patch.object(wg,"ACCOUNTING_SUSPENDED",root/"suspended"), patch.object(wg,"iface_identity",return_value="boot:123"), patch.object(wg,"accounting_service_wants_runtime",return_value=True), patch.object(wg,"database_eligibility"), patch.object(wg,"check_openvpn_reservations"), patch.object(wg,"check_legacy_port_reservation"), patch.object(wg,"check_udp_port_available") as availability, patch.object(wg,"run",side_effect=fake_run), patch.object(wg,"stop_interface") as stop, patch.object(wg,"start") as start:
+        wg.save(old)
+        for request in (dict(port=49504),dict(port=49505,confirm_port_change=True),dict(port=0),dict(port=True),dict(port=49504,address="10.80.0.1/16",confirm_port_change=True)):
+            try: wg.update_settings(old,request)
+            except wg.SettingsError: pass
+            else: raise AssertionError("invalid or unconfirmed port change accepted")
+        availability.side_effect=wg.SettingsError("occupied")
+        try: wg.update_settings(old,dict(port=49504,confirm_port_change=True))
+        except wg.SettingsError: pass
+        else: raise AssertionError("occupied port accepted")
+        availability.side_effect=None
+        kernel["fail"]=True
+        try: wg.update_settings(old,dict(port=49504,confirm_port_change=True))
+        except wg.SettingsError as e: assert "restored" in str(e)
+        else: raise AssertionError("bind failure accepted")
+        assert kernel["port"]==49503 and kernel["rules"]=={49503}
+        assert json.loads(wg.STATE.read_text())==old
+        kernel["fail"]=False
+        updated=wg.update_settings(old,dict(port=49504,confirm_port_change=True))
+        assert kernel["port"]==49504 and kernel["rules"]=={49504}
+        assert updated["peers"]==old["peers"] and updated["locations"]==old["locations"]
+        assert updated["private"]==old["private"] and updated["public"]==old["public"]
+        assert json.loads(wg.STATE.read_text())["port"]==49504
+        stop.assert_not_called()
+        start.assert_not_called()
+print("WIREGUARD_PRIMARY_PORT_MIGRATION_REGRESSION=PASS")
