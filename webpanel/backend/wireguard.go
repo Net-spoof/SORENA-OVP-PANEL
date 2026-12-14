@@ -286,13 +286,13 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Host             string    `json:"host"`
-		Port             *int      `json:"port,omitempty"`
-		ConfirmPortChange bool     `json:"confirm_port_change,omitempty"`
-		DNS              *[]string `json:"dns,omitempty"`
-		MTU              *int      `json:"mtu,omitempty"`
-		Address          *string   `json:"address,omitempty"`
-		ConfirmReaddress bool      `json:"confirm_readdress,omitempty"`
+		Host              string    `json:"host"`
+		Port              *int      `json:"port,omitempty"`
+		ConfirmPortChange bool      `json:"confirm_port_change,omitempty"`
+		DNS               *[]string `json:"dns,omitempty"`
+		MTU               *int      `json:"mtu,omitempty"`
+		Address           *string   `json:"address,omitempty"`
+		ConfirmReaddress  bool      `json:"confirm_readdress,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.Host) == "" {
 		sendError(w, "Invalid WireGuard settings", http.StatusBadRequest)
