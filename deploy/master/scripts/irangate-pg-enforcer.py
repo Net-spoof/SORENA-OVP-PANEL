@@ -14,6 +14,7 @@ import re
 import csv
 import ipaddress
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -701,10 +702,53 @@ class LazyPanelClients:
     def loaded(self):
         return self._clients is not None
 
-    def get(self, name, default=None):
+    def snapshot(self):
         if self._clients is None:
             self._clients = self._loader()
-        return self._clients.get(name, default)
+        return self._clients
+
+    def get(self, name, default=None):
+        return self.snapshot().get(name, default)
+
+
+def confirmed_orphan(name, api_clients, directory):
+    """Require two inventories before a quota block of a PG-only account.
+
+    Missing, empty, incomplete or ambiguous inventories never authorize
+    deletion, unblocking, or blocking a current canonical account.
+    """
+    if not isinstance(name, str) or name in (".", "..", "ca", "server") or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name):
+        return False
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return False
+        names = set()
+        for entry in directory.iterdir():
+            if entry.suffix.lower() != ".json":
+                continue
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                return False
+            names.add(entry.stem)
+        if not names or not names.issubset(api_clients):
+            return False
+        key = name.casefold()
+        return not any(x.casefold() == key for x in names.union(api_clients))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def guard_quota_block(name, limit_bytes, expiry, reason, panel_clients, directory=None):
+    allowed, why = guard_metadata(name, limit_bytes, expiry, panel_clients)
+    if allowed:
+        return guard_usage(name, limit_bytes, panel_clients) if reason == "traffic_limit" else (True, "OK")
+    if why != "ABSENT_FROM_CANONICAL_API" or reason not in ("expired", "traffic_limit"):
+        return False, why
+    api = panel_clients.snapshot() if isinstance(panel_clients, LazyPanelClients) else panel_clients
+    if directory is None:
+        directory = Path(safe_web_env().get("IRANGATE_DATA_DIR") or "/opt/irangate") / "database/clients"
+    if confirmed_orphan(name, api, directory):
+        return True, "CONFIRMED_PG_ONLY_QUOTA_BLOCK"
+    return False, "ORPHAN_INVENTORY_UNVERIFIED"
 
 
 def guard_enforcer_self_test():
@@ -761,6 +805,27 @@ def guard_enforcer_self_test():
                                  catalog) == []
     assert backend_retry_targets({}, catalog) == []
     assert backend_retry_targets({"wireguard": {"ok": False}}, catalog) == [("wireguard", None)]
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        inventory = {"active": {"traffic_limit_bytes": 100, "expires_at": now.isoformat()}}
+        assert not confirmed_orphan("old", inventory, directory)
+        (directory/"active.json").write_text("{}")
+        assert guard_quota_block("old", 100, now, "expired", inventory, directory) == (True, "CONFIRMED_PG_ONLY_QUOTA_BLOCK")
+        assert guard_quota_block("old", 100, now, "traffic_limit", inventory, directory)[0]
+        assert not guard_quota_block("old", 100, now, "manual", inventory, directory)[0]
+        assert not guard_metadata("old", 100, now, inventory)[0]  # never auto-unblock
+        assert not confirmed_orphan("ACTIVE", inventory, directory)
+        assert not confirmed_orphan(".", inventory, directory)
+        (directory/"restored.json").write_text("{}")
+        assert not confirmed_orphan("old", inventory, directory)  # partial API
+        (directory/"restored.json").unlink()
+        (directory/"old.json").write_text("{}")
+        assert not guard_quota_block("old", 100, now, "expired", inventory, directory)[0]
+        (directory/"old.json").unlink()
+        (directory/"linked.json").symlink_to(directory/"active.json")
+        assert not confirmed_orphan("old", inventory, directory)
+    print("CONFIRMED_PG_ONLY_QUOTA_GUARD=PASS")
     assert valid_remote_endpoint("192.0.2.1:443")
     assert valid_remote_endpoint("[2001:db8::1]:443")
     assert not valid_remote_endpoint("192.0.2.1:443\nquit")
@@ -865,7 +930,7 @@ with conn.cursor() as cur:
         SELECT client_name, used_bytes, traffic_limit_bytes, expire_at, is_blocked, reason
         FROM enforcement_candidates
         WHERE reason IS NOT NULL AND NOT is_blocked
-        ORDER BY used_bytes DESC, client_name
+        ORDER BY EXISTS (SELECT 1 FROM active_sessions s WHERE s.client_name=enforcement_candidates.client_name AND s.last_seen>now()-interval '45 seconds') DESC, used_bytes DESC, client_name
     """)
 
     rows = cur.fetchall()
@@ -888,9 +953,7 @@ with conn.cursor() as cur:
                 print("GUARDED_SKIP_BLOCK", name, "MASTER_DISABLED")
                 guarded_skipped += 1
                 continue
-            allowed, why = guard_metadata(name, limitb, expire_at, panel_clients)
-            if allowed and reason == "traffic_limit":
-                allowed, why = guard_usage(name, limitb, panel_clients)
+            allowed, why = guard_quota_block(name, limitb, expire_at, reason, panel_clients)
             # Quota and expiry are hard limits even for clients online now.
             # Guard against stale metadata/API disagreements above instead
             # of allowing connected clients to use expired/over-quota plans.
@@ -899,17 +962,23 @@ with conn.cursor() as cur:
                 guarded_skipped += 1
                 continue
             guarded_eligible_blocks += 1
-            print("GUARDED_ELIGIBLE_BLOCK", name, reason)
+            print("GUARDED_ELIGIBLE_BLOCK", name, reason, why)
 
         if apply_changes and not is_blocked:
             if not lock_current_account(cur,name,limitb,expire_at) or current_quota_reason(cur,name)!=reason:
                 conn.rollback()
                 continue
+            if guarded and why == "CONFIRMED_PG_ONLY_QUOTA_BLOCK":
+                # Recheck disk absence after acquiring the current PG row lock.
+                if guard_quota_block(name, limitb, expire_at, reason, panel_clients) != (True, why):
+                    conn.rollback()
+                    continue
             details = {
                 "used_bytes": int(used or 0),
                 "traffic_limit_bytes": int(limitb or 0),
                 "expire_at": str(expire_at) if expire_at else None,
                 "reason": reason,
+                "guard": why if guarded else "unguarded",
             }
 
             details["block_results"] = block_everywhere(name)
@@ -1063,9 +1132,7 @@ with conn.cursor() as cur:
             continue
         ok, why = guard_quota_unblock(block_reason, qb_reason)
         if guarded and ok:
-            ok, why = guard_metadata(name, limitb, expiry, panel_clients)
-        if guarded and ok and current_reason == "traffic_limit":
-            ok, why = guard_usage(name, limitb, panel_clients)
+            ok, why = guard_quota_block(name, limitb, expiry, current_reason, panel_clients)
         if guarded and not ok:
             print("RETRY_BLOCK_SKIP", name, why)
             continue
@@ -1075,6 +1142,9 @@ with conn.cursor() as cur:
         print("RETRY_BLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
             if not lock_current_account(cur,name,limitb,expiry) or current_quota_reason(cur,name) is None:
+                conn.rollback()
+                continue
+            if guarded and not guard_quota_block(name, limitb, expiry, current_reason, panel_clients)[0]:
                 conn.rollback()
                 continue
             new_results, attempts = redo_failed_backends(name, "block", prior, configured_nodes)
