@@ -142,8 +142,14 @@ run_wg_probe() {
     local phase="$1"
     (( WG_EXPECTED )) || return 0
     if [[ -z "$WG_PROBE" ]]; then
-        # No mandatory synthetic client on explicitly local-only staging.
-        # This is not evidence of end-to-end production readiness.
+        # Operator-approved recovery mode allows updates without a separate
+        # external VPS probe. Local DB, accounting, kernel-interface and panel
+        # health gates remain mandatory before the release is published.
+        if [[ "${SURENA_ALLOW_LOCAL_WG_RECOVERY:-}" == 1 ]]; then
+            log "WG_EXTERNAL_CLIENT_PROBE_SKIPPED phase=$phase; local runtime health remains mandatory"
+            return 0
+        fi
+        # Preserve the explicit local-only staging path for isolated installs.
         [[ -z "$PANEL_DOMAIN" && "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || return 1
         log "WG_CLIENT_PROBE_NOT_RUN phase=$phase (local-only staging)"
         return 0
