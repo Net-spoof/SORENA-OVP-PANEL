@@ -351,7 +351,15 @@ assert 'git ls-remote --exit-code' in managed
 assert 'd["status"]=="ahead"' in managed and 'd["merge_base_commit"]["sha"]==sys.argv[2]' in managed
 assert 'flock' not in managed
 assert managed.index('MANAGED_UPDATE_NO_NEW_SOURCE') < managed.index('bash "$work/upgrade.sh" --apply "$latest"')
-assert 'SURENA_WG_PROBE=/etc/irangate/update-wg-probe' in managed
+# Managed WireGuard prefers a secured external probe, but supports the
+# explicit local-recovery path when no probe is installed. The safe updater
+# retains its mandatory local runtime gates in either case.
+assert 'unset SURENA_WG_PROBE SURENA_ALLOW_LOCAL_WG_RECOVERY' in managed
+assert 'probe=/etc/irangate/update-wg-probe' in managed
+assert 'if [[ -e "$probe" || -L "$probe" ]]' in managed
+assert 'export SURENA_WG_PROBE="$probe"' in managed
+assert 'export SURENA_ALLOW_LOCAL_WG_RECOVERY=1' in managed
+assert 'Configured WireGuard external-client probe is unsafe or not executable' in managed
 assert 'managed_update_panel apply\n        return $?' in menu
 assert '--check-update)' in menu
 with tempfile.TemporaryDirectory() as tmp:
