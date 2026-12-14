@@ -3727,12 +3727,20 @@ PY_COMPARE
     fi
     grep -q WIREGUARD_TOOL /usr/local/bin/irangate-pg-usage-tick.py ||
         { echo "Legacy accounting migration required; do not use the old in-place updater." >&2; return 1; }
-    # The safe updater validates this executable and runs a real probe before
-    # and after touching managed WireGuard. No synthetic success or bypass.
+    # Prefer a secured external client probe when one is installed. If absent,
+    # permit local recovery only: the safe updater still requires healthy DB,
+    # accounting timer, every configured kernel interface, and panel health.
+    unset SURENA_WG_PROBE SURENA_ALLOW_LOCAL_WG_RECOVERY
     if [[ -e /etc/irangate/wireguard-master.json || -L /etc/irangate/wireguard-master.json ]]; then
-        export SURENA_WG_PROBE=/etc/irangate/update-wg-probe
-        [[ -f "$SURENA_WG_PROBE" && ! -L "$SURENA_WG_PROBE" && -x "$SURENA_WG_PROBE" ]] ||
-            { echo "Managed WireGuard external-client probe required at $SURENA_WG_PROBE. No code changed." >&2; return 1; }
+        probe=/etc/irangate/update-wg-probe
+        if [[ -e "$probe" || -L "$probe" ]]; then
+            [[ -f "$probe" && ! -L "$probe" && -x "$probe" ]] ||
+                { echo "Configured WireGuard external-client probe is unsafe or not executable: $probe. No code changed." >&2; return 1; }
+            export SURENA_WG_PROBE="$probe"
+        else
+            export SURENA_ALLOW_LOCAL_WG_RECOVERY=1
+            echo "External WireGuard probe not installed; proceeding with mandatory local health checks and post-upgrade WireGuard recovery."
+        fi
     fi
     read -r -p "Apply this exact revision in a maintenance window? [y/N]: " answer
     [[ "$answer" == y || "$answer" == Y ]] || { echo "Update cancelled."; return 0; }
