@@ -308,10 +308,6 @@ def node_kick_exact(source_id,name,remote,vip):
             return True,"node targeted session termination acknowledged"
         return False,"node rejected targeted session termination"
     except urllib.error.HTTPError as exc:
-        try:
-            exc.read(8192)
-        except OSError:
-            pass
         if exc.code == 404:
             return False,"node_control_endpoint_missing; update node control agent"
         if exc.code in (401,403):
