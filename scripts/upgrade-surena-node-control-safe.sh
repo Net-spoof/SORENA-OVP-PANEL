@@ -39,4 +39,35 @@ install -m 755 "$WORK/node_control_server.py" "$TARGET" || { rollback; exit 1; }
 if ! systemctl restart "$UNIT"; then rollback; exit 1; fi
 sleep 2
 if ! systemctl is-active --quiet "$UNIT"; then rollback; exit 1; fi
+if ! python3 - <<'PY'
+from pathlib import Path
+import json
+import shlex
+import urllib.request
+env={}
+for line in Path("/etc/irangate-node-agent.env").read_text().splitlines():
+    line=line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    key,value=line.split("=",1)
+    parts=shlex.split(value,comments=False,posix=True)
+    env[key.strip()]=parts[0] if parts else ""
+token=env.get("NODE_TOKEN","")
+if not token:
+    raise SystemExit("NODE_TOKEN missing")
+request=urllib.request.Request(
+    "http://127.0.0.1:5024/health",
+    headers={"Authorization":"Bearer "+token},
+)
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(request,timeout=5) as response:
+    payload=json.load(response)
+if payload.get("success") is not True or payload.get("status")!="ok":
+    raise SystemExit("Node control health acknowledgement invalid")
+print("NODE_CONTROL_HEALTH=PASS")
+PY
+then
+    rollback
+    exit 1
+fi
 echo "Node control updated to $REV; backup: $BACK"
