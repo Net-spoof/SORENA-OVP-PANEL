@@ -1025,24 +1025,28 @@ def main():
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if action in ("setup", "check-setup"):
-            if len(values) != 2:
-                raise ValueError("Host and UDP port required")
+            if len(values) not in (2, 3):
+                raise ValueError("Host, UDP port and optional private IPv4 address/CIDR required")
             host, port = validate_host(values[0]), int(values[1])
+            requested_address = validate_address(values[2]) if len(values) == 3 else None
             database_eligibility()  # actual DB query before creating any state
             if not 1 <= port <= 65535 or port in (500, 4500):
                 raise ValueError("Invalid or reserved UDP port")
             if STATE.exists():
                 existing = json.loads(STATE.read_text())
                 if existing["host"] == host and existing["port"] == port:
+                    if requested_address is not None and requested_address != server_address(existing):
+                        raise SettingsError("Already configured; use settings for address changes")
                     if action == "check-setup" and not iface_identity():
                         check_initial_setup(port, server_address(existing))
                     return
                 raise ValueError("Already configured; use host command for endpoint changes")
-            check_initial_setup(port,validate_address(DEFAULT_ADDRESS))
+            address = requested_address if requested_address is not None else validate_address(DEFAULT_ADDRESS)
+            check_initial_setup(port, address)
             if action == "check-setup":
                 return
             private, public = keypair()
-            save(dict(host=host, port=port, private=private, public=public, peers={}, address=DEFAULT_ADDRESS, dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
+            save(dict(host=host, port=port, private=private, public=public, peers={}, address=str(address), dns=DEFAULT_DNS, mtu=DEFAULT_MTU))
             return
         if not STATE.exists():
             if action == "status":

@@ -246,3 +246,47 @@ with tempfile.TemporaryDirectory() as d:
         except ValueError: pass
         else: raise AssertionError("ineligible client accepted")
 print("EXISTING_ACCOUNT_WIREGUARD_OPT_IN=PASS")
+
+# Initial setup can select a non-overlapping private subnet without changing
+# the historical default or silently readdressing an existing installation.
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    with patch.object(wg, "STATE", root / "state.json"), patch.object(wg, "LOCK", root / "lock"), \
+         patch.object(wg.os, "geteuid", return_value=0), patch.object(wg, "database_eligibility"), \
+         patch.object(wg, "iface_identity", return_value=None), \
+         patch.object(wg, "check_initial_setup") as check, \
+         patch.object(wg, "keypair", return_value=("private-fixture","public-fixture")) as keys:
+        def invoke(action, *extra):
+            with patch.object(wg.sys, "argv", ["wireguard", action, "vpn.example.com", "49500", *extra]):
+                wg.main()
+        invoke("check-setup", "10.79.0.1/16")
+        assert str(check.call_args.args[1]) == "10.79.0.1/16"
+        assert not wg.STATE.exists()
+        keys.assert_not_called()
+        invoke("setup", "10.79.0.1/16")
+        assert json.loads(wg.STATE.read_text())["address"] == "10.79.0.1/16"
+        before = wg.STATE.read_bytes()
+        invoke("setup", "10.79.0.1/16")
+        invoke("setup")
+        assert wg.STATE.read_bytes() == before
+        keys.assert_called_once()
+        try:
+            invoke("setup", "10.80.0.1/16")
+        except wg.SettingsError:
+            pass
+        else:
+            raise AssertionError("existing address changed during setup")
+        assert wg.STATE.read_bytes() == before
+        wg.STATE.unlink()
+        check.side_effect = wg.SettingsError("overlap")
+        try:
+            invoke("setup", "10.77.0.1/16")
+        except wg.SettingsError:
+            pass
+        else:
+            raise AssertionError("overlapping setup accepted")
+        assert not wg.STATE.exists()
+        check.side_effect = None
+        invoke("setup")
+        assert json.loads(wg.STATE.read_text())["address"] == wg.DEFAULT_ADDRESS
+print("WIREGUARD_INITIAL_CUSTOM_ADDRESS_REGRESSION=PASS")
