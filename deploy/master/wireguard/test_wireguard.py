@@ -350,6 +350,7 @@ print("WIREGUARD_PRIMARY_PORT_MIGRATION_REGRESSION=PASS")
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
     old = dict(host="wg.example.com", port=51820, address="172.25.0.1/16",
+               dns=list(wg.DEFAULT_DNS), mtu=wg.DEFAULT_MTU,
                private="server-secret", public="server-public", peers={"alice":dict(id="a"*32,rx=123,tx=456)})
     with patch.object(wg,"STATE",root/"state.json"), patch.object(wg,"iface_identity",return_value="boot:1"), patch.object(wg,"run") as run, patch.object(wg,"start") as start, patch.object(wg,"stop_interface") as stop:
         wg.save(old)
