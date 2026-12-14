@@ -266,6 +266,10 @@ backup_key=/etc/irangate/backup-encryption.passphrase
 [[ "$(wc -c < "$backup_key")" -ge 16 && "$(wc -c < "$backup_key")" -le 1025 ]] || die "Invalid backup passphrase length"
 exec 9>/run/surena-code-upgrade.lock
 flock -n 9 || die "Concurrent upgrade detected"
+if [[ -n "${SURENA_EXPECTED_CURRENT:-}" ]]; then
+    [[ "$SURENA_EXPECTED_CURRENT" =~ ^[0-9a-f]{40}$ && -f /opt/surena-releases/CURRENT && ! -L /opt/surena-releases/CURRENT && "$(cat /opt/surena-releases/CURRENT)" == "$SURENA_EXPECTED_CURRENT" ]] ||
+        die "Installed release changed since menu confirmation; check updates again"
+fi
 runtime_baseline || die "Configured WireGuard/accounting/database unhealthy; repair and verify before upgrade (no code changed)"
 if (( LEGACY )); then
     (( TICK_TIMER_WAS_ACTIVE )) || die "Legacy accounting timer must be active"

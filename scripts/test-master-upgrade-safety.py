@@ -325,3 +325,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "MANAGED_UPDATE_NO_NEW_SOURCE" in result.stdout
     assert (root/"CURRENT").read_text()==current+"\n"
 print("MANAGED_MENU_UPDATE_NOOP_REGRESSION=PASS")
+
+assert 'SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest"' in managed
+assert s.index('flock -n 9 || die "Concurrent upgrade detected"') < s.index('Installed release changed since menu confirmation') < s.index('CHANGED=1\nif')
+print("MANAGED_UPDATE_RELEASE_LEASE=PASS")
