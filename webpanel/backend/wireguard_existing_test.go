@@ -51,3 +51,18 @@ func TestWireGuardFlagStatusMetadata(t *testing.T) {
 		t.Fatal("flag missing from public status")
 	}
 }
+
+func TestWireGuardDownloadFilename(t *testing.T) {
+	for _, tc := range []struct {
+		name, location, want string
+	}{
+		{"wgwire", "", "wgwire.conf"},
+		{"client_123", "", "client_123.conf"},
+		{"alice-test", "", "alice-test.conf"},
+		{"wgwire", "turkey", "wgwire-turkey.conf"},
+	} {
+		if got := wireGuardDownloadFilename(tc.name, tc.location); got != tc.want {
+			t.Errorf("filename for %q/%q = %q, want %q", tc.name, tc.location, got, tc.want)
+		}
+	}
+}

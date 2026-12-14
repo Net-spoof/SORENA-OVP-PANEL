@@ -403,6 +403,13 @@ func prepareWireGuardClientDelete(name string) error {
 	return exec.CommandContext(ctx, "/usr/local/bin/irangate-pg-usage-tick.py", "--apply").Run()
 }
 
+func wireGuardDownloadFilename(name, location string) string {
+	if location != "" {
+		return name + "-" + location + ".conf"
+	}
+	return name + ".conf"
+}
+
 func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
@@ -419,14 +426,12 @@ func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request
 	}
 	location := mux.Vars(r)["location"]
 	args := []string{"config", name}
-	filename := name + "-wireguard.conf"
 	if location != "" {
 		if !wireGuardLocationSelected(data, location) {
 			http.Error(w, "Location not selected", 403)
 			return
 		}
 		args = append(args, location)
-		filename = name + "-" + location + ".conf"
 	} else if !wireGuardPrimarySelected(data) {
 		http.Error(w, "Primary WireGuard not selected", 403)
 		return
@@ -437,6 +442,6 @@ func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", wireGuardDownloadFilename(name, location)))
 	_, _ = w.Write(out)
 }
