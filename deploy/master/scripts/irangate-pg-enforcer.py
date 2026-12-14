@@ -1188,7 +1188,6 @@ with conn.cursor() as cur:
         WHERE c.is_enabled = true AND c.is_blocked = true AND qb.blocked = true
           AND qb.details ? 'block_results'
         ORDER BY qb.updated_at ASC
-        LIMIT 1000
     """)
     retry_block_rows = cur.fetchall()
     configured_nodes = get_nodes()
@@ -1248,7 +1247,6 @@ with conn.cursor() as cur:
         WHERE c.is_enabled = true AND c.is_blocked = false
           AND qb.blocked = false AND qb.details ? 'unblock_results'
         ORDER BY qb.updated_at ASC
-        LIMIT 1000
     """)
     retry_unblock_rows = cur.fetchall()
     for name, limitb, expiry, current_block_reason, details_raw, current_reason in retry_unblock_rows:

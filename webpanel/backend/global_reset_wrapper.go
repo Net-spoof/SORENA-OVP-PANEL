@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -476,27 +477,49 @@ func unblockRemoteNodes(name string) {
 	}
 }
 
-func callResetNode(node resetNode, path string, name string) {
+func callResetNode(node resetNode, path string, name string) bool {
 	u, err := url.Parse(node.AgentURL)
-	if err != nil || u.Hostname() == "" {
-		return
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || node.Token == "" {
+		log.Printf("node enforcement configuration invalid: %s", node.ID)
+		return false
+	}
+	if path != "/block-client" && path != "/unblock-client" {
+		return false
 	}
 
-	target := u.Scheme + "://" + u.Hostname() + ":5024" + path + "?name=" + url.QueryEscape(name)
-
+	target := u.Scheme + "://" + net.JoinHostPort(u.Hostname(), "5024") + path + "?name=" + url.QueryEscape(name)
 	req, err := http.NewRequest("GET", target, nil)
 	if err != nil {
-		return
+		return false
 	}
-
 	req.Header.Set("Authorization", "Bearer "+node.Token)
-
-	client := &http.Client{Timeout: 4 * time.Second}
+	client := &http.Client{
+		Timeout: 4 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("node reset call failed %s %s: %v", node.ID, path, err)
-		return
+		log.Printf("node enforcement call failed %s %s: %v", node.ID, path, err)
+		return false
 	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil || len(body) > 8192 || resp.StatusCode < 200 || resp.StatusCode >= 300 || validateNodeBlockAck(body, name) != nil {
+		log.Printf("node enforcement acknowledgement failed %s %s HTTP %d", node.ID, path, resp.StatusCode)
+		return false
+	}
+	return true
+}
 
-	_ = resp.Body.Close()
+func validateNodeBlockAck(body []byte, name string) error {
+	var ack struct {
+		Success bool   `json:"success"`
+		Name    string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &ack); err != nil || !ack.Success || ack.Name != name {
+		return fmt.Errorf("missing or mismatched block acknowledgement")
+	}
+	return nil
 }

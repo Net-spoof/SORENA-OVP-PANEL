@@ -567,3 +567,79 @@ change_guard("UPDATE public.clients SET is_blocked=true WHERE client_name='upgra
 change_guard("DELETE FROM public.quota_blocks WHERE client_name='upgrade-guard-fixture'")
 assert 'existing quota block missing' in data_guard.compare(baseline,read_guard())
 print("POSTGRES_UPGRADE_DATA_CONTINUITY=PASS")
+
+# Run the actual orphan quota and retry transaction on the disposable
+# PostgreSQL database. All runtime/VPN calls are replaced by test doubles.
+# Existing fixture accounts are disabled only after the other scale tests.
+with tempfile.TemporaryDirectory() as orphan_tmp:
+    root = Path(orphan_tmp)
+    directory = root/"database/clients"
+    directory.mkdir(parents=True)
+    (directory/"qa-present.json").write_text("{}")
+    (directory/"qa-orphan-canonical.json").write_text("{}")
+    (root/"db.env").write_text("IRANGATE_DB_DSN="+dsn+"\n")
+    (root/"web.env").write_text("IRANGATE_DATA_DIR="+str(root)+"\n")
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        cur.execute("UPDATE clients SET is_enabled=false,is_blocked=true")
+        cur.execute("""INSERT INTO clients(client_name,is_enabled,is_blocked,traffic_limit_bytes,expire_at,max_connections)
+            VALUES ('qa-orphan-expired',true,false,0,now()-interval '1 day',1),
+                   ('qa-orphan-over',true,false,100,NULL,1),
+                   ('qa-orphan-valid',true,false,1000,NULL,1),
+                   ('qa-orphan-canonical',true,false,0,now()-interval '1 day',1)""")
+        cur.execute("""INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes)
+            VALUES ('qa-orphan-expired',11,12,23),('qa-orphan-over',50,51,101),
+                   ('qa-orphan-valid',50,51,101),('qa-orphan-canonical',0,0,0)""")
+        cur.execute("""INSERT INTO active_sessions(source_id,client_name,session_fingerprint,last_seen)
+            VALUES ('qa-node','qa-orphan-expired','qa-session',now())""")
+    api = {"qa-present":{"traffic_limit_bytes":0}}
+    (root/"api.json").write_text(json.dumps(api))
+    fixture_code = (SCRIPTS/"irangate-pg-enforcer.py").read_text().replace("/opt/irangate",str(root)).replace("/etc/irangate-db.env",str(root/"db.env")).replace("/etc/irangate/webpanel.env",str(root/"web.env")).replace("/etc/openvpn/blocked-clients",str(root/"blocked"))
+    injection = r'''
+def load_live_panel_clients():
+    return json.loads((ENV.parent/"api.json").read_text())
+def get_nodes():
+    return [{"id":"qa-node","agent_url":"http://192.0.2.1:8091"}]
+def block_everywhere(name):
+    assert name in ("qa-orphan-expired","qa-orphan-over"), name
+    print("FIXTURE_BLOCK",name)
+    return {"local":True,"ikev2":{"ok":True},"wireguard":{"ok":True},
+            "nodes":[{"node":"qa-node","ok":name!="qa-orphan-expired",
+                      "transport":node_transport_identity(get_nodes()[0])}]}
+def call_node(node,path,name):
+    assert node["id"]=="qa-node" and path=="/block-client" and name=="qa-orphan-expired"
+    print("FIXTURE_RETRY",name)
+    return True,"ok"
+def unblock_everywhere(name):
+    raise AssertionError("Unexpected unblock "+name)
+'''
+    anchor = "ap = argparse.ArgumentParser()"
+    assert fixture_code.count(anchor)==1
+    fixture = root/"orphan-enforcer.py"
+    fixture.write_text(fixture_code.replace(anchor,injection+"\n"+anchor))
+    def orphan_run():
+        r = subprocess.run([sys.executable,str(fixture),"--guarded-apply"],capture_output=True,text=True,timeout=60)
+        assert r.returncode==0,r.stdout+"\n"+r.stderr
+        return r.stdout
+    def orphan_state():
+        return query("""SELECT c.client_name,c.is_blocked,t.total_bytes
+             FROM clients c JOIN traffic_totals t USING(client_name)
+             WHERE c.client_name LIKE 'qa-orphan-%' ORDER BY c.client_name""")
+    before = orphan_state()
+    out = orphan_run()
+    assert "ORPHAN_INVENTORY_UNVERIFIED" in out and "FIXTURE_BLOCK" not in out
+    assert orphan_state()==before
+    # The canonical user's metadata disagrees with PG, so it remains
+    # protected even when the API inventory becomes complete.
+    api["qa-orphan-canonical"]={"traffic_limit_bytes":0,"expires_at":"2030-01-01T00:00:00Z"}
+    (root/"api.json").write_text(json.dumps(api))
+    out = orphan_run()
+    assert out.count("FIXTURE_BLOCK")==2 and "FIXTURE_RETRY qa-orphan-expired" in out,out
+    assert orphan_state()==[("qa-orphan-canonical",False,0),("qa-orphan-expired",True,23),("qa-orphan-over",True,101),("qa-orphan-valid",False,101)]
+    assert query("SELECT details->'block_results'->'nodes'->0->>'ok' FROM quota_blocks WHERE client_name='qa-orphan-expired'")==[("true",)]
+    out = orphan_run()
+    assert "FIXTURE_BLOCK" not in out and "FIXTURE_RETRY" not in out,out
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        cur.execute("UPDATE clients SET expire_at=NULL,traffic_limit_bytes=1000 WHERE client_name IN ('qa-orphan-expired','qa-orphan-over')")
+    out = orphan_run()
+    assert "GUARDED_SKIP_UNBLOCK" in out and orphan_state()==[("qa-orphan-canonical",False,0),("qa-orphan-expired",True,23),("qa-orphan-over",True,101),("qa-orphan-valid",False,101)]
+    print("PG_ONLY_QUOTA_BLOCK_RETRY_HISTORY_AND_UNBLOCK_FENCE=PASS")
