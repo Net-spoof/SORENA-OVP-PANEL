@@ -68,6 +68,7 @@ on:
       - 'scripts/repair-local-web-access.py'
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
+      - 'scripts/test-master-node-shared-limits.py'
       - 'scripts/check-node-uuid-upgrade-lab.py'
       - 'scripts/legacy-master-guard.py'
       - 'scripts/legacy-master-offsite-backup.sh'
@@ -143,6 +144,7 @@ on:
       - 'scripts/repair-local-web-access.py'
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
+      - 'scripts/test-master-node-shared-limits.py'
       - 'scripts/check-node-uuid-upgrade-lab.py'
       - 'scripts/legacy-master-guard.py'
       - 'scripts/legacy-master-offsite-backup.sh'
@@ -186,7 +188,9 @@ jobs:
           python3 -m py_compile scripts/enable-openvpn-final-accounting.py
           python3 deploy/master/scripts/irangate-node-usage-sync.py --self-test
           python3 -m py_compile scripts/irangate-openvpn-port-locations
-          bash -n node/install-node.sh scripts/upgrade-surena-node-control-safe.sh
+          bash -n node/install-node.sh
+          bash -n scripts/upgrade-surena-node-control-safe.sh
+          python3 -m py_compile scripts/test-master-node-shared-limits.py
           sudo bash scripts/test-node-guard-permissions.sh
           python3 scripts/test-node-management-response.py
           python3 scripts/test-node-capture-export.py
@@ -264,8 +268,10 @@ jobs:
           python3 scripts/test-node-final-ledger.py
           python3 scripts/test-node-uuid-persistent-fence.py
           python3 scripts/test-node-uuid-legacy-settlement.py
-      - name: PostgreSQL mixed counters, retirement, 3000 accounts and replay
+      - name: PostgreSQL mixed counters, retirement, 10000 accounts, replay and sustained cycles
         env:
           SURENA_TEST_DSN: postgresql://testuser:testpass@127.0.0.1:5432/surena_test
+          SURENA_SCALE_USERS: '10000'
+          SURENA_SOAK_CYCLES: '6'
           SURENA_BACKUP_ROUNDTRIP: '1'
-        run: python3 scripts/test-pg-accounting-scale.py
+        run: python3 -u scripts/test-pg-accounting-scale.py

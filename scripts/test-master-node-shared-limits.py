@@ -3,16 +3,25 @@
 Two independent UDP relays and network namespaces; no global routing/firewall
 changes. A unique disposable account; secrets remain in private temp files.
 """
-import ipaddress,json,os,re,secrets,select,signal,socket,subprocess,tempfile,threading,time
+import ipaddress,json,os,re,secrets,select,signal,socket,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 MASTER="5.222.102.209"
 NODE="13.61.148.112"
-RELEASE="cb28a45d83355ab2695eec942a2f67b2b0120c80"
 TARGET="1.1.1.1"
 QUOTA=2000000
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
-assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
-assert Path("/opt/surena-releases/CURRENT").read_text().strip()==RELEASE
+if len(sys.argv)!=2 or not re.fullmatch(r"[a-f0-9]{40}",sys.argv[1]):
+    raise SystemExit("Usage: test-master-node-shared-limits.py EXACT_INSTALLED_COMMIT")
+RELEASE=sys.argv[1]
+if not __debug__:
+    raise SystemExit("Do not disable QA assertions")
+marker=Path("/etc/surena-isolated-test")
+if (os.geteuid()!=0 or os.uname().nodename!="jsjss"
+        or not marker.is_file() or marker.is_symlink()
+        or marker.stat().st_uid!=0 or marker.stat().st_mode & 0o077
+        or marker.read_bytes()!=Path("/etc/machine-id").read_bytes()):
+    raise SystemExit("Isolated lab only")
+if Path("/opt/surena-releases/CURRENT").read_text().strip()!=RELEASE:
+    raise SystemExit("Installed release does not match the requested candidate")
 os.umask(0o077)
 REMOTE=r'''
 import importlib.util,json,os,re,subprocess,sys,time,urllib.request
@@ -82,7 +91,10 @@ if action=="preflight":
     for url in ("http://127.0.0.1:8091/status","http://127.0.0.1:5024/health"):
         req=urllib.request.Request(url,headers={"Authorization":"Bearer "+n["token"]})
         with opener.open(req,timeout=10) as response:
-            assert json.load(response)["success"] is True
+            payload=json.load(response)
+            assert payload["success"] is True
+            if url.endswith("/health"):
+                assert payload.get("kick_session_api")==2, "Update isolated node control agent first"
     subprocess.run(["systemctl","is-active","--quiet","irangate-node-usage-sync.timer"],check=True)
     active=query("SELECT count(*) FROM active_sessions WHERE last_seen>now()-interval '45 seconds'")[0][0]
     if active:
