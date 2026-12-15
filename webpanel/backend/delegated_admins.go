@@ -63,6 +63,7 @@ type delegatedAdminView struct {
 	TrafficRemainingBytes int64     `json:"traffic_remaining_bytes"`
 	ExpiresAt             time.Time `json:"expires_at"`
 	DaysRemaining         int       `json:"days_remaining"`
+	UnlimitedTime         bool      `json:"unlimited_time"`
 	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt             time.Time `json:"updated_at"`
 	LastLogin             time.Time `json:"last_login"`
@@ -77,6 +78,7 @@ type createDelegatedAdminRequest struct {
 	Password          string `json:"password"`
 	TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
 	ExpirationDays    int    `json:"expiration_days"`
+	UnlimitedTime     bool   `json:"unlimited_time"`
 }
 
 type delegatedTrafficTopupRequest struct {
@@ -785,6 +787,7 @@ func delegatedAdminToView(admin DelegatedAdmin) delegatedAdminView {
 		TrafficRemainingBytes: remaining,
 		ExpiresAt:             admin.ExpiresAt,
 		DaysRemaining:         days,
+		UnlimitedTime:         admin.ExpiresAt.IsZero(),
 		CreatedAt:             admin.CreatedAt,
 		UpdatedAt:             admin.UpdatedAt,
 		LastLogin:             admin.LastLogin,
@@ -1149,6 +1152,20 @@ func listDelegatedAdminsHandler(w http.ResponseWriter, r *http.Request) {
 	sendSuccess(w, "Admins retrieved", views)
 }
 
+// Unlimited validity is opt-in. An omitted or zero day count alone is still invalid.
+func delegatedCreateExpiry(req createDelegatedAdminRequest, now time.Time) (time.Time, error) {
+	if req.UnlimitedTime {
+		if req.ExpirationDays != 0 {
+			return time.Time{}, fmt.Errorf("Unlimited validity cannot include expiration days")
+		}
+		return time.Time{}, nil
+	}
+	if req.ExpirationDays <= 0 || req.ExpirationDays > 3650 {
+		return time.Time{}, fmt.Errorf("Expiration days must be between 1 and 3650")
+	}
+	return now.Add(time.Duration(req.ExpirationDays) * 24 * time.Hour), nil
+}
+
 func createDelegatedAdminHandler(w http.ResponseWriter, r *http.Request) {
 	if !delegatedRootOnly(w, r) {
 		return
@@ -1172,8 +1189,10 @@ func createDelegatedAdminHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Traffic quota must be greater than zero", http.StatusBadRequest)
 		return
 	}
-	if req.ExpirationDays <= 0 || req.ExpirationDays > 3650 {
-		sendError(w, "Expiration days must be between 1 and 3650", http.StatusBadRequest)
+	now := time.Now().UTC()
+	expiresAt, expiryErr := delegatedCreateExpiry(req, now)
+	if expiryErr != nil {
+		sendError(w, expiryErr.Error(), http.StatusBadRequest)
 		return
 	}
 	if root, err := loadRootAdmin(); err == nil && strings.EqualFold(root.Username, req.Username) {
@@ -1181,11 +1200,10 @@ func createDelegatedAdminHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now().UTC()
 	admin := DelegatedAdmin{
 		Username: req.Username, PasswordHash: hashPassword(req.Password), Active: true,
 		TrafficLimitBytes: req.TrafficLimitBytes, TrafficUsedBytes: 0,
-		ExpiresAt: now.Add(time.Duration(req.ExpirationDays) * 24 * time.Hour),
+		ExpiresAt: expiresAt,
 		CreatedAt: now, UpdatedAt: now, UsageSnapshots: map[string]int64{},
 	}
 
@@ -1346,7 +1364,12 @@ func addDelegatedAdminTimeHandler(w http.ResponseWriter, r *http.Request) {
 			err = os.ErrNotExist
 		} else {
 			base := admins[idx].ExpiresAt
-			if base.IsZero() || base.Before(now) {
+			if base.IsZero() {
+				delegatedAdminsMu.Unlock()
+				sendError(w, "Admin has unlimited validity; use the expiry endpoint to restore finite validity", http.StatusConflict)
+				return
+			}
+			if base.Before(now) {
 				base = now
 			}
 			admins[idx].ExpiresAt = base.Add(time.Duration(req.Days) * 24 * time.Hour)
@@ -1365,6 +1388,88 @@ func addDelegatedAdminTimeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	admin, _ := refreshDelegatedAdmin(username, true)
 	sendSuccess(w, "Time added", delegatedAdminToView(admin))
+}
+
+// Compare-and-set expiry changes are safe to replay. No quota, password,
+// ownership, or explicit enable/disable state is modified by this endpoint.
+type delegatedExpiryRequest struct {
+	UnlimitedTime *bool      `json:"unlimited_time"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	Expected      *time.Time `json:"expected_expires_at"`
+}
+
+func delegatedRequestedExpiry(req delegatedExpiryRequest) (time.Time, error) {
+	if req.UnlimitedTime == nil || req.Expected == nil {
+		return time.Time{}, fmt.Errorf("unlimited_time and expected_expires_at are required")
+	}
+	if *req.UnlimitedTime {
+		if req.ExpiresAt != nil {
+			return time.Time{}, fmt.Errorf("expires_at must be omitted or null for unlimited validity")
+		}
+		return time.Time{}, nil
+	}
+	if req.ExpiresAt == nil || req.ExpiresAt.IsZero() {
+		return time.Time{}, fmt.Errorf("A nonzero RFC3339 expires_at is required for finite validity")
+	}
+	return req.ExpiresAt.UTC(), nil
+}
+
+func setDelegatedAdminExpiryHandler(w http.ResponseWriter, r *http.Request) {
+	if !delegatedRootOnly(w, r) {
+		return
+	}
+	var req delegatedExpiryRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		sendError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	desired, err := delegatedRequestedExpiry(req)
+	if err != nil {
+		sendError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	username := strings.TrimSpace(mux.Vars(r)["username"])
+	delegatedAdminsMu.Lock()
+	admins, err := loadDelegatedAdminsLocked()
+	if err != nil {
+		delegatedAdminsMu.Unlock()
+		sendError(w, "Failed to load admins", http.StatusInternalServerError)
+		return
+	}
+	idx := delegatedAdminIndex(admins, username)
+	if idx < 0 {
+		delegatedAdminsMu.Unlock()
+		sendError(w, "Admin not found", http.StatusNotFound)
+		return
+	}
+	admin := admins[idx]
+	if !admin.ExpiresAt.Equal(desired) {
+		if !admin.ExpiresAt.Equal(*req.Expected) {
+			delegatedAdminsMu.Unlock()
+			sendError(w, "Expiry changed; reload before retrying", http.StatusConflict)
+			return
+		}
+		// Unlimited time must remain volume-limited.
+		if desired.IsZero() && admin.TrafficLimitBytes <= 0 {
+			delegatedAdminsMu.Unlock()
+			sendError(w, "A positive traffic quota is required", http.StatusConflict)
+			return
+		}
+		admin.ExpiresAt = desired
+		admin.UpdatedAt = time.Now().UTC()
+		admins[idx] = admin
+		err = saveDelegatedAdminsLocked(admins)
+	}
+	delegatedAdminsMu.Unlock()
+	if err != nil {
+		sendError(w, "Failed to persist expiry", http.StatusInternalServerError)
+		return
+	}
+	// The existing monitor reconciles expiry/quota suspension. Do not explicitly
+	// enable an account or alter customer expiry here.
+	sendSuccess(w, "Admin expiry updated", delegatedAdminToView(admin))
 }
 
 func resetDelegatedAdminPasswordHandler(w http.ResponseWriter, r *http.Request) {
