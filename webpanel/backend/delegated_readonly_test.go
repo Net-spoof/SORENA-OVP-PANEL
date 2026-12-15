@@ -131,3 +131,55 @@ func TestDelegatedExpiredLoginReadOnlyAndRenewal(t *testing.T) {
         t.Fatalf("disabled delegated GET status=%d",got)
     }
 }
+
+
+func TestDelegatedUnlimitedValidity(t *testing.T) {
+    now := time.Now().UTC()
+    cases := []struct{
+        name string
+        req createDelegatedAdminRequest
+        valid, unlimited bool
+    }{
+        {"implicit zero rejected", createDelegatedAdminRequest{}, false, false},
+        {"explicit unlimited", createDelegatedAdminRequest{UnlimitedTime:true}, true, true},
+        {"conflicting days rejected", createDelegatedAdminRequest{UnlimitedTime:true,ExpirationDays:30}, false, false},
+        {"finite", createDelegatedAdminRequest{ExpirationDays:30}, true, false},
+    }
+    for _, tt := range cases {
+        t.Run(tt.name,func(t *testing.T){
+            expiry, err := delegatedCreateExpiry(tt.req,now)
+            if (err==nil)!=tt.valid {t.Fatalf("expiry=%v err=%v",expiry,err)}
+            if tt.valid && expiry.IsZero()!=tt.unlimited {t.Fatalf("expiry=%v",expiry)}
+        })
+    }
+    admin:=DelegatedAdmin{Active:true,TrafficLimitBytes:100,TrafficUsedBytes:10}
+    if got:=delegatedEffectiveReason(admin,now);got!="" {t.Fatal(got)}
+    if !delegatedMutationAllowed(admin,now) {t.Fatal("unlimited time blocked valid quota")}
+    if !delegatedAdminToView(admin).UnlimitedTime {t.Fatal("missing unlimited flag")}
+    admin.TrafficUsedBytes=100
+    if got:=delegatedEffectiveReason(admin,now);got!="traffic_exhausted" {t.Fatal(got)}
+    admin.Active=false
+    if got:=delegatedEffectiveReason(admin,now);got!="disabled" {t.Fatal(got)}
+}
+
+func TestDelegatedRequestedExpiryValidation(t *testing.T) {
+    yes,no:=true,false
+    finite:=time.Now().UTC().Add(time.Hour)
+    zero:=time.Time{}
+    for _, tt:=range []struct{
+        req delegatedExpiryRequest
+        valid, unlimited bool
+    }{
+        {delegatedExpiryRequest{},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&yes},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&finite},true,true},
+        {delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&finite,ExpiresAt:&finite},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero,ExpiresAt:&zero},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero,ExpiresAt:&finite},true,false},
+    } {
+        desired,err:=delegatedRequestedExpiry(tt.req)
+        if (err==nil)!=tt.valid {t.Fatalf("req=%+v err=%v",tt.req,err)}
+        if tt.valid && desired.IsZero()!=tt.unlimited {t.Fatalf("desired=%v",desired)}
+    }
+}
