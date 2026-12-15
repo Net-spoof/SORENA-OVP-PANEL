@@ -181,14 +181,16 @@ func currentDelegatedPrincipal(r *http.Request) delegatedPrincipal {
 	return value
 }
 
-func delegatedOwnedClientNames(username string) []string {
+// Build the ownership inventory once per full monitor pass, rather than
+// opening every client JSON once per delegated admin.
+func delegatedClientInventory() map[string][]string {
 	clientsDir := filepath.Join(DataBaseDir, "database", "clients")
 	entries, err := os.ReadDir(clientsDir)
 	if err != nil {
 		return nil
 	}
 
-	result := make([]string, 0)
+	result := make(map[string][]string)
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
@@ -205,7 +207,7 @@ func delegatedOwnedClientNames(username string) []string {
 		}
 
 		owner := strings.TrimSpace(fmt.Sprintf("%v", client["owner_admin"]))
-		if owner == "" || owner == "<nil>" || !strings.EqualFold(owner, username) {
+		if owner == "" || owner == "<nil>" {
 			continue
 		}
 
@@ -214,12 +216,25 @@ func delegatedOwnedClientNames(username string) []string {
 			name = strings.TrimSuffix(entry.Name(), ".json")
 		}
 		if name != "" {
-			result = append(result, name)
+			result[owner] = append(result[owner], name)
 		}
 	}
+	return result
+}
 
+func delegatedNamesFromInventory(inventory map[string][]string, username string) []string {
+	result := make([]string, 0)
+	for owner, names := range inventory {
+		if strings.EqualFold(owner, username) {
+			result = append(result, names...)
+		}
+	}
 	sort.Strings(result)
 	return result
+}
+
+func delegatedOwnedClientNames(username string) []string {
+	return delegatedNamesFromInventory(delegatedClientInventory(), username)
 }
 
 func delegatedClientOwner(name string) string {
@@ -253,20 +268,12 @@ func delegatedOwnsClient(username, name string) bool {
 // Read only per-client totals, using integer decoding. Missing or malformed
 // rows are unknown, not zero; callers must preserve their accounting baseline.
 func delegatedGlobalUsageMap() map[string]int64 {
-	path := filepath.Join(DataBaseDir, "traffic", "global_usage_totals.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
+	totals := globalUsageRawTotals()
+	if totals == nil {
 		return nil
 	}
-
-	var root struct {
-		Totals map[string]json.RawMessage `json:"totals"`
-	}
-	if json.Unmarshal(data, &root) != nil || root.Totals == nil {
-		return nil
-	}
-	result := make(map[string]int64, len(root.Totals))
-	for rawName, raw := range root.Totals {
+	result := make(map[string]int64, len(totals))
+	for rawName, raw := range totals {
 		var row struct {
 			Total *int64 `json:"total"`
 			RX    *int64 `json:"rx"`
@@ -331,12 +338,16 @@ func delegatedEffectiveReason(admin DelegatedAdmin, now time.Time) string {
 }
 
 func updateDelegatedUsageRecord(admin *DelegatedAdmin, global map[string]int64) bool {
+	return updateDelegatedUsageForNames(admin, global, delegatedOwnedClientNames(admin.Username))
+}
+
+func updateDelegatedUsageForNames(admin *DelegatedAdmin, global map[string]int64, names []string) bool {
 	changed := false
 	if admin.UsageSnapshots == nil {
 		admin.UsageSnapshots = map[string]int64{}
 	}
 
-	for _, clientName := range delegatedOwnedClientNames(admin.Username) {
+	for _, clientName := range names {
 		key := strings.TrimSpace(clientName)
 		current, present := global[key]
 		if !present {
@@ -433,12 +444,16 @@ func reconcileAllDelegatedAdmins(force bool) {
 	}
 
 	changed := false
+	var inventory map[string][]string
+	if len(admins) > 0 {
+		inventory = delegatedClientInventory()
+	}
 	for i := range admins {
 		beforeUsed := admins[i].TrafficUsedBytes
 		beforeSuspended := admins[i].Suspended
 		beforeReason := admins[i].SuspendReason
 
-		if updateDelegatedUsageRecord(&admins[i], global) {
+		if updateDelegatedUsageForNames(&admins[i], global, delegatedNamesFromInventory(inventory, admins[i].Username)) {
 			changed = true // persist reset/new baselines even without a usage delta
 		}
 		reason := delegatedEffectiveReason(admins[i], now)

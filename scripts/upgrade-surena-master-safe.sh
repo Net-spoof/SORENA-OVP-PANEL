@@ -576,7 +576,7 @@ if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 "$SRC/scripts/test-openvpn-final-accounting.py"
     python3 "$SRC/scripts/test-wireguard-backup-roundtrip.py"
     python3 -m py_compile "$SRC/scripts/enable-openvpn-final-accounting.py"
-    python3 -m py_compile "$SRC/deploy/master/scripts/irangate-pg-reset-client.py"
+    python3 -m py_compile "$SRC/deploy/master/scripts/irangate-pg-reset-client.py" "$SRC/deploy/master/scripts/irangate-pg-import-usage-state.py"
     bash -n "$SRC/scripts/install-wireguard-master.sh"
 fi
 for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate-node-usage-sync.py; do
@@ -632,7 +632,7 @@ for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
          irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore irangate_uuid_maintenance.py \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py irangate-pg-import-usage-state.py; do
     if [[ -e "/usr/local/bin/$f" || -L "/usr/local/bin/$f" ]]; then
         cp -a "/usr/local/bin/$f" "$BACK/bin/"
     else
@@ -752,7 +752,7 @@ if [[ -d /var/lib/surena-openvpn-accounting/done ]]; then
     chmod 0711 /var/lib/surena-openvpn-accounting/done
 fi
 for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py irangate-pg-import-usage-state.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"
 done
 if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then

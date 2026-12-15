@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -72,27 +73,14 @@ func exactGlobalUsage(clientName string) (int64, int64, int64, bool) {
 		return 0, 0, 0, false
 	}
 
-	path := filepath.Join(DataBaseDir, "traffic", "global_usage_totals.json")
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		return 0, 0, 0, false
-	}
-
-	var root map[string]interface{}
-	if json.Unmarshal(payload, &root) != nil {
-		return 0, 0, 0, false
-	}
-	totals, ok := root["totals"].(map[string]interface{})
-	if !ok {
-		return 0, 0, 0, false
-	}
-
-	raw, exists := totals[name]
+	raw, exists := globalUsageRawTotals()[name]
 	if !exists {
 		return 0, 0, 0, false
 	}
-	row, ok := raw.(map[string]interface{})
-	if !ok {
+	var row map[string]interface{}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&row) != nil || row == nil {
 		return 0, 0, 0, false
 	}
 

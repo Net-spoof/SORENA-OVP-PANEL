@@ -80,6 +80,9 @@ with tempfile.TemporaryDirectory() as tmp:
             print(result.stderr,file=sys.stderr,end="")
         result.check_returncode()
         assert "SURENA_OPENVPN_QUARANTINE_MONITOR_FAILED" not in result.stdout
+        assert "MIRROR_FAIL" not in result.stdout
+        mirror=json.loads((traffic/"global_usage_totals.json").read_text())
+        assert mirror["format"]=="postgres-display-v1" and "last" not in mirror
         return elapsed
     def query(sql,args=()):
         with psycopg2.connect(dsn) as db:
@@ -175,7 +178,37 @@ with tempfile.TemporaryDirectory() as tmp:
     elapsed=apply()
     assert query("SELECT count(*),sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n,n*100)]
     assert query("SELECT count(*) FROM active_sessions WHERE client_name LIKE 'load-%'")==[(n*2,)]
+    # Match the production symptom: a large historical session ledger
+    # with a much smaller account inventory. All epochs must survive.
+    history=int(os.environ.get("SURENA_SCALE_HISTORY","150000"))
+    assert 0 <= history <= 500000
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        cur.execute("""INSERT INTO traffic_sources
+            (source_id,client_name,session_fingerprint,rx_bytes,tx_bytes,total_bytes,connected)
+            SELECT 'local@v7-'||md5('history-'||i::text),'load-0000',
+                   'history-'||i::text,1,2,3,false
+            FROM generate_series(1,%s) AS i""",(history,))
+        cur.execute("""INSERT INTO quota_blocks(client_name,blocked,reason,details)
+            VALUES('load-0000',true,'traffic_limit','{"fixture":true}'::jsonb)""")
     replay=apply()
+    mirror_file=traffic/"global_usage_totals.json"
+    mirror=json.loads(mirror_file.read_text())
+    assert mirror["totals"]["load-0000"]=={"rx":100,"tx":0,"total":100}
+    assert mirror["blocked"]["load-0000"]=={"fixture":True,"reason":"traffic_limit"}
+    assert len(mirror["totals"])==n+3
+    assert mirror_file.stat().st_size < 180*(n+4)+4096
+    assert query("SELECT count(*),COALESCE(sum(total_bytes),0) FROM traffic_sources WHERE session_fingerprint LIKE 'history-%'")==[(history,3*history)]
+    print(f"COMPACT_MIRROR_SCALE_PASS accounts={n} historical_epochs={history} bytes={mirror_file.stat().st_size} replay_seconds={replay:.3f}s")
+    # Refuse importing the display mirror before reading DB configuration.
+    importer=root/"legacy-import-fixture.py"
+    importer.write_text((SCRIPTS/"irangate-pg-import-usage-state.py").read_text()
+        .replace("/etc/irangate-db.env",str(root/"never-connect.env"))
+        .replace("/opt/irangate/traffic/global_usage_totals.json",str(mirror_file)))
+    refused=subprocess.run([sys.executable,str(importer)],capture_output=True,text=True,timeout=10)
+    assert refused.returncode!=0 and "Display-only PostgreSQL mirror" in refused.stderr
+    print("COMPACT_MIRROR_LEGACY_IMPORT_REFUSED=PASS")
+    with psycopg2.connect(dsn) as db, db.cursor() as cur:
+        cur.execute("DELETE FROM quota_blocks WHERE client_name='load-0000'")
     assert query("SELECT sum(total_bytes) FROM traffic_totals WHERE client_name LIKE 'load-%'")==[(n*100,)]
     # All active users gain traffic simultaneously. Replay must not bill twice.
     changed=[node_row(row["name"],125) for row in rows]

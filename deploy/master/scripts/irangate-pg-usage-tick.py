@@ -1420,53 +1420,38 @@ if args.apply:
         write_accounting_v6_marker()
 
     try:
-        mirror = {"last": {}, "totals": {}, "blocked": {}}
+        # PostgreSQL owns all counter epochs and recovery state. This is a
+        # disposable per-account read model, not an importable counter ledger.
+        # One statement supplies a consistent snapshot of totals and blocks;
+        # its cost is bounded by accounts, not historical session count.
+        mirror = {"format": "postgres-display-v1", "totals": {}, "blocked": {}}
 
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT client_name, rx_bytes, tx_bytes, total_bytes
-                FROM traffic_totals JOIN clients USING(client_name)
-                WHERE clients.block_reason IS DISTINCT FROM 'deleted'
-                ORDER BY client_name
+                SELECT c.client_name, t.client_name IS NOT NULL,
+                       t.rx_bytes, t.tx_bytes, t.total_bytes,
+                       COALESCE(q.blocked, false), q.reason, q.details
+                FROM clients c
+                LEFT JOIN traffic_totals t USING(client_name)
+                LEFT JOIN quota_blocks q USING(client_name)
+                WHERE c.block_reason IS DISTINCT FROM 'deleted'
+                  AND (t.client_name IS NOT NULL OR q.blocked IS TRUE)
+                ORDER BY c.client_name
             """)
-            for name, rx, tx, total in cur.fetchall():
-                mirror["totals"][name] = {
-                    "rx": int(rx or 0),
-                    "tx": int(tx or 0),
-                    "total": int(total or 0),
-                }
-
-            cur.execute("""
-                SELECT source_id, client_name, session_fingerprint,
-                       rx_bytes, tx_bytes, total_bytes
-                FROM traffic_sources JOIN clients USING(client_name)
-                WHERE clients.block_reason IS DISTINCT FROM 'deleted'
-                ORDER BY source_id, client_name
-            """)
-            for source, name, session, rx, tx, total in cur.fetchall():
-                mirror["last"][f"{source}:{name}"] = {
-                    "rx": int(rx or 0),
-                    "tx": int(tx or 0),
-                    "total": int(total or 0),
-                    "session": session or "",
-                }
-
-            cur.execute("""
-                SELECT client_name, reason, details
-                FROM quota_blocks JOIN clients USING(client_name)
-                WHERE blocked = true AND clients.block_reason IS DISTINCT FROM 'deleted'
-                ORDER BY client_name
-            """)
-            for name, reason, details in cur.fetchall():
-                if isinstance(details, dict):
-                    item = details
-                else:
-                    item = {}
-                item["reason"] = reason
-                mirror["blocked"][name] = item
+            for name, has_total, rx, tx, total, blocked, reason, details in cur.fetchall():
+                if has_total:
+                    mirror["totals"][name] = {
+                        "rx": int(rx or 0),
+                        "tx": int(tx or 0),
+                        "total": int(total or 0),
+                    }
+                if blocked:
+                    item = dict(details) if isinstance(details, dict) else {}
+                    item["reason"] = reason
+                    mirror["blocked"][name] = item
 
         tmp = GLOBAL_MIRROR.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(mirror, ensure_ascii=False, indent=2))
+        tmp.write_text(json.dumps(mirror, ensure_ascii=False, separators=(",", ":")))
         tmp.replace(GLOBAL_MIRROR)
 
     except Exception as e:
