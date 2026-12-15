@@ -4756,6 +4756,7 @@ func main() {
 	api.HandleFunc("/delegated-admins", createDelegatedAdminHandler).Methods("POST")
 	api.HandleFunc("/delegated-admins/{username}/add-traffic", addDelegatedAdminTrafficHandler).Methods("POST")
 	api.HandleFunc("/delegated-admins/{username}/add-time", addDelegatedAdminTimeHandler).Methods("POST")
+	api.HandleFunc("/delegated-admins/{username}/expiry", setDelegatedAdminExpiryHandler).Methods("PUT")
 	api.HandleFunc("/delegated-admins/{username}/password", resetDelegatedAdminPasswordHandler).Methods("POST")
 	api.HandleFunc("/delegated-admins/{username}/disable", disableDelegatedAdminHandler).Methods("POST")
 	api.HandleFunc("/delegated-admins/{username}/enable", enableDelegatedAdminHandler).Methods("POST")
