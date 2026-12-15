@@ -3666,7 +3666,99 @@ irangate_update_health() {
 }
 
 
+# BEGIN MANAGED MENU UPDATE
+# Use the release ledger, not the old installer checkout. The full upgrader
+# owns the deployment lock; this wrapper must not acquire it recursively.
+managed_update_panel() (
+    set -Eeuo pipefail
+    umask 077
+    local mode="${1:-apply}"
+    local ledger=/opt/surena-releases/CURRENT
+    local adopted=/opt/surena-releases/MENU_BASELINE
+    local remote=https://github.com/Net-spoof/SORENA-OVP-PANEL.git
+    local api=https://api.github.com/repos/Net-spoof/SORENA-OVP-PANEL
+    local branch=perf/pg-accounting-scale
+    local current latest baseline adopted_current adopted_rev extra response work answer
+    local -a fetch=(curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https')
+    [[ -f "$ledger" && ! -L "$ledger" && "$(stat -c %u "$ledger")" == 0 ]] ||
+        { echo "Managed release ledger missing or invalid; use the documented migration first." >&2; return 1; }
+    current="$(cat "$ledger")"
+    [[ "$current" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid CURRENT release." >&2; return 1; }
+    baseline="$current"
+    if [[ -e "$adopted" || -L "$adopted" ]]; then
+        [[ -f "$adopted" && ! -L "$adopted" && "$(stat -c '%u:%a' "$adopted")" == 0:600 ]] ||
+            { echo "Invalid managed menu baseline." >&2; return 1; }
+        read -r adopted_current adopted_rev extra < "$adopted"
+        [[ "$adopted_current" =~ ^[0-9a-f]{40}$ && "$adopted_rev" =~ ^[0-9a-f]{40}$ && -z "$extra" ]] ||
+            { echo "Invalid managed menu baseline contents." >&2; return 1; }
+        # A later full upgrade supersedes the adoption record automatically.
+        if [[ "$adopted_current" == "$current" ]]; then baseline="$adopted_rev"; fi
+    fi
+    response="$(git ls-remote --exit-code "$remote" "refs/heads/$branch")" || return 1
+    read -r latest extra <<< "$response"
+    [[ "$latest" =~ ^[0-9a-f]{40}$ && "$extra" == "refs/heads/$branch" && "$response" != *$'\n'* ]] ||
+        { echo "Cannot resolve an exact update commit." >&2; return 1; }
+    echo "Update channel: $branch"
+    echo "Full installed release: $current"
+    echo "Update reference: $baseline"
+    echo "Latest source: $latest"
+    if [[ "$baseline" != "$current" ]]; then
+        echo "Reference includes explicitly adopted component updates; CURRENT is not rewritten."
+    fi
+    if [[ "$latest" == "$baseline" ]]; then
+        echo "No newer source commit on the configured channel. No services changed."
+        echo "MANAGED_UPDATE_NO_NEW_SOURCE"
+        return 0
+    fi
+    work="$(mktemp -d /root/surena-menu-update.XXXXXXXX)"
+    trap 'rm -rf -- "$work"' EXIT
+    "${fetch[@]}" "$api/compare/$baseline...$latest" -o "$work/compare.json" || return 1
+    python3 -I - "$work/compare.json" "$baseline" <<'PY_COMPARE'
+import json,sys
+from pathlib import Path
+d=json.loads(Path(sys.argv[1]).read_text())
+if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==sys.argv[2] and d["merge_base_commit"]["sha"]==sys.argv[2]):
+    raise SystemExit("Non-fast-forward update refused")
+print("MANAGED_UPDATE_FAST_FORWARD=PASS")
+PY_COMPARE
+    if [[ "$mode" == check ]]; then
+        echo "New source available; no services changed."
+        return 0
+    fi
+    grep -q WIREGUARD_TOOL /usr/local/bin/irangate-pg-usage-tick.py ||
+        { echo "Legacy accounting migration required; do not use the old in-place updater." >&2; return 1; }
+    # Prefer a secured external client probe when one is installed. If absent,
+    # permit local recovery only: the safe updater still requires healthy DB,
+    # accounting timer, every configured kernel interface, and panel health.
+    unset SURENA_WG_PROBE SURENA_ALLOW_LOCAL_WG_RECOVERY
+    if [[ -e /etc/irangate/wireguard-master.json || -L /etc/irangate/wireguard-master.json ]]; then
+        probe=/etc/irangate/update-wg-probe
+        if [[ -e "$probe" || -L "$probe" ]]; then
+            [[ -f "$probe" && ! -L "$probe" && -x "$probe" ]] ||
+                { echo "Configured WireGuard external-client probe is unsafe or not executable: $probe. No code changed." >&2; return 1; }
+            export SURENA_WG_PROBE="$probe"
+        else
+            export SURENA_ALLOW_LOCAL_WG_RECOVERY=1
+            echo "External WireGuard probe not installed; proceeding with mandatory local health checks and post-upgrade WireGuard recovery."
+        fi
+    fi
+    read -r -p "Apply this exact revision in a maintenance window? [y/N]: " answer
+    [[ "$answer" == y || "$answer" == Y ]] || { echo "Update cancelled."; return 0; }
+    "${fetch[@]}" "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$latest/scripts/upgrade-surena-master-safe.sh" -o "$work/upgrade.sh"
+    bash -n "$work/upgrade.sh"
+    unset SURENA_STAGING_FAIL_AFTER_CODE SURENA_LEGACY_REHEARSAL SURENA_STAGING_ROLLBACK_REHEARSAL SURENA_CONFIRM_LOCAL_ONLY
+    SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest" </dev/null
+    [[ "$(cat "$ledger")" == "$latest" ]] || { echo "Release ledger not updated." >&2; return 1; }
+    echo "MANAGED_MENU_UPDATE=PASS"
+)
+# END MANAGED MENU UPDATE
+
 update_panel() (
+    if [[ -e /opt/surena-releases/CURRENT || -L /opt/surena-releases/CURRENT ]] ||
+       grep -q WIREGUARD_TOOL /usr/local/bin/irangate-pg-usage-tick.py 2>/dev/null; then
+        managed_update_panel apply
+        return $?
+    fi
     umask 077
     exec 9>/run/surena-code-upgrade.lock
     flock -n 9 || { echo "Concurrent panel update detected" >&2; return 1; }
@@ -4413,6 +4505,10 @@ menu() {
 require_root
 
 case "${1:-}" in
+    --check-update)
+        managed_update_panel check
+        ;;
+
     --restore-replaced-node)
         /usr/local/bin/irangate-node-migrate-restore
         ;;
@@ -4434,7 +4530,7 @@ case "${1:-}" in
         ;;
 
     *)
-        echo "Usage: ovp-panel [--rebuild-nginx|--restore-replaced-node]"
+        echo "Usage: ovp-panel [--check-update|--rebuild-nginx|--restore-replaced-node]"
         exit 2
         ;;
 esac

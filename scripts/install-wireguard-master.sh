@@ -8,6 +8,7 @@ CHECK_ONLY=0
 NO_PACKAGES=0
 HOST=""
 PORT=""
+ADDRESS=""
 while (($#)); do
     case "$1" in
         --install-only) INSTALL_ONLY=1; shift ;;
@@ -15,18 +16,21 @@ while (($#)); do
         --no-packages) NO_PACKAGES=1; shift ;;
         --host) HOST="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
-        *) echo "Usage: $0 [--install-only|--check-only] [--no-packages] [--host DNS_OR_IPV4 --port UDP_PORT]" >&2; exit 2 ;;
+        --address) ADDRESS="$2"; shift 2 ;;
+        *) echo "Usage: $0 [--install-only|--check-only] [--no-packages] [--host DNS_OR_IPV4 --port UDP_PORT --address PRIVATE_IPV4_CIDR]" >&2; exit 2 ;;
     esac
 done
 [[ "$EUID" -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
 exec 9>/run/surena-wireguard-install.lock
 flock -n 9 || { echo "Concurrent WireGuard activation" >&2; exit 1; }
 (( !(INSTALL_ONLY && CHECK_ONLY) )) || exit 2
+SETUP_ARGS=("$HOST" "$PORT")
+if [[ -n "$ADDRESS" ]]; then SETUP_ARGS+=("$ADDRESS"); fi
 if (( CHECK_ONLY )); then
     [[ -n "$HOST" && -n "$PORT" ]] || exit 2
     systemctl is-active --quiet irangate-pg-usage-tick.timer || { echo "Accounting timer inactive" >&2; exit 1; }
     grep -q WIREGUARD_TOOL /usr/local/bin/irangate-pg-usage-tick.py || { echo "Upgrade accounting first" >&2; exit 1; }
-    python3 "$ROOT/deploy/master/wireguard/irangate-wireguard" check-setup "$HOST" "$PORT"
+    python3 "$ROOT/deploy/master/wireguard/irangate-wireguard" check-setup "${SETUP_ARGS[@]}"
     echo "WIREGUARD_ACTIVATION_PREFLIGHT_PASS"
     exit 0
 fi
@@ -51,10 +55,10 @@ systemctl is-active --quiet irangate-pg-usage-tick.timer || { echo "Accounting t
 legacy_snapshot="$(mktemp /run/surena-legacy-wg.XXXXXXXX)"
 trap 'rm -f -- "$legacy_snapshot"' EXIT
 python3 -I "$ROOT/scripts/legacy-master-guard.py" capture > "$legacy_snapshot"
-"$TOOL" check-setup "$HOST" "$PORT"
+"$TOOL" check-setup "${SETUP_ARGS[@]}"
 # Ensure accounting can commit before creating state or touching the network.
 systemctl start irangate-pg-usage-tick.service
-"$TOOL" setup "$HOST" "$PORT"
+"$TOOL" setup "${SETUP_ARGS[@]}"
 if ! systemctl start irangate-wireguard.service; then
     echo "WireGuard start failed; state retained for diagnosis, no auto-enable" >&2; exit 1
 fi

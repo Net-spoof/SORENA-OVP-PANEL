@@ -118,6 +118,83 @@ def systemctl_is_active(unit: str) -> bool:
     return result.returncode == 0
 
 
+def capture_uuid_lab_checkpoint(stage,cur):
+    """Save both DB activation and node evidence in the same backup boundary."""
+    marker=Path("/etc/surena-node-uuid-persistent-lab.json")
+    cur.execute("SELECT to_regclass('public.surena_node_uuid_mode')")
+    if cur.fetchone()[0] is None:
+        if os.path.lexists(marker):
+            raise RuntimeError("UUID marker without database mode")
+        return False
+    cur.execute("SELECT node_id,not_before,machine_id FROM public.surena_node_uuid_mode")
+    modes=cur.fetchall()
+    if not modes and not os.path.lexists(marker):return False
+    if len(modes)!=1 or not marker.is_file() or marker.is_symlink() or marker.stat().st_uid!=0 or marker.stat().st_mode & 0o077:
+        raise RuntimeError("Invalid UUID backup mode")
+    node_id,epoch,machine=modes[0]
+    mode=dict(node_id=node_id,not_before=epoch,machine_id=machine)
+    if (node_id!="sweden-qa" or socket.gethostname()!="jsjss" or
+            Path("/etc/surena-isolated-test").read_text().strip()!=machine or
+            Path("/etc/machine-id").read_text().strip()!=machine or
+            json.loads(marker.read_text())!=mode):
+        raise RuntimeError("UUID backup host or mode mismatch")
+    nodes=load_node_records(Path("/opt/irangate/webpanel/nodes.json"))
+    matches=[n for n in nodes if n.get("id")==node_id]
+    if len(matches)!=1:raise RuntimeError("Missing UUID node")
+    n=matches[0]
+    if (n.get("agent_url")!="http://127.0.0.1:8091" or n.get("public_ip")!="13.61.148.112"
+            or not n.get("enabled") or n.get("is_local") or not n.get("token")):
+        raise RuntimeError("UUID node identity changed")
+    req=urllib.request.Request("http://127.0.0.1:5024/accounting/lab-journal-checkpoint",
+            headers={"Authorization":"Bearer "+n["token"],"Cache-Control":"no-cache"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=5) as response:
+        raw=response.read(12*1024*1024+1)
+    if len(raw)>12*1024*1024:raise RuntimeError("UUID journal response too large")
+    obj=json.loads(raw)
+    if (obj.get("success") is not True or obj.get("capture_only") is not True
+            or obj.get("version")!=1 or obj.get("complete") is not True or not isinstance(obj.get("records"),list)
+            or len(obj["records"])>4096):
+        raise RuntimeError("Invalid UUID journal checkpoint")
+    records=obj["records"]
+    seen=set()
+    # Independently match each main DB ACK in the activated generation
+    # to the exported transaction's committed counter watermark.
+    receipts={}
+    for rec in records:
+        token=rec.get("event_id")
+        if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token) or token in seen:
+            raise RuntimeError("Invalid or duplicate UUID archive record")
+        seen.add(token)
+        for key in ("pending","receipt"):
+            if key not in rec:continue
+            data=rec[key];event=data["event"];start=data["start"];final=data["raw_final"]
+            if (event["event_id"]!=token or start["token"]!=token or final["final_accounting_id"]!=token
+                    or start.get("closed") is not True or final.get("connected") is not False
+                    or final["client_name"]!=event["client_name"]
+                    or (event["bytes_received"],event["bytes_sent"],event["total_bytes"]) !=
+                       (final["current_received"],final["current_sent"],final["current_total"])
+                    or any(type(event[k]) is not int or event[k]<0 for k in ("bytes_received","bytes_sent","total_bytes"))
+                    or event["bytes_received"]+event["bytes_sent"]!=event["total_bytes"]):
+                raise RuntimeError("UUID archive evidence mismatch")
+            if key=="receipt" and data.get("kind")=="main-lab-ack-v1" and event["connected_since_time_t"]>=epoch:
+                identity=[event["client_name"],event["connected_since_time_t"],event["real_address"],event["virtual_ip"]]
+                fp="node-uuid-final:"+hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
+                receipts[node_id+"@v7-"+token]=(event["client_name"],fp,event["bytes_received"],event["bytes_sent"],event["total_bytes"],False)
+        if "pending" not in rec and "receipt" not in rec:raise RuntimeError("Empty UUID evidence")
+    if receipts:
+        cur.execute("""SELECT source_id,client_name,session_fingerprint,rx_bytes,tx_bytes,total_bytes,connected
+            FROM public.traffic_sources WHERE source_id=ANY(%s)""",(sorted(receipts),))
+        found={r[0]:r[1:] for r in cur.fetchall()}
+        if found!=receipts:raise RuntimeError("UUID ACK missing from exported database snapshot")
+    target=stage/"config/node-uuid-lab"
+    target.mkdir(parents=True,mode=0o700)
+    for name,value in (("mode.json",mode),("journal.json",obj)):
+        path=target/name;path.write_text(json.dumps(value,separators=(",",":")))
+        path.chmod(0o600)
+    log("UUID_NODE_JOURNAL_CHECKPOINT records="+str(len(records))+" committed_receipts="+str(len(receipts)))
+    return True
+
+
 @contextmanager
 def live_accounting_checkpoint(stage,
         tick_lock_path=Path("/run/lock/irangate-pg-usage-tick.lock"),
@@ -152,6 +229,7 @@ def live_accounting_checkpoint(stage,
                     cur.execute("SET LOCAL statement_timeout='5s'")
                     cur.execute("SELECT pg_export_snapshot()")
                     snapshot=cur.fetchone()[0]
+                    capture_uuid_lab_checkpoint(stage,cur)
                 if wg_state.is_file():
                     with wg_lock_path.open("a") as wg_lock:
                         # Refuse contention rather than holding the tick lock
@@ -1376,6 +1454,8 @@ def main() -> int:
         with live_accounting_checkpoint(stage) as (snapshot,final_present,traffic_present):
             run_pg_dump(stage,snapshot)
         components.append("postgres")
+        if (stage/"config/node-uuid-lab").is_dir():
+            components.append("node-uuid-lab-checkpoint")
         if final_present:
             copy_quarantine_evidence(stage)
             components.append("openvpn-final-accounting")
@@ -1527,6 +1607,10 @@ def main() -> int:
         node_snapshot_summary = (
             export_remote_node_snapshots(stage)
         )
+        if (stage/"config/node-uuid-lab").is_dir():
+            index=json.loads((stage/"nodes/index.json").read_text())
+            if not any(n.get("id")=="sweden-qa" and n.get("status")=="captured" for n in index["nodes"]):
+                raise RuntimeError("UUID node configuration snapshot missing")
         components.append(
             "node-snapshots"
         )

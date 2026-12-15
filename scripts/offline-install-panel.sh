@@ -217,6 +217,7 @@ health_check() {
 }
 
 main() {
+  [[ ! -e /etc/surena-node-uuid-persistent-lab.json && ! -L /etc/surena-node-uuid-persistent-lab.json ]] || fail "Active UUID accounting requires safe code upgrade"
   need_cmd systemctl
   need_cmd rsync
   need_cmd curl

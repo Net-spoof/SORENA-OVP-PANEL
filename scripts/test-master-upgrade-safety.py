@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 def load(name):
@@ -102,3 +103,281 @@ assert s.index('ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE') < s.index('LEGACY_AC
 assert 'elif rollback_code; then' in s
 assert 'LEGACY_ACCOUNTING_RECONCILIATION_REQUIRED: candidate retained' in s
 print("LEGACY_UPGRADE_ORDER_REGRESSION=PASS")
+# Verify that exact official hotfix identities, and only those, enter the
+# same protected legacy branch. No source marker alone grants approval.
+legacy_branch=s.split("case \"$legacy_tick_hash\" in",1)[1].split("\n    esac",1)[0]
+for fingerprint in ("342cc54a9482e8fc5220b2afd7400c5a8c76136c",
+                    "9e4aba55efd9663aad6d950cee2cbd437b67789f",
+                    "b60c9e85564f206bb7f2819c00c1a492afa95773",
+                    "1e743769871810ff52ecdbb33c6699117c31ef54",
+                    "75c699711a32fc2c1e4986cf50e430d72dfd356b",
+                    "4a6181a3030ad4d413c4a98776bfcb7e7af71dd8",
+                    "bf64ef669d8ccf6cbef767d65d50f0fd0f62abdc"):
+    assert fingerprint in legacy_branch
+assert '*) die "Unrecognized legacy usage-tick hash' in legacy_branch
+assert "pg_usage_accounting_v6.marker" in legacy_branch
+assert "DropInPaths" in legacy_branch
+assert "FragmentPath" in legacy_branch
+assert "4a6181a3030ad4d413c4a98776bfcb7e7af71dd8:bf64ef669d8ccf6cbef767d65d50f0fd0f62abdc" in legacy_branch
+assert s.index('cp -a "/etc/systemd/system/$unit" "$BACK/units/"') < s.index('CHANGED=1\nif')
+assert s.index('systemctl stop irangate-pg-usage-tick.timer',s.index('CHANGED=1\nif')) < s.index('bash "$SRC/scripts/install-wireguard-master.sh" --install-only --no-packages')
+assert "5d5bd9bcbe627ca531f753173ed7dee39ad4a5b0" in legacy_branch
+assert 'SURENA_LEGACY_REHEARSED_SHA' in s and 'SURENA_OFFSITE_SSH' in s
+print("LEGACY_V6_SOURCE_GATE_REGRESSION=PASS")
+# Exercise candidate module imports with an obsolete v6 module on sys.path.
+# The namespace overlays an existing file, and PYTHONPATH handles absent
+# modules on v5. Verify the actual legacy-no-journal export path.
+import subprocess, sys, os
+offsite=(ROOT/"legacy-master-offsite-backup.sh").read_text()
+assert 'unshare --mount --propagation private' in offsite
+assert 'mount --bind "$source" "$target"' in offsite
+assert 'export PYTHONPATH="$src/deploy/master/scripts"' in offsite
+assert offsite.index('LEGACY_BACKUP_CANDIDATE_MODULES=PASS') < offsite.index('exec "$bin" --export-encrypted-backup')
+with tempfile.TemporaryDirectory() as tmp:
+    fixture=Path(tmp)
+    candidate=ROOT.parent/"deploy/master/scripts"
+    (fixture/"irangate_local_snapshot.py").write_text("SCHEMA_VERSION=6\n")
+    env=dict(os.environ,PYTHONPATH=str(candidate),PYTHONDONTWRITEBYTECODE="1")
+    probe="""import sys, importlib.util
+from pathlib import Path
+import irangate_local_snapshot as j
+assert j.SCHEMA_VERSION==6 and not hasattr(j,"FINAL_SPOOL")
+# Simulate the private bind overlay without modifying host files.
+sys.modules.pop("irangate_local_snapshot")
+(Path.cwd()/"irangate_local_snapshot.py").write_bytes((Path(sys.argv[1])/"irangate_local_snapshot.py").read_bytes())
+import irangate_local_snapshot as j
+j.FINAL_SPOOL=Path.cwd()/"absent-v7-spool"
+spec=importlib.util.spec_from_file_location("exporter",Path(sys.argv[1])/"irangate-backup-v2-export.py")
+e=importlib.util.module_from_spec(spec);spec.loader.exec_module(e)
+assert e.copy_final_accounting_spool(Path.cwd()) is False
+e.copy_quarantine_evidence(Path.cwd())
+import irangate_uuid_maintenance
+assert not j.FINAL_SPOOL.exists()
+"""
+    subprocess.run([sys.executable,"-B","-c",probe,str(candidate)],cwd=fixture,env=env,check=True)
+print("LEGACY_BACKUP_CANDIDATE_IMPORT_REGRESSION=PASS")
+# Supplemental archive must not duplicate mutable live accounting or logs.
+# The strict canonical exporter captures recoverable state under its lock.
+assert "--exclude=etc/openvpn/logs --exclude=opt/irangate/traffic" in offsite
+assert "--ignore-failed-read" not in offsite
+assert "LEGACY_OFFSITE_RESUMED_BACKUP_VERIFIED" in offsite
+assert 'node_snapshot_summary' in offsite and 'n["failed"]==0' in offsite
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    for name in ("etc/openvpn/logs/openvpn.log","opt/irangate/traffic/usage_state.json","etc/openvpn/server.conf","opt/irangate/database/clients/user.json"):
+        path=root/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text("fixture")
+    out=subprocess.check_output(["tar","-C",tmp,"-cf","-","--exclude=etc/openvpn/logs","--exclude=opt/irangate/traffic","etc","opt"])
+    members=subprocess.check_output(["tar","-tf","-"],input=out,text=False).decode().splitlines()
+    assert "etc/openvpn/server.conf" in members and "opt/irangate/database/clients/user.json" in members
+    assert not any(x.startswith(("etc/openvpn/logs","opt/irangate/traffic")) for x in members)
+print("LEGACY_SUPPLEMENTAL_VOLATILE_EXCLUSION_REGRESSION=PASS")
+
+
+
+# Hourly migration must happen only after a validated encrypted database
+# backup and before starting candidate accounting. Code rollback does not
+# overwrite the live PostgreSQL database with the earlier dump.
+assert s.index('mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"') < s.index('python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply')
+assert s.index('python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply') < s.index('ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE')
+gate=s.split('# Explicit fault injection on the dedicated modern lab only.',1)[1].split('run_wg_probe preflight',1)[0]
+for guard_text in ('SURENA_STAGING_ROLLBACK_REHEARSAL','$(hostname)" == jsjss','-z "$PANEL_DOMAIN"','SURENA_CONFIRM_LOCAL_ONLY','cmp -s "$marker" /etc/machine-id','0:600','STAGING_FAULT=1'):
+    assert guard_text in gate
+print("HOURLY_MIGRATION_UPGRADE_ORDER_AND_LAB_ROLLBACK_GATE=PASS")
+
+# Verify strict management idle proof and idempotent activation planning.
+v7=load("enable-openvpn-final-accounting")
+empty="TITLE\tOpenVPN 2.5\nHEADER\tCLIENT_LIST\tCommon Name\tReal Address\nEND\n"
+assert v7.verified_idle_response(empty)
+for invalid in ("", "ENTER PASSWORD:", empty.replace("END\n",""),
+                empty.replace("END","CLIENT_LIST\talice\t192.0.2.1:1234\nEND")):
+    assert not v7.verified_idle_response(invalid)
+with tempfile.TemporaryDirectory() as tmp:
+    v7.ROOT=Path(tmp)
+    conf=v7.ROOT/"server.conf"
+    status=v7.ROOT/"openvpn-status.log"
+    conf.write_text(f"status {status}\nmanagement 127.0.0.1 7505\nuser nobody\ngroup nogroup\n")
+    configured,key,path=v7.plan(conf)
+    assert key=="management:7505" and path==str(status)
+    conf.write_text(configured)
+    assert v7.plan(conf)[0]==configured
+assert "OPENVPN_V7_AUTO_ACTIVATION_PENDING" in s
+assert "OPENVPN_V7_MAINTENANCE_REQUIRED" not in s
+assert "irangate-openvpn-final-accounting-activate.timer" in s
+assert "irangate-enable-openvpn-final-accounting.py" in s
+assert "OPENVPN_V7_TIMER_WAS_ACTIVE && safe_to_resume && DONE != 1" in s
+assert "install -d -o root -g nogroup -m 0750 \"$OPENVPN_V7_SPOOL\"" in s
+assert "install -d -o root -g root -m 0750 \"$OPENVPN_V7_SPOOL\"" not in s
+assert "Could not pause the OpenVPN V7 activation timer" in s
+service=(ROOT/"irangate-openvpn-final-accounting-activate.service").read_text()
+timer=(ROOT/"irangate-openvpn-final-accounting-activate.timer").read_text()
+assert "ConditionPathExists=/var/lib/surena-openvpn-accounting/activation-pending" in service
+assert "ConditionPathExists=!/var/lib/surena-openvpn-accounting/enabled" in service
+assert "ExecStart=/usr/bin/python3 -I /usr/local/sbin/irangate-enable-openvpn-final-accounting.py --apply --defer-if-busy" in service
+assert "OnUnitActiveSec=60s" in timer
+assert "WantedBy=timers.target" in timer
+
+# Management failures and active sessions must defer, never be mistaken for idle.
+class FakeManagement:
+    def __init__(self,payload): self.payload=payload
+    def __enter__(self): return self
+    def __exit__(self,*args): return False
+    def settimeout(self,value): pass
+    def sendall(self,value): pass
+    def recv(self,size):
+        payload=self.payload
+        self.payload=b""
+        return payload
+with patch.object(v7.socket,"create_connection",return_value=FakeManagement(empty.encode())):
+    v7.require_idle(7505)
+for response in (empty.replace("END\n","CLIENT_LIST\talice\t192.0.2.1:1234\nEND\n"), "ENTER PASSWORD:\n"):
+    with patch.object(v7.socket,"create_connection",return_value=FakeManagement(response.encode())):
+        try:
+            v7.require_idle(7505)
+        except v7.NotIdle:
+            pass
+        else:
+            raise AssertionError("active or unverifiable listener accepted as idle")
+with patch.object(v7.socket,"create_connection",side_effect=OSError("management unavailable")):
+    try:
+        v7.require_idle(7505)
+    except v7.NotIdle:
+        pass
+    else:
+        raise AssertionError("unavailable management socket accepted as idle")
+print("OPENVPN_V7_IDLE_DEFER_AND_IDEMPOTENCE_REGRESSION=PASS")
+
+
+# Candidate and rollback writer allowlist must not accept modified code.
+uuid_gate=load("check-node-uuid-upgrade-lab")
+with tempfile.TemporaryDirectory() as tmp:
+    directory=Path(tmp)
+    (directory/"writer.py").write_bytes(b"reviewed writer")
+    allow={"writer.py":(uuid_gate.blob(b"reviewed writer"),)}
+    uuid_gate.check_code(directory,allow)
+    (directory/"writer.py").write_bytes(b"legacy writer")
+    try:uuid_gate.check_code(directory,allow)
+    except RuntimeError:pass
+    else:raise AssertionError("unreviewed rollback accepted")
+    (directory/"writer.py").unlink()
+    (directory/"real.py").write_bytes(b"reviewed writer")
+    (directory/"writer.py").symlink_to(directory/"real.py")
+    try:uuid_gate.check_code(directory,allow)
+    except RuntimeError:pass
+    else:raise AssertionError("symlink writer accepted")
+uuid_gate.check_code(ROOT.parent/"deploy/master/scripts")
+assert s.index('capture --source "$SRC/deploy/master/scripts"') < s.index('CHANGED=1\nif')
+assert 'UUID continuity failed' in s
+assert 'check --baseline "$BACK/uuid-baseline.json" || return 1' in s
+print("UUID_UPGRADE_AND_ROLLBACK_REVIEWED_WRITERS=PASS")
+
+# The staged full archive can precede a legitimate password rotation. The
+# code-only guard must take the late baseline after stopping the writers,
+# while still rejecting any actual change after the cutover baseline.
+import subprocess
+cutover = s.split("# BEGIN IKEV2 CUTOVER GUARD\n",1)[1].split("# END IKEV2 CUTOVER GUARD",1)[0]
+assert 'credential_hash[' not in s[s.index('declare -a sensitive='):s.index('CHANGED=1\nif')]
+assert s.index('systemctl stop irangate-webpanel',s.index('CHANGED=1\nif')) < s.index('acquire_credential_lock || die')
+assert s.index('acquire_credential_lock || die') < s.index('record_credential_hashes || die') < s.index('save_cutover_credentials || die') < s.index('install -m 0755 "$WORK/build/webpanel"')
+assert s.index('check_credential_hashes || die "IKEv2 credential data changed during code installation"') < s.index('systemctl start irangate-webpanel\nOK=0')
+assert s.index('IKEV2_CUTOVER_CREDENTIAL_CONTINUITY_PASS') < s.index('restore_runtime post-upgrade || die')
+assert 'release_credential_lock\n    if [[ "$CHANGED"' in s
+assert 'timeout 45 ssh' in cutover
+assert '[[ "$expected" == "$actual" ]] || return 1' in cutover
+with tempfile.TemporaryDirectory() as tmp:
+    # Shell fixture, no real /etc, no real secrets or service changes.
+    fixture = r'''
+set -Eeuo pipefail
+CREDENTIAL_LOCK_HELD=0
+credential_files=("$1/users.tsv" "$1/users.conf" "$1/connection.conf")
+credential_lock_path="$1/.credentials.lock"
+printf 'old\n' > "${credential_files[0]}"
+printf 'new-before-cutover\n' > "${credential_files[0]}"
+printf 'conf\n' > "${credential_files[1]}"
+printf 'connection\n' > "${credential_files[2]}"
+acquire_credential_lock
+record_credential_hashes
+check_credential_hashes
+# A separate process cannot take the mutation lock.
+if flock -n "$credential_lock_path" true; then exit 91; fi
+printf 'unexpected\n' > "${credential_files[0]}"
+if check_credential_hashes; then exit 92; fi
+printf 'new-before-cutover\n' > "${credential_files[0]}"
+check_credential_hashes
+rm "${credential_files[1]}"
+if check_credential_hashes; then exit 93; fi
+printf 'conf\n' > "${credential_files[1]}"
+check_credential_hashes
+release_credential_lock
+flock -n "$credential_lock_path" true
+'''
+    subprocess.run(["bash","-c",cutover+"\n"+fixture,"fixture",tmp],check=True)
+print("IKEV2_CUTOVER_LATE_BASELINE_AND_LOCK_REGRESSION=PASS")
+
+# Bounded retry for changing live counts; never accept rejected identities
+# or persistently missing sessions. Exercise the actual embedded function.
+import ast
+import time
+from types import SimpleNamespace
+probe=s.split("<<'PY_LEGACY_STATUS'\n",1)[1].split("\nPY_LEGACY_STATUS",1)[0]
+fn=next(n for n in ast.parse(probe).body if isinstance(n,ast.FunctionDef) and n.name=="verify_legacy_status")
+scope={"time":time}
+exec(compile(ast.Module(body=[fn],type_ignores=[]),"<legacy-status-probe>","exec"),scope)
+verify=scope["verify_legacy_status"]
+samples=iter([(11,0),(10,0),(12,0)])
+sleeps=[]
+collector=SimpleNamespace(read_status_files=lambda:[None]*12,
+    choose_snapshot=lambda rows:(lambda v:({"sessions":[None]*v[0]},v[1],"management_status3"))(next(samples)))
+verify(collector,attempts=3,pause=sleeps.append)
+assert sleeps==[3,3]
+for count,rejected in ((11,0),(12,1)):
+    collector.choose_snapshot=lambda rows,c=count,r=rejected:({"sessions":[None]*c},r,"management_status3")
+    try:
+        verify(collector,attempts=2,pause=lambda seconds:None)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("unsafe legacy status accepted")
+print("LEGACY_OPENVPN_CHURN_RETRY_REGRESSION=PASS")
+
+
+# Managed menu dispatch: use the exact release channel and safe upgrader,
+# never the old checkout repair or a recursively acquired upgrade lock.
+menu=(ROOT/"ovp-panel").read_text()
+managed=menu.split("# BEGIN MANAGED MENU UPDATE\n",1)[1].split("# END MANAGED MENU UPDATE",1)[0]
+assert 'branch=perf/pg-accounting-scale' in managed
+assert 'git ls-remote --exit-code' in managed
+assert 'd["status"]=="ahead"' in managed and 'd["merge_base_commit"]["sha"]==sys.argv[2]' in managed
+assert 'flock' not in managed
+assert managed.index('MANAGED_UPDATE_NO_NEW_SOURCE') < managed.index('bash "$work/upgrade.sh" --apply "$latest"')
+# Managed WireGuard prefers a secured external probe, but supports the
+# explicit local-recovery path when no probe is installed. The safe updater
+# retains its mandatory local runtime gates in either case.
+assert 'unset SURENA_WG_PROBE SURENA_ALLOW_LOCAL_WG_RECOVERY' in managed
+assert 'probe=/etc/irangate/update-wg-probe' in managed
+assert 'if [[ -e "$probe" || -L "$probe" ]]' in managed
+assert 'export SURENA_WG_PROBE="$probe"' in managed
+assert 'export SURENA_ALLOW_LOCAL_WG_RECOVERY=1' in managed
+assert 'Configured WireGuard external-client probe is unsafe or not executable' in managed
+assert 'managed_update_panel apply\n        return $?' in menu
+assert '--check-update)' in menu
+with tempfile.TemporaryDirectory() as tmp:
+    import subprocess
+    root=Path(tmp)
+    current="a"*40
+    adopted="b"*40
+    (root/"CURRENT").write_text(current+"\n")
+    (root/"MENU_BASELINE").write_text(current+" "+adopted+"\n")
+    (root/"MENU_BASELINE").chmod(0o600)
+    fixture=managed.replace("/opt/surena-releases/CURRENT",str(root/"CURRENT")).replace("/opt/surena-releases/MENU_BASELINE",str(root/"MENU_BASELINE"))
+    fixture=fixture.replace('== 0:600','== "$(id -u):600"').replace('== 0 ]]','== "$(id -u)" ]]')
+    stub="git() { printf '%s\\t%s\\n' '"+adopted+"' refs/heads/perf/pg-accounting-scale; }\n"
+    result=subprocess.run(["bash","-c",stub+fixture+"\nmanaged_update_panel apply"],check=True,capture_output=True,text=True)
+    assert "MANAGED_UPDATE_NO_NEW_SOURCE" in result.stdout
+    assert (root/"CURRENT").read_text()==current+"\n"
+print("MANAGED_MENU_UPDATE_NOOP_REGRESSION=PASS")
+
+assert 'SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest"' in managed
+assert s.index('flock -n 9 || die "Concurrent upgrade detected"') < s.index('Installed release changed since menu confirmation') < s.index('CHANGED=1\nif')
+print("MANAGED_UPDATE_RELEASE_LEASE=PASS")

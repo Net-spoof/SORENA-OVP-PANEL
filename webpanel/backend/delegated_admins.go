@@ -250,37 +250,44 @@ func delegatedOwnsClient(username, name string) bool {
 	return owner != "" && strings.EqualFold(owner, username)
 }
 
+// Read only per-client totals, using integer decoding. Missing or malformed
+// rows are unknown, not zero; callers must preserve their accounting baseline.
 func delegatedGlobalUsageMap() map[string]int64 {
 	path := filepath.Join(DataBaseDir, "traffic", "global_usage_totals.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return map[string]int64{}
+		return nil
 	}
 
-	var root map[string]interface{}
-	if json.Unmarshal(data, &root) != nil {
-		return map[string]int64{}
+	var root struct {
+		Totals map[string]json.RawMessage `json:"totals"`
 	}
-	totals, _ := root["totals"].(map[string]interface{})
-	result := map[string]int64{}
-
-	for rawName, raw := range totals {
-		row, _ := raw.(map[string]interface{})
-		if row == nil {
+	if json.Unmarshal(data, &root) != nil || root.Totals == nil {
+		return nil
+	}
+	result := make(map[string]int64, len(root.Totals))
+	for rawName, raw := range root.Totals {
+		var row struct {
+			Total *int64 `json:"total"`
+			RX    *int64 `json:"rx"`
+			TX    *int64 `json:"tx"`
+		}
+		if json.Unmarshal(raw, &row) != nil {
 			continue
 		}
-		total := delegatedInt64(row["total"])
-		if total <= 0 {
-			total = delegatedInt64(row["rx"]) + delegatedInt64(row["tx"])
+		var total int64
+		switch {
+		case row.Total != nil && *row.Total >= 0:
+			total = *row.Total
+		case row.Total == nil && row.RX != nil && row.TX != nil &&
+			*row.RX >= 0 && *row.TX >= 0 && *row.RX <= int64(1<<63-1)-*row.TX:
+			total = *row.RX + *row.TX
+		default:
+			continue
 		}
-		if total < 0 {
-			total = 0
-		}
-		key := strings.TrimSpace(rawName)
-		if key != "" {
-			// Existing client identity is exact/case-sensitive. Never merge
-			// meeee and Meeee into one delegated-admin quota bucket.
-			result[key] = total
+		// Existing client identity is exact/case-sensitive.
+		if rawName != "" && strings.TrimSpace(rawName) == rawName {
+			result[rawName] = total
 		}
 	}
 	return result
@@ -323,37 +330,48 @@ func delegatedEffectiveReason(admin DelegatedAdmin, now time.Time) string {
 	return ""
 }
 
-func updateDelegatedUsageRecord(admin *DelegatedAdmin, global map[string]int64) {
+func updateDelegatedUsageRecord(admin *DelegatedAdmin, global map[string]int64) bool {
+	changed := false
 	if admin.UsageSnapshots == nil {
 		admin.UsageSnapshots = map[string]int64{}
 	}
 
 	for _, clientName := range delegatedOwnedClientNames(admin.Username) {
 		key := strings.TrimSpace(clientName)
-		current := global[key]
+		current, present := global[key]
+		if !present {
+			continue // a failed or incomplete mirror is not a counter reset
+		}
 		previous, exists := admin.UsageSnapshots[key]
 		if !exists {
 			// New ownership starts from the current global counter. Future deltas are charged.
 			admin.UsageSnapshots[key] = current
+			changed = true
 			continue
 		}
 		if current > previous {
 			admin.TrafficUsedBytes += current - previous
 		}
 		// A per-client traffic reset must never refund the delegated-admin pool.
-		admin.UsageSnapshots[key] = current
+		if current != previous {
+			admin.UsageSnapshots[key] = current
+			changed = true
+		}
 	}
 
 	if admin.TrafficUsedBytes < 0 {
 		admin.TrafficUsedBytes = 0
+		changed = true
 	}
+	return changed
 }
 
 func refreshDelegatedAdmin(username string, enforce bool) (DelegatedAdmin, error) {
+	delegatedAdminsMu.Lock()
+	// Read after taking the lock so concurrent refreshes cannot apply an older
+	// file snapshot after a newer one.
 	global := delegatedGlobalUsageMap()
 	now := time.Now().UTC()
-
-	delegatedAdminsMu.Lock()
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		delegatedAdminsMu.Unlock()
@@ -395,8 +413,6 @@ func refreshDelegatedAdmin(username string, enforce bool) (DelegatedAdmin, error
 }
 
 func reconcileAllDelegatedAdmins(force bool) {
-	global := delegatedGlobalUsageMap()
-	now := time.Now().UTC()
 
 	type enforcement struct {
 		username string
@@ -407,6 +423,8 @@ func reconcileAllDelegatedAdmins(force bool) {
 	actions := make([]enforcement, 0)
 
 	delegatedAdminsMu.Lock()
+	global := delegatedGlobalUsageMap()
+	now := time.Now().UTC()
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		delegatedAdminsMu.Unlock()
@@ -420,7 +438,9 @@ func reconcileAllDelegatedAdmins(force bool) {
 		beforeSuspended := admins[i].Suspended
 		beforeReason := admins[i].SuspendReason
 
-		updateDelegatedUsageRecord(&admins[i], global)
+		if updateDelegatedUsageRecord(&admins[i], global) {
+			changed = true // persist reset/new baselines even without a usage delta
+		}
 		reason := delegatedEffectiveReason(admins[i], now)
 		admins[i].Suspended = reason != ""
 		admins[i].SuspendReason = reason
@@ -442,6 +462,8 @@ func reconcileAllDelegatedAdmins(force bool) {
 	if changed {
 		if err := saveDelegatedAdminsLocked(admins); err != nil {
 			log.Printf("Delegated admin monitor: save failed: %v", err)
+			delegatedAdminsMu.Unlock()
+			return // do not apply transitions that were not persisted
 		}
 	}
 	delegatedAdminsMu.Unlock()
@@ -697,6 +719,8 @@ func resumeDelegatedAdminClients(username string) {
 }
 
 func stampDelegatedClientOwner(name, username string) error {
+	delegatedAdminsMu.Lock()
+	defer delegatedAdminsMu.Unlock()
 	client, err := readDelegatedClientData(name)
 	if err != nil {
 		return err
@@ -712,9 +736,7 @@ func stampDelegatedClientOwner(name, username string) error {
 	}
 
 	// Baseline current traffic immediately so a later traffic reset cannot refund the pool.
-	current := delegatedGlobalUsageMap()[strings.ToLower(name)]
-	delegatedAdminsMu.Lock()
-	defer delegatedAdminsMu.Unlock()
+	current, present := delegatedGlobalUsageMap()[name]
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		return err
@@ -726,7 +748,15 @@ func stampDelegatedClientOwner(name, username string) error {
 	if admins[idx].UsageSnapshots == nil {
 		admins[idx].UsageSnapshots = map[string]int64{}
 	}
-	admins[idx].UsageSnapshots[name] = current
+	if _, exists := admins[idx].UsageSnapshots[name]; !exists {
+		// This path is called only after a successful new-client create; its
+		// initial lifetime usage is zero if PG has not published the row yet.
+		if present {
+			admins[idx].UsageSnapshots[name] = current
+		} else {
+			admins[idx].UsageSnapshots[name] = 0
+		}
+	}
 	admins[idx].UpdatedAt = time.Now().UTC()
 	return saveDelegatedAdminsLocked(admins)
 }

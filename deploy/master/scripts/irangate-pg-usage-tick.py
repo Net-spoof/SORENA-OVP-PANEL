@@ -55,6 +55,265 @@ def load_fresh_node_json(path, max_age_seconds=90):
     return load_json(path)
 
 
+def load_lab_node_uuid_snapshot(path):
+    """Test-only complete live inventory and retained finals."""
+    import ipaddress,re
+    if not path.is_file() or abs(time.time()-path.stat().st_mtime)>90:
+        raise ValueError("missing or stale UUID lab snapshot")
+    return parse_lab_node_uuid_snapshot(json.loads(path.read_text()))
+
+
+def parse_lab_node_uuid_snapshot(data,expected_source="uuid-qa"):
+    import ipaddress,re
+    if not isinstance(data,dict) or data.get("version")!=1 or data.get("complete") is not True:
+        raise ValueError("incomplete UUID lab snapshot")
+    source=data.get("node_id")
+    if source!=expected_source:
+        raise ValueError("unexpected UUID test source")
+    events=data.get("events")
+    if not isinstance(events,list) or len(events)>30000:
+        raise ValueError("invalid UUID lab batch")
+    merged={}
+    for e in events:
+        token=e["event_id"];name=e["client_name"];epoch=e["connected_since_time_t"]
+        remote=e["real_address"];vip=e["virtual_ip"]
+        rx=e["bytes_received"];tx=e["bytes_sent"];final=e["final"]
+        if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+            raise ValueError("invalid UUID")
+        if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name) or name in (".",".."):
+            raise ValueError("invalid client")
+        if type(epoch) is not int or not 946684800<=epoch<=time.time()+60:
+            raise ValueError("invalid connection epoch")
+        host,sep,port=remote.rpartition(":")
+        if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
+            raise ValueError("invalid endpoint")
+        addr=str(ipaddress.ip_address(host.strip("[]")))
+        if remote!=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port)):
+            raise ValueError("noncanonical endpoint")
+        if str(ipaddress.IPv4Address(vip))!=vip:
+            raise ValueError("invalid virtual address")
+        if type(final) is not bool or any(type(v) is not int for v in (rx,tx)) or min(rx,tx)<0 or rx+tx>2**63-1:
+            raise ValueError("invalid UUID counters")
+        if type(e["total_bytes"]) is not int or e["total_bytes"]!=rx+tx:
+            raise ValueError("invalid total")
+        identity=(name,epoch,remote,vip)
+        if token in merged:
+            old_identity,old=merged[token]
+            if old_identity!=identity or old["connected"]==(not final):
+                raise ValueError("duplicate or conflicting UUID")
+            if final:
+                if rx<old["current_received"] or tx<old["current_sent"]:
+                    raise ValueError("final below live")
+            else:
+                if rx>old["current_received"] or tx>old["current_sent"]:
+                    raise ValueError("live above final")
+                continue
+        row=dict(_source_id=source,_node_uuid=token,client_name=name,
+            current_received=rx,current_sent=tx,current_total=rx+tx,
+            connected=not final,real_address=remote,virtual_ip=vip,
+            connected_since=datetime.fromtimestamp(epoch,timezone.utc).isoformat(),
+            session_id=token,_node_identity=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest(),
+            _node_event={k:e[k] for k in ("event_id","client_name","connected_since_time_t","real_address","virtual_ip","bytes_received","bytes_sent","total_bytes")})
+        merged[token]=(identity,row)
+    return source,[row for _,row in merged.values()]
+
+
+def runtime_lab_config():
+    """Machine-bound, one fresh QA client only; never production activation."""
+    import re,stat
+    marker=Path("/etc/surena-isolated-test")
+    config=Path("/etc/surena-node-uuid-runtime-lab.json")
+    for p in (marker,config):
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
+            raise RuntimeError("invalid root-only lab marker")
+    if (os.geteuid()!=0 or os.uname().nodename!="jsjss" or
+            marker.read_bytes()!=Path("/etc/machine-id").read_bytes() or
+            Path("/opt/surena-releases/CURRENT").read_text().strip()!="cb28a45d83355ab2695eec942a2f67b2b0120c80"):
+        raise RuntimeError("wrong runtime lab host/release")
+    data=json.loads(config.read_text())
+    if (data.get("node_id")!="sweden-qa" or not re.fullmatch(r"surenaext[0-9a-f]{12}",data.get("client_name",""))
+            or type(data.get("not_before")) is not int or data["not_before"]>time.time()+60
+            or type(data.get("main_ack",False)) is not bool):
+        raise RuntimeError("invalid runtime lab configuration")
+    return data
+
+def verify_uuid_legacy_boundary(cur,source,persistent):
+    """Reject missing, mutable or orphaned legacy watermarks."""
+    cur.execute("SELECT to_regclass('public.surena_node_uuid_legacy_seal')")
+    has_seal=cur.fetchone()[0] is not None
+    if persistent and has_seal:
+        cur.execute("""SELECT EXISTS(
+            SELECT 1 FROM traffic_sources s LEFT JOIN clients c USING(client_name)
+            LEFT JOIN public.surena_node_uuid_legacy_seal m
+            ON m.node_id=s.source_id AND m.client_name=s.client_name
+            WHERE s.source_id=%s AND (c.client_name IS NULL OR
+                (c.block_reason IS DISTINCT FROM 'deleted' AND m.client_name IS NULL) OR
+                (m.client_name IS NOT NULL AND
+                 (s.connected OR (s.rx_bytes,s.tx_bytes,s.total_bytes) IS DISTINCT FROM
+                                (m.rx_bytes,m.tx_bytes,m.total_bytes))))
+            UNION ALL
+            SELECT 1 FROM public.surena_node_uuid_legacy_seal m
+            LEFT JOIN traffic_sources s ON s.source_id=m.node_id AND s.client_name=m.client_name
+            WHERE m.node_id=%s AND s.client_name IS NULL)""",(source,source))
+    else:
+        cur.execute("""SELECT EXISTS(SELECT 1 FROM traffic_sources s LEFT JOIN clients c USING(client_name)
+            WHERE s.source_id=%s AND (c.client_name IS NULL OR c.block_reason IS DISTINCT FROM 'deleted'))""",(source,))
+    if cur.fetchone()[0]:
+        raise RuntimeError("Legacy source history present: UUID cutover refused")
+
+
+def persistent_lab_config(db):
+    """Durable, database-bound activation on the isolated master only.
+
+    The marker alone never enables accounting. PostgreSQL owns the mode;
+    a mismatched disk/database pair must not fall back to legacy billing.
+    """
+    import stat
+    marker=Path("/etc/surena-node-uuid-persistent-lab.json")
+    try:
+        with db.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SELECT to_regclass('public.surena_node_uuid_mode')")
+            exists=cur.fetchone()[0] is not None
+            if exists:
+                cur.execute("SELECT node_id,not_before,machine_id FROM public.surena_node_uuid_mode ORDER BY node_id")
+                rows=cur.fetchall()
+            else:rows=[]
+    finally:db.rollback()
+    if not rows and not os.path.lexists(marker):
+        return None
+    if len(rows)!=1 or not os.path.lexists(marker):
+        raise RuntimeError("UUID mode database/marker mismatch")
+    host_marker=Path("/etc/surena-isolated-test")
+    for p in (marker,host_marker):
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
+            raise RuntimeError("invalid persistent lab marker")
+    machine=Path("/etc/machine-id").read_text().strip()
+    if os.geteuid()!=0 or os.uname().nodename!="jsjss" or host_marker.read_text().strip()!=machine:
+        raise RuntimeError("persistent UUID mode is lab-only")
+    sid,epoch,mid=rows[0]
+    expected=dict(node_id="sweden-qa",not_before=epoch,machine_id=machine)
+    if (sid!="sweden-qa" or mid!=machine or type(epoch) is not int
+            or not 946684800<=epoch<=time.time()+60
+            or json.loads(marker.read_text())!=expected):
+        raise RuntimeError("persistent UUID activation mismatch")
+    return dict(expected,persistent=True,main_ack=True)
+
+
+def fetch_runtime_lab_snapshot(config):
+    import re,urllib.request
+    nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
+    matches=[n for n in nodes if n["id"]=="sweden-qa"]
+    if len(matches)!=1:
+        raise ValueError("node inventory changed")
+    n=matches[0]
+    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!="13.61.148.112"
+            or not n["token"] or not n["enabled"] or n["is_local"]):
+        raise ValueError("node transport changed")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def page(path):
+        req=urllib.request.Request("http://127.0.0.1:5024"+path,
+            headers={"Authorization":"Bearer "+n["token"],"Cache-Control":"no-cache"})
+        with opener.open(req,timeout=5) as response:
+            raw=response.read(12*1024*1024+1)
+        if len(raw)>12*1024*1024:raise ValueError("oversized response")
+        obj=json.loads(raw)
+        if obj.get("success") is not True or obj.get("capture_only") is not True or obj.get("version")!=1 or not isinstance(obj.get("events"),list):
+            raise ValueError("invalid capture response")
+        return obj
+    obj=page("/accounting/live-batch")
+    if obj.get("complete") is not True:raise ValueError("incomplete live inventory")
+    events=[]
+    for e in obj["events"]:
+        if not re.fullmatch(r"surenaext[0-9a-f]{12}",e["client_name"]) or (not config.get("persistent") and e["client_name"]!=config["client_name"]):
+            raise ValueError("unexpected live client during isolated rehearsal")
+        events.append(dict(e,final=False))
+    after=""
+    for _ in range(8):
+        obj=page("/accounting/finals?limit=128&after="+after)
+        if config.get("persistent"):
+            # Old lab finals belong to the legacy epoch. Leave them intact.
+            events.extend(dict(e,final=True) for e in obj["events"]
+                          if e["connected_since_time_t"]>=config["not_before"])
+        else:
+            events.extend(dict(e,final=True) for e in obj["events"] if e["client_name"]==config["client_name"])
+        cursor=obj["next_after"]
+        if cursor is None:break
+        if not isinstance(cursor,str) or not re.fullmatch(r"[0-9a-f]{32}",cursor) or cursor<=after:
+            raise ValueError("invalid final cursor")
+        after=cursor
+    else:raise ValueError("final page budget exceeded")
+    if any(not re.fullmatch(r"surenaext[0-9a-f]{12}",e["client_name"]) or type(e.get("connected_since_time_t")) is not int or e["connected_since_time_t"]<config["not_before"] for e in events):
+        raise ValueError("pre-cutover session refused")
+    return parse_lab_node_uuid_snapshot(dict(version=1,complete=True,node_id="sweden-qa",events=events),"sweden-qa")[1]
+
+
+def committed_runtime_ack_rows(dsn,rows):
+    """Select exact committed final watermarks using a separate read-only connection."""
+    pending={("sweden-qa@v7-"+r["_node_uuid"],r["client_name"]):r
+             for r in rows if not r["connected"]}
+    if not pending:return []
+    db=psycopg2.connect(dsn,connect_timeout=5)
+    try:
+        db.set_session(readonly=True)
+        with db.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout='5s'")
+            found=execute_values(cur,"""SELECT s.source_id,s.client_name,s.session_fingerprint,
+                s.rx_bytes,s.tx_bytes,s.total_bytes,s.connected,c.block_reason
+                FROM public.traffic_sources s JOIN (VALUES %s) AS v(source_id,client_name)
+                USING(source_id,client_name) JOIN public.clients c USING(client_name)""",
+                sorted(pending),page_size=500,fetch=True)
+        out=[]
+        for sid,name,fp,rx,tx,total,connected,reason in found:
+            r=pending[(sid,name)]
+            if (reason!="deleted" and connected is False and fp=="node-uuid-final:"+r["_node_identity"]
+                    and (rx,tx,total)==(r["current_received"],r["current_sent"],r["current_total"])):
+                out.append(r["_node_event"])
+        return out
+    finally:
+        db.close()
+
+def acknowledge_runtime_finals(dsn,config,rows):
+    """Only invoked after the main accounting transaction commits.
+
+    Lab receipts retain raw final/start evidence on disk. Neither older
+    shadow receipts nor unmatched/retired accounts are acknowledged here.
+    """
+    import urllib.request
+    events=committed_runtime_ack_rows(dsn,rows)
+    if not events:return
+    nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
+    matches=[n for n in nodes if n["id"]=="sweden-qa"]
+    if len(matches)!=1:raise ValueError("node inventory changed")
+    n=matches[0]
+    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!="13.61.148.112"
+            or not n["token"] or not n["enabled"] or n["is_local"]):
+        raise ValueError("node transport changed")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Keep ACK work bounded per tick. Unacknowledged finals stay on node.
+    batch=events[:128]
+    if any(not config.get("persistent") and e["client_name"]!=config["client_name"] for e in batch):
+        raise ValueError("unexpected acknowledgement account")
+    req=urllib.request.Request("http://127.0.0.1:5024/accounting/main-lab-ack-batch",
+        data=json.dumps(batch,separators=(",",":")).encode(),method="POST",
+        headers={"Authorization":"Bearer "+n["token"],"Content-Type":"application/json"})
+    with opener.open(req,timeout=5) as response:
+        raw=response.read(128*1024+1)
+    if len(raw)>128*1024:raise ValueError("oversized ack response")
+    obj=json.loads(raw)
+    if obj.get("success") is not True or obj.get("version")!=1:
+        raise ValueError("invalid ack response")
+    accepted=obj["accepted"]
+    refused=obj["refused"]
+    if (not isinstance(accepted,list) or not isinstance(refused,list)
+            or not all(a.get("success") is True and a.get("evidence_retained") is True for a in accepted)
+            or sorted([a["event_id"] for a in accepted]+refused)!=sorted(e["event_id"] for e in batch)):
+        raise ValueError("incomplete ack response")
+    print("NODE_MAIN_LAB_ACK",len(accepted),"pending",len(refused),flush=True)
+
+
 def load_ike_snapshot(path, max_age_seconds=90):
     """Distinguish a verified empty inventory from missing/partial data."""
     try:
@@ -98,6 +357,13 @@ def v5_should_baseline_local(is_migration, source, historical_local, existing_to
     the v5 marker is written follow the usual first-sample policy.
     """
     return bool(is_migration and source == "local")
+
+
+def empty_v5_initialization_safe(snapshot_valid, quarantined, items, known_clients, canonical_inventory):
+    # Explicit fresh-install path only. A populated or ambiguous runtime
+    # must continue through the existing conservative migration workflow.
+    return (snapshot_valid and not quarantined and not items
+            and not known_clients and not canonical_inventory)
 
 
 def write_accounting_v5_marker():
@@ -299,6 +565,8 @@ def counter_mode(source):
 def counter_epoch_key(source, x, session):
     """Return a durable accounting stream key for one counter epoch."""
     source = str(source or "").strip()
+    if "_node_uuid" in x:
+        return source+"@v7-"+x["_node_uuid"]
     if source == "wireguard":
         identity = str(x.get("session_id") or "")
         if len(identity) != 32 or any(c not in "0123456789abcdef" for c in identity):
@@ -528,6 +796,12 @@ def self_test_accounting_identity():
         proof.write_text(json.dumps(meta))
         os.utime(p,(then-120,then-120))
         assert load_ike_snapshot(p) == ([],False,None)
+    assert empty_v5_initialization_safe(True,0,[],{},False)
+    assert not empty_v5_initialization_safe(False,0,[],{},False)
+    assert not empty_v5_initialization_safe(True,1,[],{},False)
+    assert not empty_v5_initialization_safe(True,0,[{}],{},False)
+    assert not empty_v5_initialization_safe(True,0,[],{"old":None},False)
+    assert not empty_v5_initialization_safe(True,0,[],{},True)
     assert tracked_local_delta(None,100,20)==(100,20,100,20,120)
     assert tracked_local_delta(("s",100,20,120),130,25)==(130,25,30,5,35)
     assert tracked_local_delta(("s",130,25,155),100,20)==(130,25,0,0,0)
@@ -536,19 +810,46 @@ def self_test_accounting_identity():
 ap = argparse.ArgumentParser()
 ap.add_argument("--apply", action="store_true")
 ap.add_argument("--verbose", action="store_true")
+ap.add_argument("--initialize-empty-local-v5", action="store_true",
+                help="Fresh install only: finish migration with verified empty inventory")
 ap.add_argument("--self-test", action="store_true")
+ap.add_argument("--node-uuid-lab", action="store_true", help="Disposable database integration only")
+ap.add_argument("--node-uuid-runtime-lab",action="store_true",help="One fresh QA account on isolated master only")
 args = ap.parse_args()
 
 if args.self_test:
     self_test_accounting_identity()
     raise SystemExit(0)
 
+if args.initialize_empty_local_v5 and not args.apply:
+    ap.error("--initialize-empty-local-v5 requires --apply")
+
 import psycopg2  # production-only dependency; self-test needs no live DB
 from psycopg2.extras import execute_values
+
+# Reject the lab path before collecting or touching any runtime.
+if args.node_uuid_lab:
+    settings=psycopg2.extensions.parse_dsn(load_env()["IRANGATE_DB_DSN"])
+    if (ENV==Path("/etc/irangate-db.env") or settings.get("dbname")!="surena_node_final_test"
+            or not settings.get("host","").startswith("/var/tmp/surena-final-pg.")):
+        raise RuntimeError("UUID lab flag requires dedicated local test DB and filesystem")
+
+runtime_config=runtime_lab_config() if args.node_uuid_runtime_lab else None
+if runtime_config and (args.node_uuid_lab or not args.apply):
+    raise RuntimeError("runtime lab requires exclusive apply mode")
 
 # Serialize snapshot and commit, including reset-triggered manual ticks.
 tick_lock = open("/run/lock/irangate-pg-usage-tick.lock", "a")
 fcntl.flock(tick_lock, fcntl.LOCK_EX)
+env=load_env()
+conn=psycopg2.connect(env["IRANGATE_DB_DSN"],connect_timeout=5)
+conn.autocommit=False
+if ENV==Path("/etc/irangate-db.env"):
+    persistent_config=persistent_lab_config(conn)
+    if persistent_config:
+        if runtime_config or args.node_uuid_lab:
+            raise RuntimeError("persistent mode and temporary QA mode cannot coexist")
+        runtime_config=persistent_config
 items = []
 if args.apply and WIREGUARD_TOOL.is_file():
     try:
@@ -572,11 +873,31 @@ for x in local_rows:
 final_batch = final_events()
 items.extend(row for _,row in final_batch)
 
+lab_source=None
+lab_rows=[]
+lab_complete=False
+if args.node_uuid_lab:
+    lab_source,lab_rows=load_lab_node_uuid_snapshot(NODE.with_name("node_uuid_lab_stats.json"))
+    lab_complete=True
+elif runtime_config:
+    lab_source="sweden-qa"
+    try:
+        lab_rows=fetch_runtime_lab_snapshot(runtime_config)
+        lab_complete=True
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError) as exc:
+        print("NODE_UUID_LAB_FETCH_DEFERRED",type(exc).__name__)
+        # Never fall back to legacy counters for the migrated source.
+        # Other sources still get their normal accounting transaction.
 for x in load_fresh_node_json(NODE):
+    if "_node_uuid" in x:
+        raise ValueError("UUID counter in legacy snapshot")
     x["_source_id"] = str(
         pick(x, "source_id", "node_id", "node_name", "node") or "node"
     )
+    if x["_source_id"]==lab_source:
+        continue
     items.append(x)
+items.extend(lab_rows)
 
 ike_rows, ike_snapshot_complete, ike_sample_time = load_ike_snapshot(IKEV2)
 for x in ike_rows:
@@ -590,10 +911,6 @@ if args.apply and WIREGUARD_TOOL.is_file():
             raise ValueError("malformed WireGuard snapshot")
         x["_source_id"] = "wireguard"
         items.append(x)
-
-env = load_env()
-conn = psycopg2.connect(env["IRANGATE_DB_DSN"])
-conn.autocommit = False
 
 migration_mode = not ACCOUNTING_V2_MARKER.exists()
 local_session_v3_migration = not ACCOUNTING_V3_MARKER.exists()
@@ -618,10 +935,44 @@ with conn.cursor() as cur:
     cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
     cur.execute("SELECT client_name,block_reason FROM clients")
     known_clients = {name:reason for name,reason in cur.fetchall()}
+    if args.node_uuid_lab or runtime_config:
+        if runtime_config:
+            verify_uuid_legacy_boundary(cur,lab_source,bool(runtime_config.get("persistent")))
+        else:
+            cur.execute("SELECT EXISTS(SELECT 1 FROM traffic_sources WHERE source_id=%s)",(lab_source,))
+            if cur.fetchone()[0]:
+                raise RuntimeError("Legacy source history present: UUID cutover refused")
+        expected_names={lab_source+"@v7-"+r["_node_uuid"]:r["client_name"] for r in lab_rows}
+        if expected_names:
+            cur.execute("SELECT source_id,client_name FROM traffic_sources WHERE source_id=ANY(%s)",(list(expected_names),))
+            if any(expected_names[sid]!=name for sid,name in cur.fetchall()):
+                raise RuntimeError("UUID reused for different account")
     canonical_dir = Path("/opt/irangate/database/clients")
     if not canonical_dir.is_dir():
         raise RuntimeError("Canonical client inventory missing")
-    canonical_names = {p.stem for p in canonical_dir.glob("*.json") if p.is_file()}
+    if args.initialize_empty_local_v5:
+        if not empty_v5_initialization_safe(
+                local_snapshot_valid, local_quarantined, items, known_clients,
+                any(canonical_dir.glob("*.json"))):
+            raise RuntimeError("Fresh V5 initialization refused: nonempty or unverified inventory")
+        cur.execute("""SELECT EXISTS(SELECT 1 FROM traffic_totals)
+            OR EXISTS(SELECT 1 FROM traffic_sources)
+            OR EXISTS(SELECT 1 FROM traffic_totals_audit)
+            OR EXISTS(SELECT 1 FROM active_sessions)""")
+        if cur.fetchone()[0]:
+            raise RuntimeError("Fresh V5 initialization refused: existing accounting history")
+    # Only unknown names need a canonical-file lookup. Never accept a path
+    # outside the inventory; cache both hits and misses for this transaction.
+    canonical_names = set()
+    checked_names = set()
+    for x in items:
+        name = str(name_of(x) or "").strip()
+        if not name or name.upper() == "UNDEF" or name in known_clients or name in checked_names:
+            continue
+        checked_names.add(name)
+        filename = name + ".json"
+        if Path(filename).name == filename and (canonical_dir / filename).is_file():
+            canonical_names.add(name)
     if local_session_v3_migration:
         cur.execute("""
             SELECT EXISTS (
@@ -646,16 +997,15 @@ with conn.cursor() as cur:
 
     cur.execute("DELETE FROM active_sessions WHERE last_seen < now() - interval '90 seconds'")
 
-    # Full snapshot sync: remove old active sessions for sources seen in this tick.
-    # This prevents reconnect/port-change stale sessions from creating false
-    # connection-limit violations. Accounting source ids are intentionally
-    # separate from these runtime source ids for IKEv2 session epochs.
+    # Authoritative sources replace their presence inventory. Reconcile only
+    # missing keys below instead of deleting and reinserting every live row.
+    # Accounting stream ids remain separate from runtime source ids.
     snapshot_sources = sorted(
         set(["local", "wireguard"])
         | {str(x.get("_source_id")) for x in items if x.get("_source_id") and x.get("_source_id") != "ikev2"}
         | ({"ikev2"} if ike_snapshot_complete else set())
+        | ({lab_source} if lab_complete else set())
     )
-    cur.execute("DELETE FROM active_sessions WHERE source_id = ANY(%s)",(snapshot_sources,))
     if ike_snapshot_complete:
         # Only presence flags change. Reinsert observed live epochs below;
         # historical counters and deduplication identities stay untouched.
@@ -683,10 +1033,16 @@ with conn.cursor() as cur:
         stream_keys.add((counter_epoch_key(source,x,session_of(x)),name))
         names.add(name)
     if names:
-        execute_values(cur,"INSERT INTO clients(client_name,display_name,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,n) for n in sorted(names)],template="(%s,%s,now())",page_size=500)
-        execute_values(cur,"INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,) for n in sorted(names)],template="(%s,0,0,0,now())",page_size=500)
+        new_names = sorted(names.difference(known_clients))
+        if new_names:
+            execute_values(cur,"INSERT INTO clients(client_name,display_name,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,n) for n in new_names],template="(%s,%s,now())",page_size=500)
         cur.execute("SELECT client_name,total_bytes FROM traffic_totals WHERE client_name=ANY(%s)",(sorted(names),))
         aggregate_totals = dict(cur.fetchall())
+        missing_totals = sorted(names.difference(aggregate_totals))
+        if missing_totals:
+            execute_values(cur,"INSERT INTO traffic_totals(client_name,rx_bytes,tx_bytes,total_bytes,updated_at) VALUES %s ON CONFLICT(client_name) DO NOTHING",[(n,) for n in missing_totals],template="(%s,0,0,0,now())",page_size=500)
+            cur.execute("SELECT client_name,total_bytes FROM traffic_totals WHERE client_name=ANY(%s)",(missing_totals,))
+            aggregate_totals.update(cur.fetchall())
         ledger = {(source,name):(session,rx,tx,total) for source,name,session,rx,tx,total in execute_values(cur,"""SELECT t.source_id,t.client_name,t.session_fingerprint,t.rx_bytes,t.tx_bytes,t.total_bytes FROM traffic_sources t JOIN (VALUES %s) AS k(source_id,client_name) USING(source_id,client_name) FOR UPDATE OF t""",sorted(stream_keys),page_size=500,fetch=True)}
     else:
         aggregate_totals, ledger = {}, {}
@@ -714,6 +1070,8 @@ with conn.cursor() as cur:
         rx = max(0, rx_of(x))
         tx = max(0, tx_of(x))
         total = max(0, total_of(x))
+        if "_node_uuid" in x:
+            rx,tx,total=x["current_received"],x["current_sent"],x["current_total"]
         connected = connected_of(x)
         session = session_of(x)
         accounting_source = counter_epoch_key(source, x, session)
@@ -726,8 +1084,8 @@ with conn.cursor() as cur:
         connected_since = parse_time(pick(x, "connected_since", "last_connection"))
 
         processed += 1
-        if connected:
-            active_count += len(active_presence_rows(source,x,session))
+        observed_presence = active_presence_rows(source,x,session) if connected else []
+        active_count += len(observed_presence)
 
         if last_seen is not None:
             prior_seen = last_seen_by_name.get(name)
@@ -757,7 +1115,28 @@ with conn.cursor() as cur:
 
             return action_name
 
-        if source == "local" and accounting_source.startswith("local@v7-"):
+        if "_node_uuid" in x:
+            if not (args.node_uuid_lab or runtime_config) or source!=lab_source or migration_mode or local_v5_migration or local_v6_migration:
+                raise RuntimeError("UUID lab path or accounting migration invalid")
+            identity=x["_node_identity"]
+            live_session="node-uuid-live:"+identity
+            final_session="node-uuid-final:"+identity
+            if old is not None:
+                if old[0] not in (live_session,final_session):
+                    raise RuntimeError("UUID identity conflict")
+                if old[0]==final_session:
+                    if rx>old[1] or tx>old[2] or (not connected and (rx!=old[1] or tx!=old[2])):
+                        raise RuntimeError("conflicting finalized UUID counters")
+                    active_count-=len(observed_presence)
+                    observed_presence=[]
+                    connected=False
+                elif not connected and (rx<old[1] or tx<old[2]):
+                    raise RuntimeError("final UUID counter decreased")
+            session=live_session if connected else final_session
+            rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
+            total=rx+tx
+            action=add_usage_delta("NODE_UUID_TRACKED_DELTA",drx,dtx,dtotal)
+        elif source == "local" and accounting_source.startswith("local@v7-"):
             if local_v6_migration or local_v5_migration:
                 raise RuntimeError("Complete legacy accounting migrations before enabling final counters")
             rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
@@ -893,7 +1272,7 @@ with conn.cursor() as cur:
         observed_at = ike_sample_time if source == "ikev2" else None
         source_rows[(accounting_source,name)] = (accounting_source,name,session,rx,tx,total,connected,real_address,virtual_ip,observed_at)
         if connected:
-            for presence_id,presence_remote,presence_vip,presence_since in active_presence_rows(source,x,session):
+            for presence_id,presence_remote,presence_vip,presence_since in observed_presence:
                 presence_rows[(source,name,presence_id)] = (source,name,presence_id,presence_remote,presence_vip,presence_since,observed_at)
         else:
             presence_rows.pop((source,name,session),None)
@@ -918,8 +1297,24 @@ with conn.cursor() as cur:
     # Bounded-size batches replace per-session SQL round trips. One transaction
     # retains the original all-or-nothing counters and migration guards.
     if deltas:
-        execute_values(cur,"""UPDATE traffic_totals t SET rx_bytes=t.rx_bytes+v.rx,tx_bytes=t.tx_bytes+v.tx,total_bytes=t.total_bytes+v.total,updated_at=now() FROM (VALUES %s) AS v(name,rx,tx,total) WHERE t.client_name=v.name""",
-                       [(n,*v) for n,v in sorted(deltas.items())],template="(%s,%s::bigint,%s::bigint,%s::bigint)",page_size=500)
+        # The existing row-level audit trigger records current_query().
+        # Keep the counter update statement constant-size rather than copying
+        # an entire 500-user VALUES statement into each audit record.
+        # All staged values and writes remain in the same transaction.
+        cur.execute("""CREATE TEMP TABLE surena_tick_deltas (
+            name text NOT NULL, rx bigint NOT NULL, tx bigint NOT NULL,
+            total bigint NOT NULL
+        ) ON COMMIT DROP""")
+        execute_values(cur,"INSERT INTO pg_temp.surena_tick_deltas(name,rx,tx,total) VALUES %s",
+                       [(n,*v) for n,v in sorted(deltas.items())],page_size=500)
+        # Legacy trigger functions ignore this opt-in and keep raw audit.
+        # The migration changes only routine monotonic accounting writes.
+        cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
+        cur.execute("""UPDATE traffic_totals t SET rx_bytes=t.rx_bytes+v.rx,
+            tx_bytes=t.tx_bytes+v.tx,total_bytes=t.total_bytes+v.total,
+            updated_at=now() FROM pg_temp.surena_tick_deltas v
+            WHERE t.client_name=v.name""")
+        cur.execute("SET LOCAL surena.audit_mode = 'raw'")
     if last_seen_by_name:
         execute_values(cur,"""UPDATE clients c SET last_seen=GREATEST(c.last_seen,v.seen),updated_at=now() FROM (VALUES %s) AS v(name,seen) WHERE c.client_name=v.name AND c.block_reason IS DISTINCT FROM 'deleted'""",
                        sorted(last_seen_by_name.items()),template="(%s,%s::timestamptz)",page_size=500)
@@ -928,9 +1323,37 @@ with conn.cursor() as cur:
             ON CONFLICT(source_id,client_name) DO UPDATE SET session_fingerprint=EXCLUDED.session_fingerprint,rx_bytes=EXCLUDED.rx_bytes,tx_bytes=EXCLUDED.tx_bytes,total_bytes=EXCLUDED.total_bytes,connected=EXCLUDED.connected,real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,updated_at=EXCLUDED.updated_at""",
             list(source_rows.values()),template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz,now()))",page_size=500)
     if presence_rows:
-        execute_values(cur,"""INSERT INTO active_sessions(source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen) VALUES %s
-            ON CONFLICT(source_id,client_name,session_fingerprint) DO UPDATE SET real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,connected_since=COALESCE(active_sessions.connected_since,EXCLUDED.connected_since),last_seen=EXCLUDED.last_seen""",
-            list(presence_rows.values()),template="(%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz,now()))",page_size=500)
+        # Stage each unique presence key once. An authoritative empty source
+        # still removes every old session, while a partial IKEv2 snapshot
+        # never deletes sessions it did not report.
+        cur.execute("""CREATE TEMP TABLE surena_tick_presence (
+            source_id text NOT NULL, client_name text NOT NULL,
+            session_fingerprint text NOT NULL, real_address text,
+            virtual_ip text, connected_since timestamptz, last_seen timestamptz NOT NULL
+        ) ON COMMIT DROP""")
+        execute_values(cur,"""INSERT INTO pg_temp.surena_tick_presence
+            (source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen)
+            VALUES %s""",list(presence_rows.values()),
+            template="(%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz,now()))",page_size=500)
+        cur.execute("""DELETE FROM active_sessions s
+            WHERE s.source_id = ANY(%s) AND NOT EXISTS (
+                SELECT 1 FROM pg_temp.surena_tick_presence p
+                WHERE p.source_id=s.source_id AND p.client_name=s.client_name
+                  AND p.session_fingerprint=s.session_fingerprint
+            )""",(snapshot_sources,))
+        cur.execute("""INSERT INTO active_sessions
+            (source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen)
+            SELECT source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen
+            FROM pg_temp.surena_tick_presence
+            ON CONFLICT(source_id,client_name,session_fingerprint) DO UPDATE SET
+                real_address=EXCLUDED.real_address,virtual_ip=EXCLUDED.virtual_ip,
+                connected_since=CASE WHEN active_sessions.source_id = ANY(%s)
+                    THEN EXCLUDED.connected_since
+                    ELSE COALESCE(active_sessions.connected_since,EXCLUDED.connected_since) END,
+                last_seen=EXCLUDED.last_seen""",(snapshot_sources,))
+    else:
+        cur.execute("DELETE FROM active_sessions WHERE source_id = ANY(%s)",(snapshot_sources,))
+
 
 # Accounting epochs remain durable, but a long-gone session is not connected.
 # Never delete its already-booked usage or its deduplication ledger here.
@@ -961,6 +1384,13 @@ if args.apply:
             "V5_MIGRATION_REFUSED_NONZERO_DELTA bytes=" + str(added_total)
         )
     conn.commit()
+    if runtime_config and runtime_config.get("main_ack") and lab_complete:
+        try:
+            acknowledge_runtime_finals(env["IRANGATE_DB_DSN"],runtime_config,lab_rows)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,psycopg2.Error) as exc:
+            # Commit already succeeded; the node will offer unacknowledged
+            # events again. Do not mark the whole accounting tick failed.
+            print("NODE_MAIN_LAB_ACK_DEFERRED",type(exc).__name__,flush=True)
     # Acknowledge only after PostgreSQL commits. An interrupted ack is safe to replay.
     for path,row in final_batch:
         try:
@@ -982,8 +1412,10 @@ if args.apply:
     if ike_session_v4_migration:
         write_accounting_v4_marker()
 
-    if local_v5_migration and any(x.get("_source_id") == "local" for x in items):
+    if local_v5_migration and (args.initialize_empty_local_v5 or any(x.get("_source_id") == "local" for x in items)):
         write_accounting_v5_marker()
+        if args.initialize_empty_local_v5:
+            print("FRESH_EMPTY_V5_INITIALIZATION=PASS")
     if local_v6_migration and local_snapshot_valid:
         write_accounting_v6_marker()
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry deferred SURENA OpenVPN V7 final accounting activation
+
+[Timer]
+OnActiveSec=15s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=irangate-openvpn-final-accounting-activate.service
+
+[Install]
+WantedBy=timers.target

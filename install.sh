@@ -1549,6 +1549,7 @@ install_master_postgres_stack() {
     local db_name="irangate"
     local db_user="irangate"
     local db_password=""
+    local fresh_schema=0
 
     if [[ ! -d "$deploy_dir" ]]; then
         log_error "Master deploy directory not found: $deploy_dir"
@@ -1663,6 +1664,7 @@ EOF
             -U "$db_user" \
             -d "$db_name" \
             -f "$deploy_dir/postgres/schema.sql"
+        fresh_schema=1
     else
         log_info "PostgreSQL schema already exists; skipping initial schema import"
     fi
@@ -1674,6 +1676,18 @@ EOF
             "$script" \
             "/usr/local/bin/$(basename "$script")"
     done
+
+    # Existing populated installations must use the backup-verified upgrader.
+    # A fresh schema contains no history, so migration is safe before timers.
+    if (( fresh_schema )); then
+        python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply || return 1
+        # Provision dormant UUID schema only. No node is activated here.
+        PGPASSWORD="$db_password" psql -v ON_ERROR_STOP=1 --single-transaction \
+            -h 127.0.0.1 -p 5432 -U "$db_user" -d "$db_name" \
+            -f "$SCRIPT_DIR/scripts/node-uuid-persistent-lab.sql" || return 1
+    else
+        log_info "Existing schema retained; use safe code upgrade for hourly audit activation"
+    fi
 
     log_info "Installing Backup v2 command runtimes..."
 
@@ -1844,6 +1858,8 @@ MASTER_NODE_GUARD_EOF
     if [[ -f /etc/openvpn/server.conf ]]; then
         if ! grep -qF \
             'client-connect /etc/openvpn/irangate-client-connect.sh' \
+            /etc/openvpn/server.conf && ! grep -qF \
+            'client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect ' \
             /etc/openvpn/server.conf; then
 
             printf '%s\n' \
@@ -1868,6 +1884,19 @@ MASTER_NODE_GUARD_EOF
     fi
 
     log_info "Initial PostgreSQL client metadata sync completed"
+
+    # New databases only. Never baseline or restart a populated installation
+    # automatically for V7 activation. The normal migration guards remain.
+    if (( fresh_schema )); then
+        log_info "Initializing empty OpenVPN accounting and enabling durable final counters..."
+        /usr/local/bin/irangate-local-status-snapshot.py || return 1
+        /usr/local/bin/irangate-pg-usage-tick.py --apply --initialize-empty-local-v5 || return 1
+        python3 -I "$SCRIPT_DIR/scripts/enable-openvpn-final-accounting.py" --apply || return 1
+        test -f /var/lib/surena-openvpn-accounting/enabled || return 1
+        log_info "Fresh OpenVPN V7 accounting enabled"
+    else
+        log_info "Existing OpenVPN accounting retained; use backup-verified maintenance activation"
+    fi
 
     log_info "Enabling PostgreSQL traffic timers..."
 
@@ -2227,6 +2256,10 @@ main() {
     log_info "Log file: $LOG_FILE"
     echo ""
     check_root
+    if [[ -e /etc/surena-node-uuid-persistent-lab.json || -L /etc/surena-node-uuid-persistent-lab.json ]]; then
+        log_error "Active UUID accounting requires the safe code upgrader, not a fresh installation"
+        exit 1
+    fi
     check_system
     check_tun
     prompt_server_ip

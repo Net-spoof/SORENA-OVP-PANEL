@@ -51,6 +51,7 @@ NODE_NAME=$NODE_NAME
 NODE_AGENT_PORT=$NODE_AGENT_PORT
 NODE_OPENVPN_LISTEN_PORT=$NODE_OPENVPN_LISTEN_PORT
 EOF
+  chmod 0600 "$ENV_FILE"
 }
 
 write_pki_compat() {
@@ -58,7 +59,9 @@ write_pki_compat() {
 }
 
 setup_openvpn() {
-  mkdir -p "$SERVER_DIR" "$CLIENT_DIR" "$AGENT_DIR/logs"
+  mkdir -p "$CLIENT_DIR" "$AGENT_DIR/logs"
+  # The unprivileged daemon must traverse the runtime directory to read CRLs.
+  install -d -o root -g nogroup -m 0710 "$SERVER_DIR"
 
   if [ ! -d "$EASYRSA_DIR" ]; then
     [ ! -e "$EASYRSA_DIR" ] && [ ! -L "$EASYRSA_DIR" ] || { echo "Unsafe EasyRSA path" >&2; return 1; }
@@ -96,6 +99,7 @@ setup_openvpn() {
   cp pki/ca.crt "$SERVER_DIR/ca.crt"
   cp pki/issued/server.crt "$SERVER_DIR/server.crt"
   cp pki/private/server.key "$SERVER_DIR/server.key"
+  chmod 0600 "$SERVER_DIR/server.key" "$SERVER_DIR/ta.key"
   cp pki/dh.pem "$SERVER_DIR/dh.pem"
 
   cat > "$SERVER_DIR/server.conf" <<EOF
@@ -470,13 +474,20 @@ CLIENT_TOOL_EOF
 }
 
 write_client_connect_guard() {
-  mkdir -p \
+  # Never inherit the caller umask for files needed by nobody:nogroup.
+  # The group may look up a named marker but cannot list or modify the ACL.
+  install -d -o root -g nogroup -m 0710 \
     /etc/openvpn/blocked-clients \
     /etc/openvpn/node-denied-clients
 
   cat > /etc/openvpn/irangate-client-connect.sh <<'CONNECT_GUARD_EOF'
 #!/bin/sh
 CN="$common_name"
+
+if [ ! -x /etc/openvpn/node-denied-clients ] || [ ! -x /etc/openvpn/blocked-clients ]; then
+  echo "IranGate ACL directory inaccessible; denying connection" >&2
+  exit 1
+fi
 
 if [ -z "$CN" ]; then
   exit 0
@@ -495,7 +506,8 @@ fi
 exit 0
 CONNECT_GUARD_EOF
 
-  chmod +x /etc/openvpn/irangate-client-connect.sh
+  chown root:nogroup /etc/openvpn/irangate-client-connect.sh
+  chmod 0750 /etc/openvpn/irangate-client-connect.sh
 }
 
 
@@ -1107,9 +1119,60 @@ def apply_payload(extracted: Path) -> None:
         exist_ok=True,
     )
 
-    guard = Path("/etc/openvpn/irangate-client-connect.sh")
-    if guard.is_file():
-        guard.chmod(0o755)
+    normalize_runtime_permissions()
+    verify_restored_acl()
+
+
+def normalize_runtime_permissions(root=Path("/etc/openvpn")) -> None:
+    # Archive extraction/copytree and restrictive umask can replace ownership.
+    # Restore the daemon's traversal permissions without exposing private keys.
+    import grp
+    gid = grp.getgrnam("nogroup").gr_gid
+    for directory in (root/"blocked-clients", root/"node-denied-clients", root/"server"):
+        if not directory.is_dir() or directory.is_symlink():
+            raise RuntimeError("Invalid restored OpenVPN runtime directory")
+        os.chown(directory, 0, gid)
+        directory.chmod(0o710)
+    guard = root/"irangate-client-connect.sh"
+    if not guard.is_file() or guard.is_symlink():
+        raise RuntimeError("Missing or invalid restored admission guard")
+    os.chown(guard, 0, gid)
+    guard.chmod(0o750)
+    for key in ("server.key", "ta.key"):
+        path = root/"server"/key
+        if path.is_file():
+            path.chmod(0o600)
+    crl = root/"server/crl.pem"
+    if crl.is_file():
+        crl.chmod(0o644)
+
+
+def verify_restored_acl(root=Path("/etc/openvpn")) -> None:
+    # Prove admission from the daemon UID, before restarting the listener.
+    # Use an unallocated random name and exclusive marker creation; never
+    # mutate a real user's block/deny state. This runs on restore and rollback.
+    name="surenaacl"+os.urandom(12).hex()
+    guard=root/"irangate-client-connect.sh"
+    directories=(root/"blocked-clients", root/"node-denied-clients")
+    if any((d/name).exists() or (d/name).is_symlink() for d in directories):
+        raise RuntimeError("ACL test name collision")
+    def admitted():
+        return subprocess.run(
+            ["runuser","-u","nobody","--","env","common_name="+name,str(guard)],
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,
+            check=False).returncode == 0
+    if not admitted():
+        raise RuntimeError("Restored ACL denies unblocked fixture")
+    for directory in directories:
+        marker=directory/name
+        fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        try:
+            os.close(fd)
+            if admitted():
+                raise RuntimeError("Restored ACL allows blocked fixture")
+        finally:
+            marker.unlink()
+    print("NODE_RESTORED_ACL_RUNTIME=PASS",file=sys.stderr,flush=True)
 
 
 def service_active() -> bool:
@@ -1827,7 +1890,9 @@ AGENT_PY_EOF
 write_control_server() {
   cat > "$AGENT_DIR/node_control_server.py" <<'CONTROL_PY_EOF'
 #!/usr/bin/env python3
-import os, json, re, subprocess, ipaddress, csv
+import os, json, re, subprocess, ipaddress, csv, socket, time, threading
+import hashlib, heapq, stat, fcntl, tempfile, hmac
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1855,38 +1920,440 @@ def auth_ok(h):
 
 def clean_name(name):
     name = (name or "").strip()
-    if not re.match(r"^[A-Za-z0-9_.@+-]{1,128}$", name):
+    if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name):
         return ""
     return name
 
+# OpenVPN's management channel is asynchronous. Do not send quit or
+# close stdin before receiving the complete response. Serialize our own
+# callers since OpenVPN accepts only one management connection at a time.
+MANAGEMENT_LOCK = threading.Lock()
+
+def management_command(sock, command, deadline):
+    if "\n" in command or "\r" in command:
+        return False, ""
+    status = command == "status 3"
+    if not status and not command.startswith("kill "):
+        return False, ""
+    received = bytearray()
+    pending = bytearray()
+    try:
+        sock.settimeout(max(.001, deadline-time.monotonic()))
+        sock.sendall((command+"\n").encode())
+        while time.monotonic()<deadline:
+            sock.settimeout(max(.001, deadline-time.monotonic()))
+            chunk=sock.recv(65536)
+            if not chunk:
+                break
+            received.extend(chunk)
+            if len(received)>8*1024*1024:
+                break
+            pending.extend(chunk)
+            while b"\n" in pending:
+                line,_,rest=pending.partition(b"\n")
+                pending=bytearray(rest)
+                line=line.rstrip(b"\r")
+                if status and line==b"END":
+                    return True,received.decode("utf-8","replace")
+                if line.startswith(b"ERROR:"):
+                    return False,line.decode("utf-8","replace")
+                if not status and line.startswith(b"SUCCESS:"):
+                    return True,line.decode("utf-8","replace")
+    except OSError:
+        pass
+    return False,""
+
 def kill_client(name):
-    cmd = f'printf "kill {name}\\nquit\\n" | nc -w 2 127.0.0.1 7505'
-    subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not clean_name(name):
+        return False
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
+        return False
+    try:
+        deadline=time.monotonic()+3.5
+        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
+            ok,reply=management_command(sock,"kill "+name,deadline)
+            # Blocking an already disconnected account is valid, but an
+            # absent/partial management reply is never an acknowledgement.
+            return ok or (reply.startswith("ERROR:") and
+                          ("not found" in reply.lower() or "no matching" in reply.lower()))
+    except OSError:
+        return False
+    finally:
+        MANAGEMENT_LOCK.release()
 
 def kill_exact_session(name,remote,vip):
-    if not remote or any(c.isspace() for c in remote):
+    if not clean_name(name) or not remote or any(c.isspace() for c in remote):
         return False
-    host,sep,port = remote.rpartition(":")
+    host,sep,port=remote.rpartition(":")
     try:
-        if not sep or not 1 <= int(port) <= 65535:
+        if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
             return False
         ipaddress.ip_address(host.strip("[]"))
         ipaddress.ip_address(vip)
     except ValueError:
         return False
-    try:
-        status = subprocess.run(["nc","-w","3","127.0.0.1","7505"],input="status 3\nquit\n",capture_output=True,text=True,timeout=6)
-        if status.returncode or not any(len(row)>3 and row[0]=="CLIENT_LIST" and row[1]==name and row[2]==remote and row[3]==vip for row in csv.reader(status.stdout.splitlines(),delimiter="\t")):
-            return False
-        result = subprocess.run(["nc","-w","3","127.0.0.1","7505"],input="kill "+remote+"\nquit\n",capture_output=True,text=True,timeout=6)
-        return result.returncode==0 and "SUCCESS:" in result.stdout
-    except (OSError,subprocess.SubprocessError):
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
         return False
+    try:
+        deadline=time.monotonic()+7.5
+        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
+            ok,status=management_command(sock,"status 3",deadline)
+            if not ok:
+                print("NODE_KICK_STATUS_INCOMPLETE",flush=True)
+                return False
+            rows=list(csv.reader(status.splitlines(),delimiter="\t"))
+            if not any(row[:2]==["HEADER","CLIENT_LIST"] for row in rows):
+                print("NODE_KICK_STATUS_HEADER_MISSING",flush=True)
+                return False
+            # The management kill command targets the remote endpoint, not
+            # the user name. Refuse an ambiguous endpoint even when one row
+            # matches the requested user and virtual address.
+            matches=[row for row in rows if len(row)>2 and row[0]=="CLIENT_LIST" and row[2]==remote]
+            if len(matches)!=1 or matches[0][:4]!=["CLIENT_LIST",name,remote,vip]:
+                print("NODE_KICK_SESSION_NOT_UNIQUE",flush=True)
+                return False
+            ok,_=management_command(sock,"kill "+remote,deadline)
+            if not ok:
+                print("NODE_KICK_NO_ACK",flush=True)
+            return ok
+    except OSError:
+        print("NODE_KICK_MANAGEMENT_UNAVAILABLE",flush=True)
+        return False
+    finally:
+        MANAGEMENT_LOCK.release()
 
+
+# Capture-only export. This endpoint never acknowledges, deletes or bills
+# events. Keep it disabled unless the explicit lab capture marker exists.
+FINAL_CAPTURE_ROOT = Path("/var/lib/surena-openvpn-accounting")
+FINAL_CAPTURE_LIMIT = 128
+
+def capture_json(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"r") as handle:
+        info=os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size>16384:
+            raise ValueError("invalid event file")
+        data=json.load(handle)
+    if not isinstance(data,dict):
+        raise ValueError("invalid event")
+    return data
+
+def verified_capture_final(root,token):
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise ValueError("invalid event token")
+    row=capture_json(root/"finals"/(token+".json"))
+    start=capture_json(root/"starts"/("token-"+token+".json"))
+    listener="/etc/openvpn/openvpn-status.log"
+    name=row["client_name"]
+    if not isinstance(name,str) or not clean_name(name) or clean_name(name)!=name:
+        raise ValueError("invalid client identity")
+    date=datetime.fromisoformat(row["connected_since"].replace("Z","+00:00"))
+    if date.tzinfo is None or date.microsecond:
+        raise ValueError("invalid event epoch")
+    epoch=int(date.timestamp())
+    if not 946684800<=epoch<=time.time()+60:
+        raise ValueError("invalid event time")
+    vip=str(ipaddress.IPv4Address(row["virtual_ip"]))
+    remote=row["real_address"]
+    host,sep,port=remote.rpartition(":")
+    if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
+        raise ValueError("invalid endpoint")
+    addr=str(ipaddress.ip_address(host.strip("[]")))
+    endpoint=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port))
+    identity=[listener,name,epoch,vip]
+    alias=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
+    if (row.get("final_accounting_id")!=token or row.get("status_file")!=listener
+            or row.get("connected") is not False or row.get("counter_kind")!="openvpn_session"
+            or row.get("schema_version")!=6 or remote!=endpoint
+            or start.get("token")!=token or start.get("alias")!=alias
+            or start.get("identity")!=identity or start.get("endpoint")!=endpoint
+            or start.get("closed") is not True):
+        raise ValueError("unverified final event")
+    rx,tx=row["current_received"],row["current_sent"]
+    if (type(rx) is not int or type(tx) is not int or min(rx,tx)<0
+            or rx+tx>2**63-1 or type(row["current_total"]) is not int
+            or row["current_total"]!=rx+tx):
+        raise ValueError("invalid final counters")
+    return {"event_id":token,"client_name":name,"connected_since_time_t":epoch,
+            "real_address":endpoint,"virtual_ip":vip,"bytes_received":rx,
+            "bytes_sent":tx,"total_bytes":rx+tx}
+
+def capture_final_page(root,after="",limit=FINAL_CAPTURE_LIMIT):
+    if not (root/"capture-only").is_file():
+        raise FileNotFoundError("capture-only mode not enabled")
+    if after and not re.fullmatch(r"[0-9a-f]{32}",after):
+        raise ValueError("invalid cursor")
+    if type(limit) is not int or not 1<=limit<=FINAL_CAPTURE_LIMIT:
+        raise ValueError("invalid limit")
+    # Bounded page allocation; no unbounded response. No ack here.
+    with os.scandir(root/"finals") as entries:
+        tokens=heapq.nsmallest(limit+1,(e.name[:-5] for e in entries
+            if re.fullmatch(r"[0-9a-f]{32}\.json",e.name) and e.name[:-5]>after))
+    rows=[verified_capture_final(root,t) for t in tokens[:limit]]
+    return {"success":True,"version":1,"capture_only":True,"events":rows,
+            "next_after":tokens[limit-1] if len(tokens)>limit else None}
+
+def verified_capture_live(root,status,sampled_ns,name):
+    """Match one management sample to the immutable connect token.
+
+    Lab read-only endpoint. Never fall back to an old epoch or guessed UUID.
+    """
+    lines=[line.split("\t") for line in status.splitlines()]
+    headers=[r[2:] for r in lines if r[:2]==["HEADER","CLIENT_LIST"]]
+    if len(headers)!=1 or not any(r==["END"] for r in lines):
+        raise ValueError("incomplete management snapshot")
+    header=headers[0]
+    required=("Common Name","Real Address","Virtual Address","Bytes Received",
+              "Bytes Sent","Connected Since (time_t)")
+    if len(set(header))!=len(header) or not set(required).issubset(header):
+        raise ValueError("unrecognized management fields")
+    output=[]
+    for fields in lines:
+        if not fields or fields[0]!="CLIENT_LIST":
+            continue
+        if len(fields)<2:
+            raise ValueError("invalid management row")
+        if name is not None and fields[1]!=name:
+            continue
+        client=fields[1]
+        if not re.fullmatch(r"surenaext[0-9a-f]{12}",client):
+            raise ValueError("non-lab session in capture snapshot")
+        if len(fields[1:])!=len(header):
+            raise ValueError("invalid management row")
+        row=dict(zip(header,fields[1:]))
+        epoch=int(row["Connected Since (time_t)"])
+        vip=str(ipaddress.IPv4Address(row["Virtual Address"]))
+        remote=row["Real Address"]
+        host,sep,port=remote.rpartition(":")
+        if not sep or not port.isdecimal() or not 1<=int(port)<=65535:
+            raise ValueError("invalid live endpoint")
+        addr=str(ipaddress.ip_address(host.strip("[]")))
+        endpoint=("["+addr+"]" if ":" in addr else addr)+":"+str(int(port))
+        if endpoint!=remote or not 946684800<=epoch<=time.time()+60:
+            raise ValueError("invalid live identity")
+        identity=["/etc/openvpn/openvpn-status.log",client,epoch,vip]
+        alias=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
+        index=capture_json(root/"starts"/(alias+".json"))
+        token=index["token"]
+        if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+            raise ValueError("invalid live token")
+        immutable=capture_json(root/"starts"/("token-"+token+".json"))
+        for record in (index,immutable):
+            if (record.get("identity")!=identity or record.get("alias")!=alias
+                    or record.get("endpoint")!=endpoint or record.get("token")!=token
+                    or type(record.get("opened_ns")) is not int
+                    or record["opened_ns"]>sampled_ns or record.get("closed")
+                    or record.get("routes",{}).get(endpoint)!=token):
+                raise ValueError("unverified live sample")
+        if (root/"finals"/(token+".json")).exists() or (root/"done"/token).exists():
+            raise ValueError("sample raced with disconnect")
+        rx,tx=int(row["Bytes Received"]),int(row["Bytes Sent"])
+        if min(rx,tx)<0 or rx+tx>2**63-1:
+            raise ValueError("invalid live counters")
+        output.append({"event_id":token,"client_name":client,"connected_since_time_t":epoch,
+                       "real_address":endpoint,"virtual_ip":vip,"bytes_received":rx,
+                       "bytes_sent":tx,"total_bytes":rx+tx})
+    if len({r["event_id"] for r in output})!=len(output):
+        raise ValueError("duplicate live token")
+    return output
+
+def capture_live(root,name):
+    if not (root/"capture-only").is_file() or (name is not None and not re.fullmatch(r"surenaext[0-9a-f]{12}",name)):
+        raise ValueError("lab capture client required")
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
+        raise RuntimeError("management busy")
+    try:
+        deadline=time.monotonic()+6
+        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
+            sampled_ns=time.time_ns()
+            ok,status=management_command(sock,"status 3",deadline)
+        if not ok:
+            raise RuntimeError("incomplete management response")
+        rows=verified_capture_live(root,status,sampled_ns,name)
+        if len(rows)>20000:
+            raise ValueError("capture live snapshot too large")
+        return {"success":True,"version":1,"capture_only":True,
+                "complete":name is None,"events":rows}
+    finally:
+        MANAGEMENT_LOCK.release()
+
+def fsync_dir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def capture_ack(root,event,kind="shadow-lab-ack-v1"):
+    """Lab-only acknowledgement; retain complete evidence in done marker.
+
+    The caller must prove its shadow DB commit. The node independently
+    verifies exact identity and counters, and never accepts a guessed UUID.
+    This is not a production acknowledgement or permission to prune history.
+    """
+    if not (root/"capture-only").is_file() or not (root/"lab-ack-enabled").is_file():
+        raise ValueError("lab acknowledgement disabled")
+    if not isinstance(event,dict) or not re.fullmatch(r"surenaext[0-9a-f]{12}",str(event.get("client_name",""))):
+        raise ValueError("lab test account required")
+    if kind not in ("shadow-lab-ack-v1","main-lab-ack-v1"):
+        raise ValueError("invalid acknowledgement kind")
+    token=event.get("event_id")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise ValueError("invalid event id")
+    fd=os.open(root/"starts",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        # Same inode lock as connect/disconnect hooks.
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        marker=root/"done"/token
+        final=root/"finals"/(token+".json")
+        already=marker.exists()
+        if already:
+            receipt=capture_json(marker)
+            if receipt.get("kind")!=kind or receipt.get("event")!=event:
+                raise ValueError("acknowledgement conflict")
+        else:
+            verified=verified_capture_final(root,token)
+            if verified!=event:
+                raise ValueError("acknowledgement does not match final")
+            receipt={"kind":kind,"event":verified,
+                     "raw_final":capture_json(final),
+                     "start":capture_json(root/"starts"/("token-"+token+".json"))}
+            if len(json.dumps(receipt).encode())>16384:
+                raise ValueError("receipt exceeds evidence limit")
+            tmpfd,tmp=tempfile.mkstemp(prefix=".lab-ack-",dir=marker.parent)
+            try:
+                with os.fdopen(tmpfd,"w") as out:
+                    json.dump(receipt,out,separators=(",",":"))
+                    out.flush();os.fsync(out.fileno())
+                os.link(tmp,marker)
+                fsync_dir(marker.parent)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        # A retry after a crash between link and directory fsync must also
+        # make the receipt durable before unlinking the pending event.
+        fsync_dir(marker.parent)
+        # If interrupted after marker publication, replay finishes cleanup.
+        # If a replacement final appeared, preserve it and refuse the ACK.
+        if final.exists():
+            if verified_capture_final(root,token)!=event:
+                raise ValueError("final changed before cleanup")
+            final.unlink()
+            fsync_dir(final.parent)
+        return {"success":True,"event_id":token,"already_acknowledged":already,
+                "capture_only":True,"evidence_retained":True}
+    finally:
+        os.close(fd)
+
+def main_lab_receipt(root,token):
+    if not (root/"capture-only").is_file() or not (root/"lab-ack-enabled").is_file():
+        raise ValueError("lab receipt export disabled")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise ValueError("invalid receipt token")
+    receipt=capture_json(root/"done"/token)
+    if receipt.get("kind")!="main-lab-ack-v1":
+        raise ValueError("not a main database receipt")
+    event=receipt["event"]
+    raw=receipt["raw_final"]
+    start=receipt["start"]
+    if (event["event_id"]!=token or raw["final_accounting_id"]!=token or start["token"]!=token
+            or not re.fullmatch(r"surenaext[0-9a-f]{12}",event["client_name"])
+            or raw["client_name"]!=event["client_name"] or raw["connected"] is not False
+            or raw["current_received"]!=event["bytes_received"]
+            or raw["current_sent"]!=event["bytes_sent"]
+            or raw["current_total"]!=event["total_bytes"]
+            or event["total_bytes"]!=event["bytes_received"]+event["bytes_sent"]
+            or raw["real_address"]!=event["real_address"] or raw["virtual_ip"]!=event["virtual_ip"]
+            or start["closed"] is not True
+            or start["identity"]!=["/etc/openvpn/openvpn-status.log",event["client_name"],
+                event["connected_since_time_t"],event["virtual_ip"]]
+            or start["endpoint"]!=event["real_address"]):
+        raise ValueError("receipt evidence mismatch")
+    return event
+
+def capture_lab_archive(root):
+    """Bounded immutable recovery checkpoint; does not change the journal."""
+    if not (root/"capture-only").is_file() or not (root/"lab-ack-enabled").is_file():
+        raise ValueError("lab archive disabled")
+    fd=os.open(root/"starts",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        deadline=time.monotonic()+2
+        pending={}
+        receipts={}
+        for directory,pattern,target in (("finals",r"([0-9a-f]{32})\.json",pending),
+                                         ("done",r"([0-9a-f]{32})",receipts)):
+            with os.scandir(root/directory) as entries:
+                for entry in entries:
+                    if time.monotonic()>deadline or len(pending)+len(receipts)>=4096:
+                        raise ValueError("journal checkpoint budget exceeded")
+                    match=re.fullmatch(pattern,entry.name)
+                    if match:
+                        target[match[1]]=Path(entry.path)
+        records=[]
+        size=0
+        for token in sorted(set(pending)|set(receipts)):
+            if time.monotonic()>deadline:
+                raise ValueError("journal checkpoint deadline exceeded")
+            record={"event_id":token}
+            if token in pending:
+                event=verified_capture_final(root,token)
+                record["pending"]={"event":event,"raw_final":capture_json(pending[token]),
+                    "start":capture_json(root/"starts"/("token-"+token+".json"))}
+            if token in receipts:
+                receipt=capture_json(receipts[token])
+                if receipt.get("kind") not in ("main-lab-ack-v1","shadow-lab-ack-v1"):
+                    raise ValueError("unknown receipt kind")
+                if receipt.get("event",{}).get("event_id")!=token:
+                    raise ValueError("receipt token mismatch")
+                if receipt["kind"]=="main-lab-ack-v1":
+                    main_lab_receipt(root,token)
+                if "pending" in record and any(record["pending"][k]!=receipt[k] for k in ("event","raw_final","start")):
+                    raise ValueError("pending and receipt disagree")
+                record["receipt"]=receipt
+            size+=len(json.dumps(record,separators=(",",":")).encode())
+            if size>8*1024*1024:
+                raise ValueError("journal checkpoint size exceeded")
+            records.append(record)
+        return {"success":True,"version":1,"capture_only":True,"complete":True,"records":records}
+    finally:os.close(fd)
+
+
+def main_lab_ack_batch(root,events):
+    if not isinstance(events,list) or not 1<=len(events)<=128:
+        raise ValueError("invalid ack batch size")
+    if not all(isinstance(e,dict) and isinstance(e.get("event_id"),str) for e in events):
+        raise ValueError("invalid ack batch")
+    if len({e["event_id"] for e in events})!=len(events):
+        raise ValueError("duplicate ack token")
+    accepted=[]
+    refused=[]
+    for event in events:
+        try:
+            accepted.append(capture_ack(root,event,"main-lab-ack-v1"))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            refused.append(event["event_id"])
+    return {"success":True,"version":1,"accepted":accepted,"refused":refused}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
+
+    def do_POST(self):
+        if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
+            return send_json(self,401,{"success":False,"message":"Unauthorized"})
+        path=urlparse(self.path).path
+        if path not in ("/accounting/lab-ack","/accounting/main-lab-ack-batch"):
+            return send_json(self,404,{"success":False,"message":"Not found"})
+        try:
+            self.connection.settimeout(5)
+            n=int(self.headers.get("Content-Length","0"))
+            if not 1<=n<=(65536 if path=="/accounting/main-lab-ack-batch" else 4096):
+                raise ValueError("invalid body length")
+            event=json.loads(self.rfile.read(n))
+            result=(main_lab_ack_batch(FINAL_CAPTURE_ROOT,event) if path=="/accounting/main-lab-ack-batch"
+                    else capture_ack(FINAL_CAPTURE_ROOT,event))
+            return send_json(self,200,result)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            return send_json(self,409,{"success":False,"message":"Lab acknowledgement refused"})
 
     def do_GET(self):
         if not auth_ok(self):
@@ -1897,7 +2364,65 @@ class H(BaseHTTPRequestHandler):
         name = clean_name((q.get("name") or [""])[0])
 
         if u.path == "/health":
-            return send_json(self, 200, {"success": True, "status": "ok"})
+            return send_json(self, 200, {"success": True, "status": "ok", "kick_session_api": 2})
+
+        if u.path == "/accounting/lab-journal-checkpoint":
+            if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
+                return send_json(self,401,{"success":False,"message":"Unauthorized"})
+            try:
+                return send_json(self,200,capture_lab_archive(FINAL_CAPTURE_ROOT))
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return send_json(self,503,{"success":False,"message":"Complete journal checkpoint unavailable"})
+
+        if u.path == "/accounting/main-lab-receipt":
+            if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
+                return send_json(self,401,{"success":False,"message":"Unauthorized"})
+            token=(q.get("event_id") or [""])[0]
+            try:
+                event=main_lab_receipt(FINAL_CAPTURE_ROOT,token)
+                return send_json(self,200,{"success":True,"version":1,"event":event})
+            except FileNotFoundError:
+                return send_json(self,404,{"success":False,"message":"Receipt pending"})
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return send_json(self,409,{"success":False,"message":"Receipt unverified"})
+
+        if u.path == "/accounting/live-batch":
+            if not TOKEN:
+                return send_json(self,403,{"success":False,"message":"Token required"})
+            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file():
+                return send_json(self,404,{"success":False,"message":"Lab capture disabled"})
+            try:
+                return send_json(self,200,capture_live(FINAL_CAPTURE_ROOT,None))
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
+                return send_json(self,503,{"success":False,"message":"Complete live evidence unavailable"})
+
+        if u.path == "/accounting/live":
+            if not TOKEN:
+                return send_json(self,403,{"success":False,"message":"Token required"})
+            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file() or not re.fullmatch(r"surenaext[0-9a-f]{12}",name):
+                return send_json(self,404,{"success":False,"message":"Lab capture client required"})
+            try:
+                return send_json(self,200,capture_live(FINAL_CAPTURE_ROOT,name))
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
+                return send_json(self,503,{"success":False,"message":"Live evidence unavailable or unverified"})
+
+        if u.path == "/accounting/finals":
+            if not TOKEN:
+                return send_json(self,403,{"success":False,"message":"Token required"})
+            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file():
+                return send_json(self,404,{"success":False,"message":"Capture-only export disabled"})
+            try:
+                after=(q.get("after") or [""])[0]
+                limit=int((q.get("limit") or [str(FINAL_CAPTURE_LIMIT)])[0])
+                if (after and not re.fullmatch(r"[0-9a-f]{32}",after)) or not 1<=limit<=FINAL_CAPTURE_LIMIT:
+                    raise ValueError("invalid page")
+            except ValueError:
+                return send_json(self,400,{"success":False,"message":"Invalid page"})
+            try:
+                page=capture_final_page(FINAL_CAPTURE_ROOT,after,limit)
+                return send_json(self,200,page)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return send_json(self,503,{"success":False,"message":"Final evidence unavailable or unverified"})
 
         if not name:
             return send_json(self, 400, {"success": False, "message": "Invalid name"})
@@ -1908,11 +2433,14 @@ class H(BaseHTTPRequestHandler):
             remote=(q.get("real_address") or [""])[0]
             vip=(q.get("virtual_ip") or [""])[0]
             ok=kill_exact_session(name,remote,vip)
-            return send_json(self,200 if ok else 409,{"success":ok,"message":"Session terminated" if ok else "Session not verified"})
+            return send_json(self,200 if ok else 409,{"success":ok,
+                "message":"Session terminated" if ok else "Session not verified",
+                "kick_session_api":2,"name":name,"real_address":remote,"virtual_ip":vip})
 
         if u.path == "/deny-node-client":
             (DENY_DIR / name).write_text("denied\n")
-            kill_client(name)
+            if not kill_client(name):
+                return send_json(self, 503, {"success": False, "message": "Access denied; management acknowledgement pending"})
 
             return send_json(
                 self,
@@ -1957,7 +2485,8 @@ class H(BaseHTTPRequestHandler):
 
         if u.path == "/block-client":
             (BLOCK_DIR / name).write_text("blocked\n")
-            kill_client(name)
+            if not kill_client(name):
+                return send_json(self, 503, {"success": False, "message": "Block marker stored; management acknowledgement pending"})
             return send_json(self, 200, {"success": True, "message": "blocked", "name": name})
 
         if u.path == "/unblock-client":

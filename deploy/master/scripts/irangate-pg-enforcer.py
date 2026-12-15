@@ -7,6 +7,7 @@ import subprocess
 import socket
 import urllib.request
 import urllib.parse
+import urllib.error
 import base64
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import re
 import csv
 import ipaddress
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -52,10 +54,26 @@ def get_nodes():
 
 def node_url(node, path, name):
     agent = node.get("agent_url", "")
-    parsed = urllib.parse.urlparse(agent)
-    if not parsed.scheme or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlparse(agent)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return ""
+        host = parsed.hostname
+    except (ValueError, TypeError):
         return ""
-    return f"{parsed.scheme}://{parsed.hostname}:5024{path}?name={urllib.parse.quote(name)}"
+    if ":" in host:
+        host = "[" + host + "]"
+    return f"{parsed.scheme}://{host}:5024{path}?name={urllib.parse.quote(name, safe='')}"
+
+
+class NoNodeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def node_acknowledges(payload, name):
+    return (isinstance(payload, dict) and payload.get("success") is True
+            and payload.get("name") == name)
 
 def call_node(node, path, name):
     url = node_url(node, path, name)
@@ -63,6 +81,8 @@ def call_node(node, path, name):
         return False, "empty_url"
 
     token = node.get("token", "")
+    if not token:
+        return False, "missing_token"
     req = urllib.request.Request(url, headers={
         "Authorization": "Bearer " + token,
     })
@@ -70,10 +90,14 @@ def call_node(node, path, name):
     node_name = node.get("id") or node.get("name") or "node"
 
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            payload = json.loads(r.read().decode("utf-8", "replace"))
-        if not isinstance(payload, dict) or payload.get("success") is not True:
-            raise RuntimeError("node did not acknowledge successful action")
+        opener = urllib.request.build_opener(NoNodeRedirect(), urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as r:
+            raw = r.read(8193)
+            if len(raw) > 8192:
+                raise RuntimeError("oversized node acknowledgement")
+            payload = json.loads(raw)
+        if not node_acknowledges(payload, name):
+            raise RuntimeError("node did not acknowledge exact client action")
         print(f"NODE OK {node_name}: {path} {name}")
         return True, "ok"
     except Exception as e:
@@ -261,20 +285,41 @@ def ikev2_kick_session(name, fingerprint):
 
 def node_kick_exact(source_id,name,remote,vip):
     node = find_node_for_source(source_id)
-    if not node or not valid_remote_endpoint(remote) or not vip:
+    if not node or not valid_remote_endpoint(remote) or not isinstance(vip,str) or not vip:
         return False,"invalid node/session"
-    # Old node agents return 404, never fall back to a broad block/unblock.
+    # Never use a broad block/unblock fallback: only the exact live session
+    # may be terminated. Bypass ambient HTTP(S)_PROXY settings for node APIs.
     url = node_url(node,"/kick-session",name)
-    if not url or not node.get("token"):
+    token = node.get("token","")
+    if not url or not token:
         return False,"node control URL/token unavailable"
     url += "&real_address="+urllib.parse.quote(remote,safe="")+"&virtual_ip="+urllib.parse.quote(vip,safe="")
-    req = urllib.request.Request(url,headers={"Authorization":"Bearer "+node.get("token","")})
+    req = urllib.request.Request(url,headers={"Authorization":"Bearer "+token})
     try:
-        with urllib.request.urlopen(req,timeout=10) as response:
-            body=json.load(response)
-        return body.get("success") is True,"node targeted session termination"
-    except (OSError,ValueError):
-        return False,"node targeted kick unavailable; update node control agent"
+        opener = urllib.request.build_opener(NoNodeRedirect(),urllib.request.ProxyHandler({}))
+        with opener.open(req,timeout=10) as response:
+            raw=response.read(8193)
+        if len(raw)>8192:
+            return False,"node control response too large"
+        body=json.loads(raw.decode("utf-8"))
+        if not isinstance(body,dict):
+            return False,"invalid node control response"
+        if body.get("success") is not True:
+            return False,"node rejected targeted session termination"
+        if (body.get("kick_session_api") != 2 or body.get("name") != name
+                or body.get("real_address") != remote or body.get("virtual_ip") != vip):
+            return False,"node_session_ack_mismatch; update node control agent"
+        return True,"node targeted session termination acknowledged"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False,"node_control_endpoint_missing; update node control agent"
+        if exc.code in (401,403):
+            return False,"node_control_auth_failed; verify node token"
+        if exc.code == 409:
+            return False,"node_session_not_verified; session identity did not match live OpenVPN state"
+        return False,"node_control_http_error_"+str(exc.code)
+    except (OSError,ValueError,UnicodeDecodeError,TypeError):
+        return False,"node_control_unreachable_or_invalid_response"
 
 
 def ikev2_cmd(*args):
@@ -339,11 +384,23 @@ def local_unblock(name):
     print(f"LOCAL UNBLOCK {name}")
     return True
 
+def is_remote_node(node):
+    return (not node.get("is_local") and node.get("agent_url") != "local"
+            and str(node.get("id") or "").lower() != "local")
+
+
+def node_transport_identity(node):
+    # No token or credentials in persisted enforcement results. Detect a
+    # replacement under the same logical node ID if its control URL changed.
+    return hashlib.sha256(node_url(node, "/block-client", "").encode()).hexdigest()
+
+
 def remote_actions(name, action):
-    nodes = [n for n in get_nodes() if not n.get("is_local")]
+    nodes = [n for n in get_nodes() if is_remote_node(n)]
     def invoke(node):
         ok,msg = call_node(node, action, name)
-        return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg}
+        return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg,
+                "transport":node_transport_identity(node)}
     if not nodes:
         return []
     with ThreadPoolExecutor(max_workers=min(8,len(nodes))) as pool:
@@ -454,7 +511,7 @@ def block_everywhere(name):
 
     return results
 
-def backend_retry_targets(prior_results, nodes):
+def backend_retry_targets(prior_results, nodes, action=None):
     """Pure plan: redo only failed backends; successful ones are untouched."""
     if not isinstance(prior_results, dict):
         return []
@@ -473,11 +530,17 @@ def backend_retry_targets(prior_results, nodes):
         if isinstance(item, dict)
     }
     for node in nodes:
-        if node.get("is_local"):
+        if not is_remote_node(node):
             continue
         name = str(node.get("id") or node.get("name") or "")
         old = old_nodes.get(name)
         if old is not None and old.get("ok") is False:
+            targets.append(("node", node))
+        elif action == "block" and name and (
+                old is None or (old.get("transport") and
+                old["transport"] != node_transport_identity(node))):
+            # A newly configured/replaced node must not escape an existing
+            # block. Never infer permission to unblock an unknown node.
             targets.append(("node", node))
     return targets
 
@@ -487,7 +550,7 @@ def redo_failed_backends(name, action, prior, nodes):
     if action not in ("block", "unblock"):
         raise ValueError("invalid backend action")
     updated = json.loads(json.dumps(prior))
-    targets = backend_retry_targets(updated, nodes)
+    targets = backend_retry_targets(updated, nodes, action)
     for kind, node in targets:
         if kind == "local":
             try:
@@ -512,10 +575,18 @@ def redo_failed_backends(name, action, prior, nodes):
             node_name = str(node.get("id") or node.get("name") or "")
             endpoint = "/block-client" if action == "block" else "/unblock-client"
             ok, msg = call_node(node, endpoint, name)
-            for item in (updated.get("nodes") or []):
+            item_update = {"node": node_name, "ok": bool(ok),
+                           "message": str(msg)[:500], "transport": node_transport_identity(node)}
+            entries = updated.get("nodes")
+            if not isinstance(entries, list):
+                entries = []
+                updated["nodes"] = entries
+            for item in entries:
                 if isinstance(item, dict) and str(item.get("node") or "") == node_name:
-                    item.update({"ok": bool(ok), "message": str(msg)[:500]})
+                    item.update(item_update)
                     break
+            else:
+                entries.append(item_update)
     return updated, len(targets)
 
 
@@ -613,10 +684,16 @@ def load_live_panel_clients():
 
 
 def safe_int(value):
-    try:
-        return int(float(value or 0))
-    except (ValueError, TypeError, OverflowError):
+    # Do not round integer byte counts through IEEE-754 floating point.
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        return int(value)
+    if isinstance(value, float) and value.is_integer() and abs(value) <= 2**53:
+        return int(value)
+    return None
 
 
 def safe_date(value):
@@ -687,9 +764,87 @@ def guard_metadata(name, db_limit, db_expiry, live_clients):
     return True, "OK"
 
 
+class LazyPanelClients:
+    """One validated canonical API snapshot, only if a guard needs it.
+
+    A failed load propagates before a guarded runtime action; never substitute
+    an empty inventory or a stale snapshot. A new process starts a new cache.
+    """
+    def __init__(self, loader):
+        self._loader = loader
+        self._clients = None
+
+    @property
+    def loaded(self):
+        return self._clients is not None
+
+    def snapshot(self):
+        if self._clients is None:
+            self._clients = self._loader()
+        return self._clients
+
+    def get(self, name, default=None):
+        return self.snapshot().get(name, default)
+
+
+def confirmed_orphan(name, api_clients, directory):
+    """Require two inventories before a quota block of a PG-only account.
+
+    Missing, empty, incomplete or ambiguous inventories never authorize
+    deletion, unblocking, or blocking a current canonical account.
+    """
+    if not isinstance(name, str) or name in (".", "..", "ca", "server") or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name):
+        return False
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return False
+        names = set()
+        for entry in directory.iterdir():
+            if entry.suffix.lower() != ".json":
+                continue
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                return False
+            names.add(entry.stem)
+        if not names or not names.issubset(api_clients):
+            return False
+        key = name.casefold()
+        return not any(x.casefold() == key for x in names.union(api_clients))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def guard_quota_block(name, limit_bytes, expiry, reason, panel_clients, directory=None):
+    allowed, why = guard_metadata(name, limit_bytes, expiry, panel_clients)
+    if allowed:
+        return guard_usage(name, limit_bytes, panel_clients) if reason == "traffic_limit" else (True, "OK")
+    if why != "ABSENT_FROM_CANONICAL_API" or reason not in ("expired", "traffic_limit"):
+        return False, why
+    api = panel_clients.snapshot() if isinstance(panel_clients, LazyPanelClients) else panel_clients
+    if directory is None:
+        directory = Path(safe_web_env().get("IRANGATE_DATA_DIR") or "/opt/irangate") / "database/clients"
+    if confirmed_orphan(name, api, directory):
+        return True, "CONFIRMED_PG_ONLY_QUOTA_BLOCK"
+    return False, "ORPHAN_INVENTORY_UNVERIFIED"
+
+
 def guard_enforcer_self_test():
     now = datetime.now(timezone.utc)
     live = {"a": {"traffic_limit_bytes": 100, "expires_at": now.isoformat()}}
+    calls = []
+    lazy = LazyPanelClients(lambda: (calls.append(True), live)[1])
+    assert not lazy.loaded and not calls
+    assert guard_metadata("a", 100, now, lazy) == (True, "OK")
+    assert guard_metadata("missing", 100, now, lazy)[0] is False
+    assert lazy.loaded and len(calls) == 1
+    def unavailable():
+        raise RuntimeError("canonical API unavailable")
+    failed = LazyPanelClients(unavailable)
+    try:
+        guard_metadata("a", 100, now, failed)
+    except RuntimeError:
+        assert not failed.loaded
+    else:
+        raise AssertionError("guard accepted a failed canonical API load")
     assert guard_metadata("a", 100, now, live) == (True, "OK")
     assert guard_metadata("a", 99, now, live)[0] is False
     assert guard_metadata("missing", 100, now, live)[0] is False
@@ -725,12 +880,95 @@ def guard_enforcer_self_test():
                                   "nodes": [{"node": "finland", "ok": True}]},
                                  catalog) == []
     assert backend_retry_targets({}, catalog) == []
+    old_node = {"id":"same", "agent_url":"http://192.0.2.1:8091"}
+    replacement = {"id":"same", "agent_url":"http://192.0.2.2:8091"}
+    added = {"id":"new", "agent_url":"http://192.0.2.3:8091"}
+    old_ack = {"nodes":[{"node":"same","ok":True,"transport":node_transport_identity(old_node)}]}
+    assert backend_retry_targets(old_ack, [old_node], "block") == []
+    assert backend_retry_targets(old_ack, [replacement, added], "block") == [("node", replacement), ("node", added)]
+    assert backend_retry_targets(old_ack, [replacement, added], "unblock") == []
+    assert node_acknowledges({"success":True,"name":"Alice"}, "Alice")
+    assert not node_acknowledges({"success":True,"name":"alice"}, "Alice")
+    assert not node_acknowledges({"success":True}, "Alice")
+    assert safe_int(9007199254740993) == 9007199254740993
+    assert safe_int(None) is None and safe_int("1.5") is None
+    from unittest.mock import patch
+    with patch(__name__ + ".call_node", return_value=(True, "ok")):
+        repaired, attempts = redo_failed_backends("Alice", "block", old_ack, [replacement, added])
+        assert attempts == 2 and backend_retry_targets(repaired, [replacement, added], "block") == []
+    print("NODE_BLOCK_REPLACEMENT_RETRY=PASS")
     assert backend_retry_targets({"wireguard": {"ok": False}}, catalog) == [("wireguard", None)]
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        inventory = {"active": {"traffic_limit_bytes": 100, "expires_at": now.isoformat()}}
+        assert not confirmed_orphan("old", inventory, directory)
+        (directory/"active.json").write_text("{}")
+        assert guard_quota_block("old", 100, now, "expired", inventory, directory) == (True, "CONFIRMED_PG_ONLY_QUOTA_BLOCK")
+        assert guard_quota_block("old", 100, now, "traffic_limit", inventory, directory)[0]
+        assert not guard_quota_block("old", 100, now, "manual", inventory, directory)[0]
+        assert not guard_metadata("old", 100, now, inventory)[0]  # never auto-unblock
+        assert not confirmed_orphan("ACTIVE", inventory, directory)
+        assert not confirmed_orphan(".", inventory, directory)
+        (directory/"restored.json").write_text("{}")
+        assert not confirmed_orphan("old", inventory, directory)  # partial API
+        (directory/"restored.json").unlink()
+        (directory/"old.json").write_text("{}")
+        assert not guard_quota_block("old", 100, now, "expired", inventory, directory)[0]
+        (directory/"old.json").unlink()
+        (directory/"linked.json").symlink_to(directory/"active.json")
+        assert not confirmed_orphan("old", inventory, directory)
+    print("CONFIRMED_PG_ONLY_QUOTA_GUARD=PASS")
     assert valid_remote_endpoint("192.0.2.1:443")
     assert valid_remote_endpoint("[2001:db8::1]:443")
     assert not valid_remote_endpoint("192.0.2.1:443\nquit")
     assert not valid_remote_endpoint("192.0.2.1:99999")
     assert live_openvpn_match("CLIENT_LIST\talice\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
+    # Remote node control calls must bypass proxies and distinguish a stale
+    # node API from a live-session identity mismatch; never use broad fallback.
+    from unittest.mock import MagicMock
+    class _NodeResponse:
+        def __enter__(self): return self
+        def __exit__(self,*args): return False
+        def read(self,n=-1): return b'{"success":true,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.2"}'
+    node={"id":"finland","agent_url":"http://192.0.2.10:8091","token":"test-token"}
+    opener=MagicMock()
+    opener.open.return_value=_NodeResponse()
+    with patch(__name__+".find_node_for_source",return_value=node), \
+         patch(__name__+".urllib.request.build_opener",return_value=opener) as build:
+        assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
+            True,"node targeted session termination acknowledged")
+        handlers=build.call_args.args
+        assert any(isinstance(h,urllib.request.ProxyHandler) and h.proxies=={} for h in handlers)
+        called_url=opener.open.call_args.args[0].full_url
+        assert "/kick-session?name=alice" in called_url
+        assert "real_address=192.0.2.1%3A443" in called_url
+        assert "virtual_ip=10.8.0.2" in called_url
+    for invalid_ack in (
+        {"success":True},
+        {"success":True,"kick_session_api":2,"name":"bob","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.2"},
+        {"success":True,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:444","virtual_ip":"10.8.0.2"},
+        {"success":True,"kick_session_api":2,"name":"alice","real_address":"192.0.2.1:443","virtual_ip":"10.8.0.3"},
+    ):
+        bad=MagicMock()
+        bad.open.return_value.__enter__.return_value.read.return_value=json.dumps(invalid_ack).encode()
+        with patch(__name__+".find_node_for_source",return_value=node), patch(__name__+".urllib.request.build_opener",return_value=bad):
+            assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")[0] is False
+    missing_api=MagicMock()
+    missing_api.open.side_effect=urllib.error.HTTPError(
+        "http://192.0.2.10:5024/kick-session",404,"Not Found",{},None)
+    with patch(__name__+".find_node_for_source",return_value=node), \
+         patch(__name__+".urllib.request.build_opener",return_value=missing_api):
+        assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
+            False,"node_control_endpoint_missing; update node control agent")
+    stale_session=MagicMock()
+    stale_session.open.side_effect=urllib.error.HTTPError(
+        "http://192.0.2.10:5024/kick-session",409,"Conflict",{},None)
+    with patch(__name__+".find_node_for_source",return_value=node), \
+         patch(__name__+".urllib.request.build_opener",return_value=stale_session):
+        assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
+            False,"node_session_not_verified; session identity did not match live OpenVPN state")
+    print("NODE_TARGETED_SESSION_KICK_API_SELF_TEST=PASS")
     assert not live_openvpn_match("CLIENT_LIST\tbob\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
     # Session termination must share the collector's identity resolution and
     # never fall back to killing a different SA of the same (or another) user.
@@ -804,7 +1042,7 @@ mode = ("GUARDED-APPLY" if args.guarded_apply else
         "GUARDED-DRY-RUN" if args.guarded_dry_run else
         "APPLY" if args.apply else "DRY-RUN")
 print("mode =", mode)
-panel_clients = load_live_panel_clients() if guarded else {}
+panel_clients = LazyPanelClients(load_live_panel_clients) if guarded else {}
 max_guarded_actions = guarded_budget(os.environ.get('SURENA_ENFORCER_ACTION_BUDGET','12'))
 applied_guarded_actions = 0
 guarded_eligible_blocks = 0
@@ -830,7 +1068,7 @@ with conn.cursor() as cur:
         SELECT client_name, used_bytes, traffic_limit_bytes, expire_at, is_blocked, reason
         FROM enforcement_candidates
         WHERE reason IS NOT NULL AND NOT is_blocked
-        ORDER BY used_bytes DESC, client_name
+        ORDER BY EXISTS (SELECT 1 FROM active_sessions s WHERE s.client_name=enforcement_candidates.client_name AND s.last_seen>now()-interval '45 seconds') DESC, used_bytes DESC, client_name
     """)
 
     rows = cur.fetchall()
@@ -843,15 +1081,17 @@ with conn.cursor() as cur:
         print(f"{action} name={name} reason={reason} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
 
         if guarded and not is_blocked:
+            if applied_guarded_actions >= max_guarded_actions:
+                print("GUARDED_DEFER_BLOCK", name, "PER_RUN_LIMIT")
+                guarded_skipped += 1
+                continue
             cur.execute("SELECT is_enabled FROM clients WHERE client_name=%s", (name,))
             enabled_row = cur.fetchone()
             if not enabled_row or not enabled_row[0]:
                 print("GUARDED_SKIP_BLOCK", name, "MASTER_DISABLED")
                 guarded_skipped += 1
                 continue
-            allowed, why = guard_metadata(name, limitb, expire_at, panel_clients)
-            if allowed and reason == "traffic_limit":
-                allowed, why = guard_usage(name, limitb, panel_clients)
+            allowed, why = guard_quota_block(name, limitb, expire_at, reason, panel_clients)
             # Quota and expiry are hard limits even for clients online now.
             # Guard against stale metadata/API disagreements above instead
             # of allowing connected clients to use expired/over-quota plans.
@@ -859,22 +1099,24 @@ with conn.cursor() as cur:
                 print("GUARDED_SKIP_BLOCK", name, why)
                 guarded_skipped += 1
                 continue
-            if applied_guarded_actions >= max_guarded_actions:
-                print("GUARDED_DEFER_BLOCK", name, "PER_RUN_LIMIT")
-                guarded_skipped += 1
-                continue
             guarded_eligible_blocks += 1
-            print("GUARDED_ELIGIBLE_BLOCK", name, reason)
+            print("GUARDED_ELIGIBLE_BLOCK", name, reason, why)
 
         if apply_changes and not is_blocked:
             if not lock_current_account(cur,name,limitb,expire_at) or current_quota_reason(cur,name)!=reason:
                 conn.rollback()
                 continue
+            if guarded and why == "CONFIRMED_PG_ONLY_QUOTA_BLOCK":
+                # Recheck disk absence after acquiring the current PG row lock.
+                if guard_quota_block(name, limitb, expire_at, reason, panel_clients) != (True, why):
+                    conn.rollback()
+                    continue
             details = {
                 "used_bytes": int(used or 0),
                 "traffic_limit_bytes": int(limitb or 0),
                 "expire_at": str(expire_at) if expire_at else None,
                 "reason": reason,
+                "guard": why if guarded else "unguarded",
             }
 
             details["block_results"] = block_everywhere(name)
@@ -939,15 +1181,16 @@ with conn.cursor() as cur:
         print(f"WOULD_UNBLOCK name={name} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
 
         if guarded:
-            allowed, why = guard_metadata(name, limitb, expire_at, panel_clients)
-            if allowed:
-                allowed, why = guard_quota_unblock(block_reason, quota_reason)
-            if not allowed:
-                print("GUARDED_SKIP_UNBLOCK", name, why)
-                guarded_skipped += 1
-                continue
             if applied_guarded_actions >= max_guarded_actions:
                 print("GUARDED_DEFER_UNBLOCK", name, "PER_RUN_LIMIT")
+                guarded_skipped += 1
+                continue
+            # A manual/non-quota block can be rejected without an API call.
+            allowed, why = guard_quota_unblock(block_reason, quota_reason)
+            if allowed:
+                allowed, why = guard_metadata(name, limitb, expire_at, panel_clients)
+            if not allowed:
+                print("GUARDED_SKIP_UNBLOCK", name, why)
                 guarded_skipped += 1
                 continue
             guarded_eligible_unblocks += 1
@@ -1012,14 +1255,13 @@ with conn.cursor() as cur:
         WHERE c.is_enabled = true AND c.is_blocked = true AND qb.blocked = true
           AND qb.details ? 'block_results'
         ORDER BY qb.updated_at ASC
-        LIMIT 1000
     """)
     retry_block_rows = cur.fetchall()
     configured_nodes = get_nodes()
     for name, limitb, expiry, block_reason, qb_reason, details_raw, current_reason in retry_block_rows:
         details = load_db_details(details_raw)
         prior = details.get("block_results")
-        targets = backend_retry_targets(prior, configured_nodes)
+        targets = backend_retry_targets(prior, configured_nodes, "block")
         if not targets:
             continue
         if current_reason is None:
@@ -1027,9 +1269,7 @@ with conn.cursor() as cur:
             continue
         ok, why = guard_quota_unblock(block_reason, qb_reason)
         if guarded and ok:
-            ok, why = guard_metadata(name, limitb, expiry, panel_clients)
-        if guarded and ok and current_reason == "traffic_limit":
-            ok, why = guard_usage(name, limitb, panel_clients)
+            ok, why = guard_quota_block(name, limitb, expiry, current_reason, panel_clients)
         if guarded and not ok:
             print("RETRY_BLOCK_SKIP", name, why)
             continue
@@ -1039,6 +1279,9 @@ with conn.cursor() as cur:
         print("RETRY_BLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
             if not lock_current_account(cur,name,limitb,expiry) or current_quota_reason(cur,name) is None:
+                conn.rollback()
+                continue
+            if guarded and not guard_quota_block(name, limitb, expiry, current_reason, panel_clients)[0]:
                 conn.rollback()
                 continue
             new_results, attempts = redo_failed_backends(name, "block", prior, configured_nodes)
@@ -1057,7 +1300,7 @@ with conn.cursor() as cur:
             applied_guarded_actions += 1
             retry_attempts += 1
             retry_backends += attempts
-            retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes)))
+            retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes, "block")))
             conn.commit()
 
     print()
@@ -1071,7 +1314,6 @@ with conn.cursor() as cur:
         WHERE c.is_enabled = true AND c.is_blocked = false
           AND qb.blocked = false AND qb.details ? 'unblock_results'
         ORDER BY qb.updated_at ASC
-        LIMIT 1000
     """)
     retry_unblock_rows = cur.fetchall()
     for name, limitb, expiry, current_block_reason, details_raw, current_reason in retry_unblock_rows:
@@ -1153,6 +1395,9 @@ with conn.cursor() as cur:
         print(f"WOULD_KILL_OLD_SESSIONS name={name} active={active_conn} limit={max_conn} extra={extra} sessions={sessions}")
 
         if guarded:
+            if applied_connection_actions >= max_guarded_actions:
+                print("GUARDED_SKIP_CONNECTION_KILL", name, "ACTION_LIMIT")
+                continue
             cur.execute("SELECT traffic_limit_bytes, expire_at FROM clients WHERE client_name=%s",(name,))
             limits = cur.fetchone()
             verified = limits and guard_metadata(name,limits[0],limits[1],panel_clients)[0]
@@ -1265,6 +1510,7 @@ print("blocked_now =", blocked_now)
 print("unblocked_now =", unblocked_now)
 print("events_now =", events_now)
 if guarded:
+    print("guarded_panel_inventory =", "LOADED" if panel_clients.loaded else "NOT_REQUIRED")
     print("guarded_eligible_blocks =", guarded_eligible_blocks)
     print("guarded_eligible_unblocks =", guarded_eligible_unblocks)
     print("guarded_skipped =", guarded_skipped)

@@ -23,6 +23,7 @@ if [[ "$MODE" == "--resume" && ! -s "$STATE_FILE" ]]; then
     die "No resumable offline install on this server"
 fi
 [[ "$EUID" == 0 ]] || die "Run as root: sudo bash SURENA-offline-ubuntu<version>-amd64.run"
+[[ ! -e /etc/surena-node-uuid-persistent-lab.json && ! -L /etc/surena-node-uuid-persistent-lab.json ]] || die "Active UUID accounting requires the safe code upgrader, not offline reinstall"
 [[ -f "$ROOT/install.sh" ]] || die "Project source is missing"
 [[ -s "$ROOT/offline-assets/irangate-webpanel" ]] || die "Bundled webpanel binary is missing"
 [[ -s "$ROOT/offline-assets/irangate-cli" ]] || die "Bundled SURENA CLI binary is missing"

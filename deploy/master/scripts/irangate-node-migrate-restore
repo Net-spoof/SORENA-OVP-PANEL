@@ -842,6 +842,8 @@ def release_lock() -> None:
 
 
 def main() -> int:
+    from irangate_uuid_maintenance import require_legacy_restore_safe
+    require_legacy_restore_safe()
     if os.geteuid() != 0:
         fail("run this command as root")
 

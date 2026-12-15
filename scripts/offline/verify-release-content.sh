@@ -42,6 +42,9 @@ require_file scripts/check-master-web-access.py
 require_file scripts/repair-local-web-access.py
 require_file scripts/upgrade-data-guard.py
 require_file scripts/test-master-upgrade-safety.py
+require_file scripts/check-node-uuid-upgrade-lab.py
+require_file scripts/node-uuid-persistent-lab.sql
+require_file deploy/master/scripts/irangate_uuid_maintenance.py
 require_text install.sh "check-master-web-access.py"
 require_text scripts/upgrade-surena-master-safe.sh "upgrade-data-guard.py"
 require_text deploy/master/scripts/irangate-install-maintenance-guards 'irangate-install-logrotate-access'

@@ -25,6 +25,7 @@ type masterWireGuardStatus struct {
 	Enabled   bool                `json:"enabled"`
 	Running   bool                `json:"running"`
 	Host      string              `json:"host,omitempty"`
+	Flag      string              `json:"flag,omitempty"`
 	Port      int                 `json:"port,omitempty"`
 	DNS       []string            `json:"dns,omitempty"`
 	MTU       int                 `json:"mtu,omitempty"`
@@ -97,12 +98,12 @@ func wireGuardLocationSelected(data map[string]interface{}, id string) bool {
 	return false
 }
 
-func subscriptionWireGuardLocations(data map[string]interface{}, token, version string) []map[string]interface{} {
+func subscriptionWireGuardLocations(data map[string]interface{}, token, version string, status masterWireGuardStatus) []map[string]interface{} {
 	result := []map[string]interface{}{}
 	if !wireGuardSelected(data) {
 		return result
 	}
-	for _, loc := range getMasterWireGuardStatus().Locations {
+	for _, loc := range status.Locations {
 		if loc.Enabled && loc.Running && wireGuardLocationSelected(data, loc.ID) {
 			result = append(result, map[string]interface{}{"Name": loc.Name, "Port": loc.Port, "URL": "/sub/" + token + "/wireguard/" + loc.ID + "/download?v=" + version})
 		}
@@ -286,11 +287,14 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Host             string    `json:"host"`
-		DNS              *[]string `json:"dns,omitempty"`
-		MTU              *int      `json:"mtu,omitempty"`
-		Address          *string   `json:"address,omitempty"`
-		ConfirmReaddress bool      `json:"confirm_readdress,omitempty"`
+		Host              string    `json:"host"`
+		Flag              *string   `json:"flag,omitempty"`
+		Port              *int      `json:"port,omitempty"`
+		ConfirmPortChange bool      `json:"confirm_port_change,omitempty"`
+		DNS               *[]string `json:"dns,omitempty"`
+		MTU               *int      `json:"mtu,omitempty"`
+		Address           *string   `json:"address,omitempty"`
+		ConfirmReaddress  bool      `json:"confirm_readdress,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.Host) == "" {
 		sendError(w, "Invalid WireGuard settings", http.StatusBadRequest)
@@ -399,6 +403,13 @@ func prepareWireGuardClientDelete(name string) error {
 	return exec.CommandContext(ctx, "/usr/local/bin/irangate-pg-usage-tick.py", "--apply").Run()
 }
 
+func wireGuardDownloadFilename(name, location string) string {
+	if location != "" {
+		return name + "-" + location + ".conf"
+	}
+	return name + ".conf"
+}
+
 func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
@@ -415,14 +426,12 @@ func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request
 	}
 	location := mux.Vars(r)["location"]
 	args := []string{"config", name}
-	filename := name + "-wireguard.conf"
 	if location != "" {
 		if !wireGuardLocationSelected(data, location) {
 			http.Error(w, "Location not selected", 403)
 			return
 		}
 		args = append(args, location)
-		filename = name + "-" + location + ".conf"
 	} else if !wireGuardPrimarySelected(data) {
 		http.Error(w, "Primary WireGuard not selected", 403)
 		return
@@ -433,6 +442,6 @@ func subscriptionWireGuardDownloadHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", wireGuardDownloadFilename(name, location)))
 	_, _ = w.Write(out)
 }

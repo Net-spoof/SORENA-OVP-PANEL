@@ -970,6 +970,8 @@ func StartBlockedClientRemoteSync(
 			_ = conn.Close()
 
 			var waitGroup sync.WaitGroup
+			var countsMu sync.Mutex
+			confirmed := 0
 			semaphore := make(chan struct{}, 8)
 
 			for _, blockedName := range blockedNames {
@@ -986,18 +988,23 @@ func StartBlockedClientRemoteSync(
 						<-semaphore
 					}()
 
-					callResetNode(
-						node,
-						"/block-client",
-						name,
-					)
+					// The initial directory listing may be stale after a renewal.
+					if _, err := os.Stat(filepath.Join("/etc/openvpn/blocked-clients", name)); err != nil {
+						return
+					}
+					if callResetNode(node, "/block-client", name) {
+						countsMu.Lock()
+						confirmed++
+						countsMu.Unlock()
+					}
 				}()
 			}
 
 			waitGroup.Wait()
 
 			log.Printf(
-				"Synced %d blocked clients to node %s",
+				"Confirmed %d/%d blocked clients on node %s",
+				confirmed,
 				len(blockedNames),
 				node.Name,
 			)
