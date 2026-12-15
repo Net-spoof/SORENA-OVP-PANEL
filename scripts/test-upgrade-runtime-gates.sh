@@ -59,13 +59,45 @@ reject restore_runtime rollback
 panel=1
 restore_runtime rollback
 PANEL_DOMAIN=panel.example.com
+LEGACY=0
+WG_EXTERNAL_REQUIRED=0
+# A normal modern CLI upgrade uses the same local gate as the menu.
+run_wg_probe preflight
+run_wg_probe before-apply
+run_wg_probe post-upgrade
+run_wg_probe rollback
+# Strict deployments must not fall back when a required probe is absent.
+WG_EXTERNAL_REQUIRED=1
+reject run_wg_probe preflight
+WG_EXTERNAL_REQUIRED=0
+# Preserve the legacy opt-in boundary.
+LEGACY=1
 reject run_wg_probe preflight
 SURENA_ALLOW_LOCAL_WG_RECOVERY=1
 run_wg_probe preflight
 unset SURENA_ALLOW_LOCAL_WG_RECOVERY
+LEGACY=0
 PANEL_DOMAIN=""
 run_wg_probe preflight
-# Skipping the external probe must not bypass mandatory local runtime checks.
+# A configured probe failure is never converted into a local-only pass.
+WG_PROBE="$WORK/failing-probe"
+printf '#!/bin/sh\nexit 1\n' > "$WG_PROBE"
+chmod 700 "$WG_PROBE"
+reject run_wg_probe preflight
+reject run_wg_probe post-upgrade
+# Tests normally execute as an unprivileged user; mock only the file owner
+# response to exercise the exact real root ownership/mode gate and runner.
+stat(){ printf '0 700\n'; }
+reject run_wg_probe preflight
+printf '#!/bin/sh\ncase "$1" in preflight|before-apply|post-upgrade|rollback) exit 0;; *) exit 1;; esac\n' > "$WG_PROBE"
+run_wg_probe preflight
+run_wg_probe before-apply
+run_wg_probe post-upgrade
+run_wg_probe rollback
+unset -f stat
+WG_PROBE=""
+echo "UPGRADE_OPTIONAL_EXTERNAL_PROBE_POLICY=PASS"
+# No external probe must not bypass mandatory local runtime checks.
 SURENA_ALLOW_LOCAL_WG_RECOVERY=1
 # A restarted service alone is insufficient: a failed interface health check
 # must still block publication when the external probe is intentionally absent.
@@ -124,6 +156,10 @@ SH
 chmod 700 "$WG_TOOL" "$WORK/fake-bin/wg" "$WORK/fake-bin/ip"
 export PATH="$WORK/fake-bin:$PATH"
 wg=1;timer=1
+wg_runtime_health
+sed -i 's/"enabled":true,"running":true,"port":49500/"accounting_suspended":true,"enabled":true,"running":true,"port":49500/' "$WORK/status.json"
+reject wg_runtime_health
+sed -i 's/"accounting_suspended":true/"accounting_suspended":false/' "$WORK/status.json"
 wg_runtime_health
 export FAKE_EXTRA_PORT=12345
 reject wg_runtime_health
