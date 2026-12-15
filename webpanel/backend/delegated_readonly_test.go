@@ -1,6 +1,8 @@
 package main
 
 import (
+    "context"
+    "github.com/gorilla/mux"
     "encoding/json"
     "net/http"
     "net/http/httptest"
@@ -130,4 +132,93 @@ func TestDelegatedExpiredLoginReadOnlyAndRenewal(t *testing.T) {
     if got:=call(http.MethodGet,"/api/me");got!=http.StatusForbidden{
         t.Fatalf("disabled delegated GET status=%d",got)
     }
+}
+
+
+func TestDelegatedUnlimitedValidity(t *testing.T) {
+    now := time.Now().UTC()
+    cases := []struct{
+        name string
+        req createDelegatedAdminRequest
+        valid, unlimited bool
+    }{
+        {"implicit zero rejected", createDelegatedAdminRequest{}, false, false},
+        {"explicit unlimited", createDelegatedAdminRequest{UnlimitedTime:true}, true, true},
+        {"conflicting days rejected", createDelegatedAdminRequest{UnlimitedTime:true,ExpirationDays:30}, false, false},
+        {"finite", createDelegatedAdminRequest{ExpirationDays:30}, true, false},
+    }
+    for _, tt := range cases {
+        t.Run(tt.name,func(t *testing.T){
+            expiry, err := delegatedCreateExpiry(tt.req,now)
+            if (err==nil)!=tt.valid {t.Fatalf("expiry=%v err=%v",expiry,err)}
+            if tt.valid && expiry.IsZero()!=tt.unlimited {t.Fatalf("expiry=%v",expiry)}
+        })
+    }
+    admin:=DelegatedAdmin{Active:true,TrafficLimitBytes:100,TrafficUsedBytes:10}
+    if got:=delegatedEffectiveReason(admin,now);got!="" {t.Fatal(got)}
+    if !delegatedMutationAllowed(admin,now) {t.Fatal("unlimited time blocked valid quota")}
+    if !delegatedAdminToView(admin).UnlimitedTime {t.Fatal("missing unlimited flag")}
+    admin.TrafficUsedBytes=100
+    if got:=delegatedEffectiveReason(admin,now);got!="traffic_exhausted" {t.Fatal(got)}
+    admin.Active=false
+    if got:=delegatedEffectiveReason(admin,now);got!="disabled" {t.Fatal(got)}
+}
+
+func TestDelegatedRequestedExpiryValidation(t *testing.T) {
+    yes,no:=true,false
+    finite:=time.Now().UTC().Add(time.Hour)
+    zero:=time.Time{}
+    for _, tt:=range []struct{
+        req delegatedExpiryRequest
+        valid, unlimited bool
+    }{
+        {delegatedExpiryRequest{},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&yes},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&finite},true,true},
+        {delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&finite,ExpiresAt:&finite},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero,ExpiresAt:&zero},false,false},
+        {delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero,ExpiresAt:&finite},true,false},
+    } {
+        desired,err:=delegatedRequestedExpiry(tt.req)
+        if (err==nil)!=tt.valid {t.Fatalf("req=%+v err=%v",tt.req,err)}
+        if tt.valid && desired.IsZero()!=tt.unlimited {t.Fatalf("desired=%v",desired)}
+    }
+}
+
+
+func TestDelegatedExpiryHandlerPreservesAccount(t *testing.T) {
+    dir := t.TempDir()
+    oldData,oldAdmins:=DataBaseDir,DelegatedAdminsDBPath
+    DataBaseDir=dir
+    DelegatedAdminsDBPath=filepath.Join(dir,"webpanel","delegated_admins.json")
+    t.Cleanup(func(){DataBaseDir,DelegatedAdminsDBPath=oldData,oldAdmins})
+    if err:=os.MkdirAll(filepath.Dir(DelegatedAdminsDBPath),0700);err!=nil {t.Fatal(err)}
+    expiry:=time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+    admin:=DelegatedAdmin{Username:"agent",Active:false,TrafficLimitBytes:100,TrafficUsedBytes:100,ExpiresAt:expiry,PasswordHash:"unchanged",Suspended:true,SuspendReason:"disabled",UsageSnapshots:map[string]int64{"one":10}}
+    if err:=saveDelegatedAdminsLocked([]DelegatedAdmin{admin});err!=nil {t.Fatal(err)}
+    yes,no:=true,false
+    call:=func(role string,req delegatedExpiryRequest)int{
+        body,err:=json.Marshal(req);if err!=nil {t.Fatal(err)}
+        request:=httptest.NewRequest(http.MethodPut,"/api/delegated-admins/agent/expiry",strings.NewReader(string(body)))
+        request=mux.SetURLVars(request,map[string]string{"username":"agent"})
+        request=request.WithContext(context.WithValue(request.Context(),delegatedPrincipalContextKey{},delegatedPrincipal{Username:"root",Role:role}))
+        rec:=httptest.NewRecorder()
+        setDelegatedAdminExpiryHandler(rec,request)
+        return rec.Code
+    }
+    zero:=time.Time{}
+    wrong:=expiry.Add(time.Minute)
+    if got:=call(delegatedRoleAdmin,delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&expiry});got!=http.StatusForbidden{t.Fatalf("nonroot=%d",got)}
+    if got:=call(delegatedRoleRoot,delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&wrong});got!=http.StatusConflict{t.Fatalf("stale=%d",got)}
+    for i:=0;i<2;i++{
+        if got:=call(delegatedRoleRoot,delegatedExpiryRequest{UnlimitedTime:&yes,Expected:&expiry});got!=http.StatusOK{t.Fatalf("set=%d",got)}
+    }
+    list,err:=loadDelegatedAdminsLocked()
+    if err!=nil||len(list)!=1{t.Fatalf("load %v",err)}
+    a:=list[0]
+    if !a.ExpiresAt.IsZero()||a.Active||a.TrafficLimitBytes!=100||a.TrafficUsedBytes!=100||a.PasswordHash!="unchanged"||a.UsageSnapshots["one"]!=10||!a.Suspended||a.SuspendReason!="disabled"{t.Fatalf("unrelated fields changed: %+v",a)}
+    if got:=call(delegatedRoleRoot,delegatedExpiryRequest{UnlimitedTime:&no,Expected:&zero,ExpiresAt:&expiry});got!=http.StatusOK{t.Fatalf("restore=%d",got)}
+    list,err=loadDelegatedAdminsLocked()
+    if err!=nil||len(list)!=1||!list[0].ExpiresAt.Equal(expiry){t.Fatalf("restore failed: %v",err)}
 }

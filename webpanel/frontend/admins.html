@@ -228,6 +228,7 @@
         }
 
         function formatExpiry(admin) {
+            if (admin.unlimited_time === true) return '<span class="font-medium text-emerald-700">Unlimited</span>';
             if (!admin.expires_at) return '—';
             const date = new Date(admin.expires_at);
             if (Number.isNaN(date.getTime())) return '—';
@@ -305,7 +306,7 @@
                     <td class="px-5 py-4" onclick="event.stopPropagation()">
                         <div class="flex flex-wrap justify-end gap-2">
                             <button onclick="addTraffic('${encodeURIComponent(admin.username)}')" class="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700">+ Traffic</button>
-                            <button onclick="addTime('${encodeURIComponent(admin.username)}')" class="rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-xs font-semibold text-violet-700">+ Time</button>
+                            ${admin.unlimited_time === true ? "" : `<button onclick="addTime('${encodeURIComponent(admin.username)}')" class="rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-xs font-semibold text-violet-700">+ Time</button>`}
                             <button onclick="resetPassword('${encodeURIComponent(admin.username)}')" class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs font-semibold text-gray-700">Password</button>
                             ${admin.active ? `<button onclick="setActive('${encodeURIComponent(admin.username)}', false)" class="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700">Disable</button>` : `<button onclick="setActive('${encodeURIComponent(admin.username)}', true)" class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700">Enable</button>`}
                         </div>
@@ -391,7 +392,7 @@
                     <div class="rounded-xl bg-gray-50 p-4"><div class="text-xs text-gray-400">Users</div><div class="mt-1 text-2xl font-bold text-gray-900">${asNumber(admin.client_count)}</div></div>
                     <div class="rounded-xl bg-gray-50 p-4"><div class="text-xs text-gray-400">Active users</div><div class="mt-1 text-2xl font-bold text-emerald-600">${activeUsers}</div></div>
                     <div class="rounded-xl bg-gray-50 p-4"><div class="text-xs text-gray-400">Online</div><div class="mt-1 text-2xl font-bold text-violet-600">${onlineUsers}</div></div>
-                    <div class="rounded-xl bg-gray-50 p-4"><div class="text-xs text-gray-400">Days left</div><div class="mt-1 text-2xl font-bold text-gray-900">${asNumber(admin.days_remaining)}</div></div>
+                    <div class="rounded-xl bg-gray-50 p-4"><div class="text-xs text-gray-400">Days left</div><div class="mt-1 text-2xl font-bold text-gray-900">${admin.unlimited_time === true ? "Unlimited" : asNumber(admin.days_remaining)}</div></div>
                 </div>
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-6">
                     <div class="rounded-xl border border-gray-100 p-4"><div class="text-xs text-gray-400">Traffic used</div><div class="mt-1 text-lg font-bold text-gray-900">${formatAdminQuotaBytes(used)}</div></div>
