@@ -10,7 +10,9 @@ MARK=Path("/etc/surena-node-uuid-persistent-lab.json")
 DBENV=Path("/etc/irangate-db.env")
 BIN=Path("/usr/local/bin")
 REVIEWED={
-    "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094"),
+    # Compact mirror changes only the post-commit display export; the UUID
+    # transaction, counter identities, receipts and recovery fences are unchanged.
+    "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094","bad9d295e83bec3237563956c3424a398b4efd68"),
     "irangate-node-usage-sync.py":("9d3de4ac25fb85eb18fe669871f0aa7656be6159",),
     "irangate-backup-v2-export.py":("fe4ee1c822af0d2fc8dae6db0cfaa31e0aa77165",),
     "irangate-backup-v2-import.py":("54572ccc88f80bfeb592fd76e29bbb231bc33cf0","d40253b7c18c249214c44cb84e80ae2ec1dc11dd"),

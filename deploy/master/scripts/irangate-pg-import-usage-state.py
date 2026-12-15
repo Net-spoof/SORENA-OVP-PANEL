@@ -26,8 +26,14 @@ def session_field(session, key):
             return part.split("=", 1)[1]
     return None
 
-env = load_env()
 data = json.loads(STATE.read_text())
+# A display mirror deliberately omits the counter epochs required for safe
+# migration. Never import it, even into an otherwise empty database.
+if not isinstance(data, dict) or data.get("format") == "postgres-display-v1":
+    raise SystemExit("Display-only PostgreSQL mirror is not an import source; restore the PostgreSQL backup instead")
+if not isinstance(data.get("last"), dict):
+    raise SystemExit("Legacy import requires the complete last-counter ledger")
+env = load_env()
 
 totals = data.get("totals", {}) or {}
 lasts = data.get("last", {}) or {}

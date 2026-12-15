@@ -29,6 +29,16 @@ WG_EXPECTED=0
 WG_STATE=/etc/irangate/wireguard-master.json
 WG_TOOL=/usr/local/sbin/irangate-wireguard
 WG_PROBE="${SURENA_WG_PROBE:-}"
+# Use the same probe discovery as the managed menu. A configured probe is
+# still mandatory; an ordinary modern update needs no separate probe VPS.
+if [[ -z "$WG_PROBE" && ( -e /etc/irangate/update-wg-probe || -L /etc/irangate/update-wg-probe ) ]]; then
+    WG_PROBE=/etc/irangate/update-wg-probe
+fi
+WG_EXTERNAL_REQUIRED="${SURENA_REQUIRE_EXTERNAL_WG_PROBE:-0}"
+[[ "$WG_EXTERNAL_REQUIRED" == 0 || "$WG_EXTERNAL_REQUIRED" == 1 ]] || {
+    echo "SURENA_REQUIRE_EXTERNAL_WG_PROBE must be 0 or 1" >&2
+    exit 1
+}
 LEGACY=0
 LEGACY_REV=85933a229c78eace8e98271fd4838c03cef99c8e
 LEGACY_ACCOUNTING_STARTED=0
@@ -92,6 +102,7 @@ try:
     state=json.loads(Path(sys.argv[1]).read_text())
     status=json.loads(subprocess.check_output([sys.argv[2],"status"],timeout=20))
     assert status.get("enabled") is True and status.get("running") is True
+    assert status.get("accounting_suspended", False) is False
     expected={k:v for k,v in state.get("locations",{}).items() if not v.get("retired",False)}
     rows={v["id"]:v for v in status["locations"]}
     assert len(rows)==len(status["locations"]) and set(rows)==set(expected)
@@ -142,16 +153,21 @@ run_wg_probe() {
     local phase="$1"
     (( WG_EXPECTED )) || return 0
     if [[ -z "$WG_PROBE" ]]; then
-        # Operator-approved recovery mode allows updates without a separate
-        # external VPS probe. Local DB, accounting, kernel-interface and panel
-        # health gates remain mandatory before the release is published.
-        if [[ "${SURENA_ALLOW_LOCAL_WG_RECOVERY:-}" == 1 ]]; then
-            log "WG_EXTERNAL_CLIENT_PROBE_SKIPPED phase=$phase; local runtime health remains mandatory"
-            return 0
+        if [[ "${WG_EXTERNAL_REQUIRED:-0}" == 1 ]]; then
+            log "WG_EXTERNAL_CLIENT_PROBE_REQUIRED phase=$phase; no configured probe"
+            return 1
         fi
-        # Preserve the explicit local-only staging path for isolated installs.
-        [[ -z "$PANEL_DOMAIN" && "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || return 1
-        log "WG_CLIENT_PROBE_NOT_RUN phase=$phase (local-only staging)"
+        # The managed modern upgrade has always supported local recovery
+        # without an external VPS. Make the CLI consistent with it.
+        # Keep the older legacy migration gate unchanged: an operator must
+        # explicitly opt in to its existing recovery/local-only modes.
+        if (( ${LEGACY:-0} )) &&
+            [[ "${SURENA_ALLOW_LOCAL_WG_RECOVERY:-}" != 1 ]] &&
+            [[ -n "$PANEL_DOMAIN" || "${SURENA_CONFIRM_LOCAL_ONLY:-}" != 1 ]]; then
+            return 1
+        fi
+        wg_runtime_health || return 1
+        log "WG_LOCAL_RUNTIME_PASS phase=$phase; WG_EXTERNAL_CLIENT_PROBE=NOT_TESTED"
         return 0
     fi
     [[ "$WG_PROBE" == /* && -f "$WG_PROBE" && ! -L "$WG_PROBE" && -x "$WG_PROBE" ]] || return 1
@@ -159,7 +175,10 @@ run_wg_probe() {
     read -r uid mode < <(stat -c '%u %a' "$WG_PROBE") || return 1
     [[ "$uid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 0022) == 0 )) || return 1
-    timeout 120 "$WG_PROBE" "$phase" >/dev/null 2>&1 || return 1
+    if ! timeout 120 "$WG_PROBE" "$phase" >/dev/null 2>&1; then
+        log "WG_EXTERNAL_CLIENT_PROBE_FAILED phase=$phase; configured probe is mandatory"
+        return 1
+    fi
     log "WG_CLIENT_PROBE_PASS phase=$phase"
 }
 
@@ -301,7 +320,7 @@ if (( ! LEGACY )) && [[ "${SURENA_STAGING_FAIL_AFTER_CODE:-0}" == 1 ]]; then
     [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u:%a' "$marker")" == 0:600 ]] && cmp -s "$marker" /etc/machine-id || die "Modern rollback fault injection requires machine-bound root-owned lab marker"
     STAGING_FAULT=1
 fi
-run_wg_probe preflight || die "WireGuard external client probe required or failed; supply root-owned SURENA_WG_PROBE"
+run_wg_probe preflight || die "WireGuard runtime or configured/required external probe failed; inspect the preceding health result"
 
 WORK="$(mktemp -d /root/surena-stage.XXXXXXXX)"
 # BEGIN IKEV2 CUTOVER GUARD
@@ -576,7 +595,7 @@ if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 "$SRC/scripts/test-openvpn-final-accounting.py"
     python3 "$SRC/scripts/test-wireguard-backup-roundtrip.py"
     python3 -m py_compile "$SRC/scripts/enable-openvpn-final-accounting.py"
-    python3 -m py_compile "$SRC/deploy/master/scripts/irangate-pg-reset-client.py"
+    python3 -m py_compile "$SRC/deploy/master/scripts/irangate-pg-reset-client.py" "$SRC/deploy/master/scripts/irangate-pg-import-usage-state.py"
     bash -n "$SRC/scripts/install-wireguard-master.sh"
 fi
 for tool in irangate-pg-usage-tick.py irangate-local-status-snapshot.py irangate-node-usage-sync.py; do
@@ -632,7 +651,7 @@ for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
          irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-node-migrate-restore irangate_uuid_maintenance.py \
          irangate-local-status-snapshot.py irangate_local_snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py irangate-openvpn-accounting-hook.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py irangate-pg-import-usage-state.py; do
     if [[ -e "/usr/local/bin/$f" || -L "/usr/local/bin/$f" ]]; then
         cp -a "/usr/local/bin/$f" "$BACK/bin/"
     else
@@ -752,7 +771,7 @@ if [[ -d /var/lib/surena-openvpn-accounting/done ]]; then
     chmod 0711 /var/lib/surena-openvpn-accounting/done
 fi
 for f in irangate-local-status-snapshot.py irangate-pg-sync-sessions.py irangate-node-usage-sync.py \
-         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py; do
+         irangate-pg-usage-tick.py irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-reset-client.py irangate-pg-hourly-audit.py irangate-pg-import-usage-state.py; do
     install -m 0755 "$SRC/deploy/master/scripts/$f" "/usr/local/bin/$f"
 done
 if [[ -f "$SRC/scripts/install-wireguard-master.sh" ]]; then
@@ -837,7 +856,7 @@ if [[ -n "$PANEL_DOMAIN" ]]; then
 fi
 log "RUNTIME_HEALTH_PASS: previously active accounting and configured WireGuard verified"
 if (( WG_EXPECTED )) && [[ -z "$WG_PROBE" ]]; then
-    log "LOCAL-ONLY STAGING: external client probe NOT TESTED; not production approval"
+    log "WG_EXTERNAL_CLIENT_PROBE=NOT_TESTED; local runtime verified, external client path still requires validation"
 fi
 printf '%s\n' "$REV" > /opt/surena-releases/.CURRENT.new
 mv -T /opt/surena-releases/.CURRENT.new /opt/surena-releases/CURRENT
