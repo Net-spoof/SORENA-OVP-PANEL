@@ -61,3 +61,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not any("swg-turkey" in x for x in lines)
     assert any("surena-wg" in x for x in lines)
 print("WireGuard independent routing, port validation, pool-change and retirement regression PASS")
+
+# Test the opt-in guard for separately managed local redirect configurations.
+import subprocess
+import sys
+subprocess.run([sys.executable, str(Path(__file__).with_name("prepare-singbox-self-loop-guard.py")), "--self-test"], check=True)
