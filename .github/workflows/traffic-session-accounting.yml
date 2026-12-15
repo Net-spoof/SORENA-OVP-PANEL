@@ -69,6 +69,7 @@ on:
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
       - 'scripts/test-master-node-shared-limits.py'
+      - 'scripts/test-hosted-vpn-runtime.py'
       - 'scripts/check-node-uuid-upgrade-lab.py'
       - 'scripts/legacy-master-guard.py'
       - 'scripts/legacy-master-offsite-backup.sh'
@@ -145,6 +146,7 @@ on:
       - 'scripts/upgrade-data-guard.py'
       - 'scripts/test-master-upgrade-safety.py'
       - 'scripts/test-master-node-shared-limits.py'
+      - 'scripts/test-hosted-vpn-runtime.py'
       - 'scripts/check-node-uuid-upgrade-lab.py'
       - 'scripts/legacy-master-guard.py'
       - 'scripts/legacy-master-offsite-backup.sh'
@@ -275,3 +277,19 @@ jobs:
           SURENA_SOAK_CYCLES: '6'
           SURENA_BACKUP_ROUNDTRIP: '1'
         run: python3 -u scripts/test-pg-accounting-scale.py
+
+  hosted-real-vpn-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real VPN runtime and namespace tools
+        run: sudo apt-get update && sudo apt-get install -y openvpn wireguard-tools iproute2 iputils-ping openssl
+      - name: Real targeted OpenVPN eviction and independent WireGuard traffic
+        run: |
+          sudo modprobe tun
+          sudo modprobe wireguard
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            unshare --mount --net --propagation private python3 -u scripts/test-hosted-vpn-runtime.py
