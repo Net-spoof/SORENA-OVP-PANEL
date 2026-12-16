@@ -37,3 +37,10 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - PostgreSQL preserves directional high-water marks when an older or partial reading arrives. The isolated test replayed a lower IKEv2 sample and then the original sample without another charge.
 - Collector and enforcer self-tests and the PostgreSQL 16 rehearsal passed. The rehearsal handled 10,000 accounts and 20,000 simulated node sessions, reached a 2.05 s initial tick and 1.54 s replay, and passed six cycles and both restore modes. In 53 Docker samples, median CPU was 95.20%, peak CPU 154.12%, and peak container memory about 1,635 MiB, including PostgreSQL and cache. Peak accounting child RSS was 95,360 KiB.
 - Sessions that begin and end between snapshots, unsampled final bytes, abrupt power loss and IKEv2 tunnel traffic still require further changes or runtime evidence. Device-level quota overshoot is still an open release gate.
+
+## Stage 4 — quota notification and delegated credit
+
+- The accounting transaction detects the first crossing of a shared quota. After the database commit and publication of the new mirror it wakes the existing enforcer if its timer is active. The periodic worker still covers missed wakes. Client edit notifications also preserve an intentionally stopped metadata timer.
+- PostgreSQL exercised one crossing and a replay with no second crossing. The Go suite checks that cumulative delegated usage saturates at the integer limit and that a credit top-up which would overflow is rejected atomically.
+- Initial delegated ownership publishes only after the administrator and accounting baseline are saved. A repeated stamp preserves the baseline. Read-only refreshes save only when usage, its baseline or suspension changes.
+- This change removes the wait for the next enforcement cycle after a charged threshold crossing. It does not impose a kernel or per-node traffic budget. The historical 13,766,612-byte observation is still the available measured overshoot and distributed near-limit throughput remains **NOT TESTED**.

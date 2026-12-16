@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (traffic/"openvpn_session_stats.json").write_text(json.dumps(payload))
         (traffic/"wireguard_current_stats.json").write_text(json.dumps(wire))
         (traffic/"ikev2_current_stats.json").write_text(json.dumps(ike))
-    def apply():
+    def apply(expect_quota_crossing=None):
         start=time.monotonic()
         result=subprocess.run([sys.executable,str(tick),"--apply"],env=dict(os.environ,PYTHONPATH=str(SCRIPTS)),
                               capture_output=True,text=True,timeout=120)
@@ -81,6 +81,8 @@ with tempfile.TemporaryDirectory() as tmp:
         result.check_returncode()
         assert "SURENA_OPENVPN_QUARANTINE_MONITOR_FAILED" not in result.stdout
         assert "MIRROR_FAIL" not in result.stdout
+        if expect_quota_crossing is not None:
+            assert f"quota_threshold_crossed = {expect_quota_crossing}" in result.stdout
         mirror=json.loads((traffic/"global_usage_totals.json").read_text())
         assert mirror["format"]=="postgres-display-v1" and "last" not in mirror
         return elapsed
@@ -149,8 +151,12 @@ with tempfile.TemporaryDirectory() as tmp:
     sync.retirement_command("victim")
     assert query("SELECT count(*) FROM clients WHERE block_reason IS DISTINCT FROM 'deleted'")==[(1,)]
     assert sync.min_api_client_count(1)==1
+    assert query("UPDATE clients SET traffic_limit_bytes=245 WHERE client_name='alive' RETURNING client_name")==[("alive",)]
     write_snapshots([node_row("alive",110),node_row("victim",999),node_row("never-created",99)],[local_row("alive",40)],mixed,ike)
-    apply()
+    apply(expect_quota_crossing=True)
+    apply(expect_quota_crossing=False)
+    assert query("UPDATE clients SET traffic_limit_bytes=0 WHERE client_name='alive' RETURNING client_name")==[("alive",)]
+    print("SHARED_QUOTA_THRESHOLD_CROSSING_AND_REPLAY=PASS")
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(250,)]
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='victim'")==[(7,)]
     assert query("SELECT count(*) FROM active_sessions WHERE client_name='victim'")==[(0,)]

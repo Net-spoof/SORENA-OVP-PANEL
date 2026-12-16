@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -28,9 +29,10 @@ const (
 )
 
 var (
-	DelegatedAdminsDBPath = filepath.Join(DataBaseDir, "webpanel", "delegated_admins.json")
-	delegatedAdminsMu     sync.Mutex
-	delegatedUsernameRE   = regexp.MustCompile(`^[A-Za-z0-9._-]{3,64}$`)
+	DelegatedAdminsDBPath     = filepath.Join(DataBaseDir, "webpanel", "delegated_admins.json")
+	delegatedAdminsMu         sync.Mutex
+	delegatedUsernameRE       = regexp.MustCompile(`^[A-Za-z0-9._-]{3,64}$`)
+	errDelegatedQuotaOverflow = errors.New("Traffic credit exceeds the supported range")
 )
 
 type DelegatedAdmin struct {
@@ -343,6 +345,10 @@ func updateDelegatedUsageRecord(admin *DelegatedAdmin, global map[string]int64) 
 
 func updateDelegatedUsageForNames(admin *DelegatedAdmin, global map[string]int64, names []string) bool {
 	changed := false
+	if admin.TrafficUsedBytes < 0 {
+		admin.TrafficUsedBytes = 0
+		changed = true
+	}
 	if admin.UsageSnapshots == nil {
 		admin.UsageSnapshots = map[string]int64{}
 	}
@@ -350,18 +356,22 @@ func updateDelegatedUsageForNames(admin *DelegatedAdmin, global map[string]int64
 	for _, clientName := range names {
 		key := strings.TrimSpace(clientName)
 		current, present := global[key]
-		if !present {
+		if !present || current < 0 {
 			continue // a failed or incomplete mirror is not a counter reset
 		}
 		previous, exists := admin.UsageSnapshots[key]
-		if !exists {
+		if !exists || previous < 0 {
 			// New ownership starts from the current global counter. Future deltas are charged.
 			admin.UsageSnapshots[key] = current
 			changed = true
 			continue
 		}
 		if current > previous {
-			admin.TrafficUsedBytes += current - previous
+			delta := current - previous
+			if room := math.MaxInt64 - admin.TrafficUsedBytes; delta > room {
+				delta = room
+			}
+			admin.TrafficUsedBytes += delta
 		}
 		// A per-client traffic reset must never refund the delegated-admin pool.
 		if current != previous {
@@ -370,10 +380,6 @@ func updateDelegatedUsageForNames(admin *DelegatedAdmin, global map[string]int64
 		}
 	}
 
-	if admin.TrafficUsedBytes < 0 {
-		admin.TrafficUsedBytes = 0
-		changed = true
-	}
 	return changed
 }
 
@@ -398,15 +404,17 @@ func refreshDelegatedAdmin(username string, enforce bool) (DelegatedAdmin, error
 	wasSuspended := admin.Suspended
 	oldReason := admin.SuspendReason
 	oldUsed := admin.TrafficUsedBytes
-	updateDelegatedUsageRecord(&admin, global)
+	usageChanged := updateDelegatedUsageRecord(&admin, global)
 	reason := delegatedEffectiveReason(admin, now)
 	admin.Suspended = reason != ""
 	admin.SuspendReason = reason
 	if oldUsed != admin.TrafficUsedBytes || wasSuspended != admin.Suspended || oldReason != admin.SuspendReason {
 		admin.UpdatedAt = now
 	}
-	admins[idx] = admin
-	err = saveDelegatedAdminsLocked(admins)
+	if usageChanged || wasSuspended != admin.Suspended || oldReason != admin.SuspendReason {
+		admins[idx] = admin
+		err = saveDelegatedAdminsLocked(admins)
+	}
 	delegatedAdminsMu.Unlock()
 	if err != nil {
 		return DelegatedAdmin{}, err
@@ -744,14 +752,6 @@ func stampDelegatedClientOwner(name, username string) error {
 	if owner != "" && owner != "<nil>" && !strings.EqualFold(owner, username) {
 		return fmt.Errorf("client already belongs to another admin")
 	}
-	client["owner_admin"] = username
-	client["owner_assigned_at"] = time.Now().UTC().Format(time.RFC3339)
-	if err := writeDelegatedClientData(name, client); err != nil {
-		return err
-	}
-
-	// Baseline current traffic immediately so a later traffic reset cannot refund the pool.
-	current, present := delegatedGlobalUsageMap()[name]
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		return err
@@ -763,24 +763,40 @@ func stampDelegatedClientOwner(name, username string) error {
 	if admins[idx].UsageSnapshots == nil {
 		admins[idx].UsageSnapshots = map[string]int64{}
 	}
-	if _, exists := admins[idx].UsageSnapshots[name]; !exists {
-		// This path is called only after a successful new-client create; its
-		// initial lifetime usage is zero if PG has not published the row yet.
-		if present {
-			admins[idx].UsageSnapshots[name] = current
-		} else {
-			admins[idx].UsageSnapshots[name] = 0
-		}
+	previous, exists := admins[idx].UsageSnapshots[name]
+	alreadyOwned := strings.EqualFold(owner, username)
+	if alreadyOwned && exists {
+		return nil
 	}
-	admins[idx].UpdatedAt = time.Now().UTC()
-	return saveDelegatedAdminsLocked(admins)
+	updatedAt := admins[idx].UpdatedAt
+	// This path follows a new-client create. Before PostgreSQL publishes the
+	// first row, the initial usage of that client is zero.
+	admins[idx].UsageSnapshots[name] = delegatedGlobalUsageMap()[name]
+	now := time.Now().UTC()
+	admins[idx].UpdatedAt = now
+	if err := saveDelegatedAdminsLocked(admins); err != nil {
+		return err
+	}
+	if alreadyOwned {
+		return nil
+	}
+	client["owner_admin"] = username
+	client["owner_assigned_at"] = now.Format(time.RFC3339)
+	if err := writeDelegatedClientData(name, client); err != nil {
+		if exists {
+			admins[idx].UsageSnapshots[name] = previous
+		} else {
+			delete(admins[idx].UsageSnapshots, name)
+		}
+		admins[idx].UpdatedAt = updatedAt
+		return errors.Join(err, saveDelegatedAdminsLocked(admins))
+	}
+	return nil
 }
 
 func delegatedAdminToView(admin DelegatedAdmin) delegatedAdminView {
-	remaining := admin.TrafficLimitBytes - admin.TrafficUsedBytes
-	if remaining < 0 {
-		remaining = 0
-	}
+	remaining := max(int64(0), admin.TrafficLimitBytes) - max(int64(0), admin.TrafficUsedBytes)
+	remaining = max(int64(0), remaining)
 	days := 0
 	if !admin.ExpiresAt.IsZero() {
 		hours := time.Until(admin.ExpiresAt).Hours()
@@ -814,16 +830,16 @@ func delegatedAdminToView(admin DelegatedAdmin) delegatedAdminView {
 // Explicitly disabled accounts remain unable to sign in; owned client VPN
 // suspension remains controlled by the existing quota reconciliation.
 func delegatedQuotaReadOnly(admin DelegatedAdmin, now time.Time) bool {
-    reason := delegatedEffectiveReason(admin, now)
-    return admin.Active && (reason == "expired" || reason == "traffic_exhausted")
+	reason := delegatedEffectiveReason(admin, now)
+	return admin.Active && (reason == "expired" || reason == "traffic_exhausted")
 }
 
 func delegatedLoginPermitted(admin DelegatedAdmin, now time.Time) bool {
-    return delegatedEffectiveReason(admin, now) == "" || delegatedQuotaReadOnly(admin, now)
+	return delegatedEffectiveReason(admin, now) == "" || delegatedQuotaReadOnly(admin, now)
 }
 
 func delegatedMutationAllowed(admin DelegatedAdmin, now time.Time) bool {
-    return admin.Active && delegatedEffectiveReason(admin, now) == "" && !admin.Suspended
+	return admin.Active && delegatedEffectiveReason(admin, now) == "" && !admin.Suspended
 }
 
 func delegatedRootOnly(w http.ResponseWriter, r *http.Request) bool {
@@ -1322,6 +1338,8 @@ func addDelegatedAdminTrafficHandler(w http.ResponseWriter, r *http.Request) {
 		idx := delegatedAdminIndex(admins, username)
 		if idx < 0 {
 			err = os.ErrNotExist
+		} else if admins[idx].TrafficLimitBytes < 0 || req.Bytes > math.MaxInt64-admins[idx].TrafficLimitBytes {
+			err = errDelegatedQuotaOverflow
 		} else {
 			admins[idx].TrafficLimitBytes += req.Bytes
 			admins[idx].UpdatedAt = time.Now().UTC()
@@ -1332,6 +1350,8 @@ func addDelegatedAdminTrafficHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			sendError(w, "Admin not found", http.StatusNotFound)
+		} else if errors.Is(err, errDelegatedQuotaOverflow) {
+			sendError(w, err.Error(), http.StatusBadRequest)
 		} else {
 			sendError(w, "Failed to add traffic", http.StatusInternalServerError)
 		}

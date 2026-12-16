@@ -1,10 +1,53 @@
 package main
 
 import (
+	"context"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/gorilla/mux"
 )
+
+func TestDelegatedUsageSaturatesWithoutRefund(t *testing.T) {
+	admin := DelegatedAdmin{Active: true, TrafficLimitBytes: math.MaxInt64,
+		TrafficUsedBytes: math.MaxInt64 - 2, UsageSnapshots: map[string]int64{"alice": 10}}
+	if !updateDelegatedUsageForNames(&admin, map[string]int64{"alice": 15}, []string{"alice"}) {
+		t.Fatal("usage snapshot was not saved")
+	}
+	if admin.TrafficUsedBytes != math.MaxInt64 || admin.UsageSnapshots["alice"] != 15 {
+		t.Fatalf("usage overflow created credit: %+v", admin)
+	}
+	if updateDelegatedUsageForNames(&admin, map[string]int64{"alice": 15}, []string{"alice"}) {
+		t.Fatal("replay changed delegated usage")
+	}
+}
+
+func TestDelegatedTopupRejectsOverflow(t *testing.T) {
+	dir := withIdentityTestDataDir(t)
+	old := DelegatedAdminsDBPath
+	DelegatedAdminsDBPath = filepath.Join(dir, "delegated_admins.json")
+	t.Cleanup(func() { DelegatedAdminsDBPath = old })
+	if err := saveDelegatedAdminsLocked([]DelegatedAdmin{{Username: "agent", TrafficLimitBytes: math.MaxInt64 - 1}}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/delegated-admins/agent/traffic", strings.NewReader(`{"bytes":2}`))
+	req = mux.SetURLVars(req, map[string]string{"username": "agent"})
+	req = req.WithContext(context.WithValue(req.Context(), delegatedPrincipalContextKey{}, delegatedPrincipal{Role: delegatedRoleRoot}))
+	rec := httptest.NewRecorder()
+	addDelegatedAdminTrafficHandler(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("overflow status = %d, want 400", rec.Code)
+	}
+	admin, exists, err := getDelegatedAdmin("agent")
+	if err != nil || !exists || admin.TrafficLimitBytes != math.MaxInt64-1 {
+		t.Fatalf("rejected topup changed credit: %+v %v", admin, err)
+	}
+}
 
 func TestDelegatedUsageMirrorFailurePreservesBaseline(t *testing.T) {
 	dir := withIdentityTestDataDir(t)

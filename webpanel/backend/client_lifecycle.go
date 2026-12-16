@@ -40,6 +40,10 @@ func runClientPolicySync() {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "irangate-pg-sync-clients.timer").Run() != nil {
+			cancel()
+			continue
+		}
 		if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-sync-clients.service").Run(); err != nil {
 			log.Printf("PostgreSQL client policy sync pending: %v", err)
 		} else if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "irangate-pg-enforcer.timer").Run() == nil {

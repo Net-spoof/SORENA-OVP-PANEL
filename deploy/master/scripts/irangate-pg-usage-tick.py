@@ -408,6 +408,14 @@ def tracked_local_delta(old,rx,tx):
     return rx,tx,drx,dtx,drx+dtx
 
 
+def request_quota_enforcement(run=subprocess.run):
+    unit = "irangate-pg-enforcer"
+    kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 5}
+    if run(["systemctl", "is-active", "--quiet", unit + ".timer"], **kwargs).returncode != 0:
+        return False
+    return run(["systemctl", "start", "--no-block", unit + ".service"], **kwargs).returncode == 0
+
+
 def to_int(v):
     try:
         return int(v or 0)
@@ -809,6 +817,11 @@ def self_test_accounting_identity():
     assert tracked_local_delta(None,100,20)==(100,20,100,20,120)
     assert tracked_local_delta(("s",100,20,120),130,25)==(130,25,30,5,35)
     assert tracked_local_delta(("s",130,25,155),100,20)==(130,25,0,0,0)
+    from unittest.mock import Mock
+    run = Mock(side_effect=[Mock(returncode=1)])
+    assert not request_quota_enforcement(run) and run.call_count == 1
+    run = Mock(side_effect=[Mock(returncode=0), Mock(returncode=0)])
+    assert request_quota_enforcement(run) and run.call_args.args[0][-2:] == ["--no-block", "irangate-pg-enforcer.service"]
     print("accounting_identity_self_test = PASS")
 
 ap = argparse.ArgumentParser()
@@ -934,6 +947,7 @@ added_total = 0
 local_added_total = 0
 wireguard_added_total = 0
 active_count = 0
+quota_crossed = False
 
 with conn.cursor() as cur:
     cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
@@ -1318,6 +1332,17 @@ with conn.cursor() as cur:
         ) ON COMMIT DROP""")
         execute_values(cur,"INSERT INTO pg_temp.surena_tick_deltas(name,rx,tx,total) VALUES %s",
                        [(n,*v) for n,v in sorted(deltas.items())],page_size=500)
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_temp.surena_tick_deltas d
+                JOIN clients c ON c.client_name = d.name
+                JOIN traffic_totals t ON t.client_name = d.name
+                WHERE c.is_enabled AND NOT c.is_blocked
+                  AND c.traffic_limit_bytes > t.total_bytes
+                  AND c.traffic_limit_bytes - t.total_bytes <= d.total
+            )
+        """)
+        quota_crossed = cur.fetchone()[0]
         # Legacy trigger functions ignore this opt-in and keep raw audit.
         # The migration changes only routine monotonic accounting writes.
         cur.execute("SET LOCAL surena.audit_mode = 'hourly-v1'")
@@ -1467,6 +1492,15 @@ if args.apply:
 
     except Exception as e:
         print("MIRROR_FAIL", e)
+    else:
+        if quota_crossed and ENV == Path("/etc/irangate-db.env"):
+            # Ask the enforcer to read the committed total and the new
+            # mirror now. The timer retries when a notification is lost.
+            try:
+                if request_quota_enforcement():
+                    print("QUOTA_ENFORCEMENT_WAKE_REQUESTED")
+            except (OSError, subprocess.SubprocessError) as exc:
+                print("QUOTA_ENFORCEMENT_WAKE_DEFERRED", type(exc).__name__)
 
 else:
     conn.rollback()
@@ -1474,6 +1508,7 @@ else:
 conn.close()
 
 print("mode =", "APPLY" if args.apply else "DRY-RUN")
+print("quota_threshold_crossed =", quota_crossed)
 print("accounting_v2_migration_mode =", migration_mode)
 print("accounting_v3_local_migration_mode =", local_session_v3_migration)
 print("accounting_v3_legacy_local_source =", local_v3_legacy_source_present)
