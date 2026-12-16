@@ -89,6 +89,12 @@ Use the `quota` and `quota-kernel` modes of `scripts/ikev2-final-lab/run-tests.s
 - The menu writes the root-owned branch selection only after the installed menu and release ledger reflect the chosen commit. Option 13 then follows the candidate branch on that Master. Without an opt-in record, the menu follows the stable channel.
 - The isolated menu regression covers the default channel, candidate pinning, a moved branch head, cancellation, failed apply, subsequent option 13 updates, repeated enrollment and invalid configuration. A live Master installation was **NOT TESTED**. See [existing-server operations](EXISTING-SERVER-OPERATIONS.md) for the bootstrap command.
 
+## Stage 10 — quota block retries under load
+
+- The quota worker could exhaust its per-run budget on new block and unblock decisions before retrying previously unacknowledged blocks. A busy cycle now reserves part of its existing budget for outstanding, still-valid block retries. Completed backends retain their acknowledgement and later retries recheck the account and stored result under the PostgreSQL row lock.
+- The disposable PostgreSQL regression exercised the regular guarded worker with a budget of three actions. Six new quota candidates competed with a pending node block. The cycle processed two new blocks and retried the previously unacknowledged node. The already confirmed backend was left alone. The following cycle used all three slots for new blocks after the retry cleared. The node responses in this fixture were simulated.
+- Delays while a node is unreachable and packet-level overshoot remain release gates. This change uses the existing node acknowledgement and enforcement paths.
+
 ## Release gates still open
 
 - A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.

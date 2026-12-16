@@ -1206,6 +1206,38 @@ unblocked_now = 0
 events_now = 0
 
 with conn.cursor() as cur:
+    # A recorded block can still be pending on a node. Reserve part of the
+    # existing action budget for those retries before processing new actions.
+    configured_nodes = get_nodes()
+    cur.execute("""
+        SELECT c.client_name, c.traffic_limit_bytes, c.expire_at,
+               c.block_reason, qb.reason, qb.details, e.reason
+        FROM clients c
+        JOIN quota_blocks qb ON qb.client_name = c.client_name
+        LEFT JOIN enforcement_candidates e ON e.client_name = c.client_name
+        WHERE c.is_enabled = true AND c.is_blocked = true AND qb.blocked = true
+          AND qb.details ? 'block_results'
+        ORDER BY qb.updated_at ASC, c.client_name
+    """)
+    pending_block_retries = []
+    for name, limitb, expiry, block_reason, qb_reason, details_raw, current_reason in cur.fetchall():
+        details = load_db_details(details_raw)
+        if not backend_retry_targets(details.get("block_results"), configured_nodes, "block"):
+            continue
+        if current_reason is None:
+            print("RETRY_BLOCK_SKIP", name, "NOT_OVER_LIMIT_NOW")
+            continue
+        if guarded:
+            ok, why = guard_quota_unblock(block_reason, qb_reason)
+            if ok:
+                ok, why = guard_quota_block(name, limitb, expiry, current_reason, panel_clients)
+            if not ok:
+                print("RETRY_BLOCK_SKIP", name, why)
+                continue
+        pending_block_retries.append((name, limitb, expiry, details))
+    reserved_block_retries = min(len(pending_block_retries), max_guarded_actions // 3)
+    new_action_limit = max_guarded_actions - reserved_block_retries
+
     print()
     print("===== traffic / expiry candidates =====")
 
@@ -1226,7 +1258,7 @@ with conn.cursor() as cur:
         print(f"{action} name={name} reason={reason} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
 
         if guarded and not is_blocked:
-            if applied_guarded_actions >= max_guarded_actions:
+            if applied_guarded_actions >= new_action_limit:
                 print("GUARDED_DEFER_BLOCK", name, "PER_RUN_LIMIT")
                 guarded_skipped += 1
                 continue
@@ -1264,7 +1296,8 @@ with conn.cursor() as cur:
                 "guard": why if guarded else "unguarded",
             }
 
-            details["block_results"] = block_everywhere(name)
+            results = block_everywhere(name)
+            details["block_results"] = results
 
             cur.execute("""
                 UPDATE clients
@@ -1294,6 +1327,8 @@ with conn.cursor() as cur:
             if args.guarded_apply:
                 applied_guarded_actions += 1
             conn.commit()
+            if args.guarded_apply and backend_retry_targets(results, configured_nodes, "block"):
+                pending_block_retries.append((name, limitb, expire_at, details))
 
     print()
     print("===== unblock candidates =====")
@@ -1326,7 +1361,7 @@ with conn.cursor() as cur:
         print(f"WOULD_UNBLOCK name={name} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
 
         if guarded:
-            if applied_guarded_actions >= max_guarded_actions:
+            if applied_guarded_actions >= new_action_limit:
                 print("GUARDED_DEFER_UNBLOCK", name, "PER_RUN_LIMIT")
                 guarded_skipped += 1
                 continue
@@ -1391,42 +1426,35 @@ with conn.cursor() as cur:
     print("===== retry failed quota backends =====")
     # A previous run might have changed the PG blocked flag while a remote
     # node API failed. Do not repeat successful actions or kill sessions twice.
-    cur.execute("""
-        SELECT c.client_name, c.traffic_limit_bytes, c.expire_at,
-               c.block_reason, qb.reason, qb.details, e.reason
-        FROM clients c
-        JOIN quota_blocks qb ON qb.client_name = c.client_name
-        LEFT JOIN enforcement_candidates e ON e.client_name = c.client_name
-        WHERE c.is_enabled = true AND c.is_blocked = true AND qb.blocked = true
-          AND qb.details ? 'block_results'
-        ORDER BY qb.updated_at ASC
-    """)
-    retry_block_rows = cur.fetchall()
-    configured_nodes = get_nodes()
-    for name, limitb, expiry, block_reason, qb_reason, details_raw, current_reason in retry_block_rows:
-        details = load_db_details(details_raw)
-        prior = details.get("block_results")
-        targets = backend_retry_targets(prior, configured_nodes, "block")
-        if not targets:
-            continue
-        if current_reason is None:
-            print("RETRY_BLOCK_SKIP", name, "NOT_OVER_LIMIT_NOW")
-            continue
-        ok, why = guard_quota_unblock(block_reason, qb_reason)
-        if guarded and ok:
-            ok, why = guard_quota_block(name, limitb, expiry, current_reason, panel_clients)
-        if guarded and not ok:
-            print("RETRY_BLOCK_SKIP", name, why)
-            continue
+    for name, limitb, expiry, details in pending_block_retries:
         if guarded and applied_guarded_actions >= max_guarded_actions:
             print("RETRY_BLOCK_DEFER", name, "PER_RUN_LIMIT")
             continue
+        prior = details["block_results"]
+        targets = backend_retry_targets(prior, configured_nodes, "block")
         print("RETRY_BLOCK_ELIGIBLE", name, "targets=", len(targets))
         if args.guarded_apply:
-            if not lock_current_account(cur,name,limitb,expiry) or current_quota_reason(cur,name) is None:
+            if not lock_current_account(cur,name,limitb,expiry):
                 conn.rollback()
                 continue
-            if guarded and not guard_quota_block(name, limitb, expiry, current_reason, panel_clients)[0]:
+            current_reason = current_quota_reason(cur,name)
+            if current_reason not in ("traffic_limit", "expired") or not guard_quota_block(
+                    name, limitb, expiry, current_reason, panel_clients)[0]:
+                conn.rollback()
+                continue
+            cur.execute("""
+                SELECT c.block_reason, qb.reason, qb.details
+                FROM clients c JOIN quota_blocks qb USING(client_name)
+                WHERE c.client_name=%s AND c.is_blocked AND qb.blocked
+            """, (name,))
+            current = cur.fetchone()
+            if not current or not guard_quota_unblock(current[0], current[1])[0]:
+                conn.rollback()
+                continue
+            _, qb_reason, current_details = current
+            details = load_db_details(current_details)
+            prior = details.get("block_results")
+            if not backend_retry_targets(prior, configured_nodes, "block"):
                 conn.rollback()
                 continue
             new_results, attempts = redo_failed_backends(name, "block", prior, configured_nodes)
@@ -1440,7 +1468,7 @@ with conn.cursor() as cur:
                 VALUES (%s,'db_block_retry',%s,%s::jsonb)
             """, (name, qb_reason, json.dumps({
                 "retried_targets": attempts,
-                "pending_after": len(backend_retry_targets(new_results, configured_nodes)),
+                "pending_after": len(backend_retry_targets(new_results, configured_nodes, "block")),
             })))
             applied_guarded_actions += 1
             retry_attempts += 1
@@ -1659,6 +1687,7 @@ if guarded:
     print("guarded_eligible_blocks =", guarded_eligible_blocks)
     print("guarded_eligible_unblocks =", guarded_eligible_unblocks)
     print("guarded_skipped =", guarded_skipped)
+    print("backend_block_retry_slots_reserved =", reserved_block_retries)
     print("backend_retry_attempts =", retry_attempts)
     print("backend_retry_targets =", retry_backends)
     print("backend_retry_outstanding =", retry_outstanding)

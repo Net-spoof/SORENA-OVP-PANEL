@@ -3,11 +3,14 @@
 
 import ast
 import itertools
+import io
 import json
 import os
 import re
 import secrets
+import sys
 import tempfile
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -108,6 +111,94 @@ def test_access_reconciliation(connection, schema_name):
     print("CLIENT_ACCESS_POSTGRES_FAILED_ACK_RETRY_AND_RETIREMENT=PASS")
 
 
+def test_quota_block_retry_under_load(connection, schema_name):
+    """Run the actual worker and PG transactions with disposable backend replies."""
+    split = next(i for i, node in enumerate(tree.body) if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "ap" for target in node.targets))
+
+    def compile_section(nodes):
+        return compile(ast.Module(body=nodes, type_ignores=[]), "<quota-enforcer>", "exec")
+
+    namespace = {"__name__": "quota_retry_fixture"}
+    exec(compile_section(tree.body[:split]), namespace)
+    worker = compile_section(tree.body[split:])
+    dsn = psycopg2.extensions.make_dsn(DSN, options="-c search_path=" + schema_name)
+    nodes = [{"id": "test-a", "agent_url": "http://192.0.2.10"},
+             {"id": "test-b", "agent_url": "http://192.0.2.11"}]
+    fresh_calls, node_calls = [], []
+    inventory = {}
+
+    def acknowledgements(failed=None):
+        return {
+            "local": True, "ikev2": {"ok": True}, "wireguard": {"ok": True},
+            "nodes": [{"node": node["id"], "ok": node["id"] != failed,
+                       "transport": namespace["node_transport_identity"](node)} for node in nodes],
+        }
+
+    def block_fresh(name):
+        fresh_calls.append(name)
+        return acknowledgements()
+
+    def call_node(node, endpoint, name):
+        node_calls.append((node["id"], endpoint, name))
+        return True, "ok"
+
+    namespace.update(load_env=lambda: {"IRANGATE_DB_DSN": dsn}, get_nodes=lambda: nodes,
+                     load_live_panel_clients=lambda: inventory, block_everywhere=block_fresh,
+                     call_node=call_node)
+    schema_source = (ROOT / "deploy/master/postgres/schema.sql").read_text()
+    view_start = schema_source.index("CREATE VIEW public.enforcement_candidates ")
+    view = schema_source[view_start:].split(";", 1)[0].replace("public.", "")
+    with connection.cursor() as cur:
+        cur.execute("TRUNCATE active_sessions, quota_blocks, traffic_totals, clients")
+        cur.execute(view)
+        cur.execute("""CREATE TABLE enforcement_events(client_name text, event_type text, reason text,
+                      details jsonb)""")
+        accounts = [("pending", 100, True, "test-a"), ("renewed", 50, True, "test-a"),
+                    ("acknowledged", 100, True, None)]
+        accounts += [(f"fresh-{i}", 100, False, None) for i in range(6)]
+        for name, used, blocked, failed in accounts:
+            inventory[name] = {"traffic_limit_bytes": 100, "traffic_used_bytes": used}
+            reason = "traffic_limit" if blocked else None
+            cur.execute("INSERT INTO clients VALUES (%s,true,%s,%s,100,NULL,0,now())",
+                        (name, blocked, reason))
+            cur.execute("INSERT INTO traffic_totals VALUES (%s,%s)", (name, used))
+            if blocked:
+                details = json.dumps({"block_results": acknowledgements(failed)})
+                cur.execute("INSERT INTO quota_blocks VALUES (%s,true,%s,%s,now()-interval '1 minute')",
+                            (name, reason, details))
+    connection.commit()
+
+    def run_worker(mode):
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["quota-enforcer", mode]), patch.dict(
+                os.environ, SURENA_ENFORCER_ACTION_BUDGET="3"), redirect_stdout(output):
+            exec(worker, namespace)
+        return output.getvalue()
+
+    dry_run = run_worker("--guarded-dry-run")
+    assert fresh_calls == [] and node_calls == []
+
+    first = run_worker("--guarded-apply")
+    assert fresh_calls == ["fresh-0", "fresh-1"], fresh_calls
+    assert node_calls == [("test-a", "/block-client", "pending")], node_calls
+    assert "backend_block_retry_slots_reserved = 1" in dry_run, dry_run
+    assert "backend_block_retry_slots_reserved = 1" in first, first
+    with connection.cursor() as cur:
+        cur.execute("SELECT details->'block_results'->'nodes' FROM quota_blocks WHERE client_name='pending'")
+        assert all(node["ok"] is True for node in cur.fetchone()[0])
+        cur.execute("SELECT client_name,event_type FROM enforcement_events ORDER BY client_name")
+        assert cur.fetchall() == [("fresh-0", "db_block"), ("fresh-1", "db_block"),
+                                 ("pending", "db_block_retry")]
+    connection.commit()
+
+    second = run_worker("--guarded-apply")
+    assert "backend_block_retry_slots_reserved = 0" in second, second
+    assert fresh_calls == [f"fresh-{i}" for i in range(5)]
+    assert node_calls == [("test-a", "/block-client", "pending")]
+    print("QUOTA_BLOCK_RETRY_POSTGRES_PROGRESS_UNDER_LOAD=PASS")
+
+
 schema_name = "surena_connection_qa_" + secrets.token_hex(8)
 schema = sql.Identifier(schema_name)
 with psycopg2.connect(DSN, connect_timeout=5) as admin:
@@ -167,6 +258,7 @@ with psycopg2.connect(DSN, connect_timeout=5) as admin:
                     assert not lock_account(other, "qa", max_conn=2)
             print("CONNECTION_POLICY_SQL_CONCURRENT_LOCK=PASS")
         test_access_reconciliation(admin, schema_name)
+        test_quota_block_retry_under_load(admin, schema_name)
     finally:
         admin.rollback()
         with admin.cursor() as cur:
