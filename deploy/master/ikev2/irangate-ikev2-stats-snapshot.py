@@ -300,6 +300,14 @@ def parse():
 
     return items, complete_snapshot
 
+def target_session_ids(text, target):
+    """Identify a specific account even after its credential row was removed."""
+    if not USERNAME.fullmatch(target):
+        raise ValueError("invalid username")
+    rows, _ = parse_sas(text, {target})
+    return [row["ike_id"] for row in rows if row["user"] == target]
+
+
 def main():
     OUT.parent.mkdir(parents=True, exist_ok=True)
     data, complete = parse()
@@ -349,6 +357,12 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
     assert rows[1]["user"] == "bob" and rows[1]["real_address"] == "[2001:db8::1]:4500"
     assert rows[1]["virtual_ip"] == "10.10.0.11" and skipped == 1
     assert parse_sas("", {"alice"}) == ([],0)
+    # Termination must find residual SAs after credential deletion without
+    # expanding the accounting inventory or targeting unrelated connections.
+    assert target_session_ids(sample, "alice") == ["11"]
+    assert target_session_ids(sample, "unknown") == ["14"]
+    assert target_session_ids(sample, "bob") == ["12"]
+    assert target_session_ids(sample, "absent") == []
     # Exercise the actual publisher, stable source identity, and failed query.
     import tempfile
     from unittest.mock import patch
@@ -399,10 +413,8 @@ if __name__ == "__main__":
         target=sys.argv[2]
         if not USERNAME.fullmatch(target):
             raise SystemExit("invalid username")
-        rows,_=parse_sas(run_swanctl(),known_users())
-        for row in rows:
-            if row["user"]==target:
-                print(row["ike_id"])
+        for ike_id in target_session_ids(run_swanctl(), target):
+            print(ike_id)
     elif not sys.argv[1:]:
         main()
     else:
