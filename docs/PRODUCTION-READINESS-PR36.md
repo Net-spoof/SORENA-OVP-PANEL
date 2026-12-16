@@ -29,3 +29,11 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - Manual activation still checks expiry, traffic, suspension and retirement under the PostgreSQL account lock. A traffic reset is committed before combined activation. A failed runtime unblock leaves the account blocked in PostgreSQL.
 - Deletion records a deny intent before runtime actions and requires confirmation of local OpenVPN disconnect and IKEv2 credential deletion. WireGuard final-counter checkpoint precedes credential removal. An interrupted deletion cannot be reactivated through the panel.
 - Go, the enforcer self-test and a disposable PostgreSQL fixture exercised persisted block state, failed acknowledgements, retry, quota precedence and deletion fencing. Master and remote enforcement across all three live protocols remains **NOT TESTED** for this stage.
+
+## Stage 3 — IKEv2 counter and session identity
+
+- The collector persists separate directional watermarks for CHILD_SAs. Overlapping rekeys keep the retired CHILD's observed counters, and an inherited CHILD with the same inbound and outbound SPIs carries its prior watermark across an IKE rekey.
+- Newly observed IKE SAs use an SPI-derived epoch. Already tracked sessions retain their billing keys. The enforcer verifies the exact epoch before termination and checks that the SA is absent afterward.
+- PostgreSQL preserves directional high-water marks when an older or partial reading arrives. The isolated test replayed a lower IKEv2 sample and then the original sample without another charge.
+- Collector and enforcer self-tests and the PostgreSQL 16 rehearsal passed. The rehearsal handled 10,000 accounts and 20,000 simulated node sessions, reached a 2.05 s initial tick and 1.54 s replay, and passed six cycles and both restore modes. In 53 Docker samples, median CPU was 95.20%, peak CPU 154.12%, and peak container memory about 1,635 MiB, including PostgreSQL and cache. Peak accounting child RSS was 95,360 KiB.
+- Sessions that begin and end between snapshots, unsampled final bytes, abrupt power loss and IKEv2 tunnel traffic still require further changes or runtime evidence. Device-level quota overshoot is still an open release gate.

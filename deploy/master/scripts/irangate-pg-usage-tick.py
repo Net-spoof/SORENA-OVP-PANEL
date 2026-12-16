@@ -410,9 +410,12 @@ def tracked_local_delta(old,rx,tx):
 
 def to_int(v):
     try:
-        return int(float(v or 0))
-    except Exception:
-        return 0
+        return int(v or 0)
+    except (ValueError, TypeError, OverflowError):
+        try:
+            return int(float(v or 0))
+        except (ValueError, TypeError, OverflowError):
+            return 0
 
 
 def pick(x, *keys):
@@ -475,6 +478,7 @@ def session_of(x):
     for k in (
         "session_id",
         "ike_id",
+        "ike_epoch",
         "connected_since",
         "real_address",
         "virtual_ip",
@@ -1154,6 +1158,13 @@ with conn.cursor() as cur:
                 counter_reset += 1
             if dtotal:
                 action = add_usage_delta(action, drx, dtx, dtotal)
+
+        elif source == "ikev2" and old is not None:
+            # A sample from one IKE epoch may arrive late or include only a
+            # subset of its CHILD_SAs. Keep durable directional watermarks.
+            rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
+            total=rx+tx
+            action=add_usage_delta("IKEV2_TRACKED_DELTA",drx,dtx,dtotal)
 
         elif old is None:
             first_seen += 1

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import hashlib
+import fcntl
 import ipaddress
 import sys
 import os
@@ -25,16 +26,27 @@ def iso(dt):
 def load_state():
     try:
         data = json.loads(STATE.read_text())
-        return data if isinstance(data, dict) else {}
-    except Exception:
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict) or not isinstance(data.get("sessions", {}), dict):
+        raise ValueError("Invalid IKEv2 accounting state")
+    return data
 
 def save_state(state):
     STATE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        json.dump(state, handle, separators=(",", ":"))
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, STATE)
-    os.chmod(STATE, 0o600)
+    directory = os.open(STATE.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def load_history():
@@ -122,9 +134,10 @@ def parse_sas(text, users):
     equal; never fall back to an arbitrary connection or unknown username.
     """
     header = re.compile(r"^(\S+):\s+#(\d+),\s+([^,]+),\s+IKEv2(?:,|$)")
+    ike_spis = re.compile(r"\b([0-9a-f]{16})_i\*?\s+([0-9a-f]{16})_r\*?", re.IGNORECASE)
     remote = re.compile(r"^\s+remote '([^']*)'\s+@\s+([^\s\[]+)\[(\d+)\](.*)$")
-    child = re.compile(r"^\s+(\S+):\s+#\d+,\s+reqid\s+\d+,\s+([^,]+),")
-    counter = re.compile(r"^\s+(in|out)\s+.*?,\s*(\d+)\s+bytes(?:,|$)")
+    child = re.compile(r"^\s+(\S+):\s+#(\d+),\s+reqid\s+\d+,\s+([^,]+),")
+    counter = re.compile(r"^\s+(in|out)\s+([^,\s]+).*?,\s*(\d+)\s+bytes(?:,|$)")
     rows = []
     cur = None
     skipped = 0
@@ -145,7 +158,12 @@ def parse_sas(text, users):
             flush()
             m = header.match(line)
             if m and m[1] == CONNECTION and m[3] == "ESTABLISHED":
-                cur = {"ike_id": m[2], "children": [], "child": None}
+                spis = ike_spis.search(line, m.end())
+                epoch = (
+                    hashlib.sha256(":".join(spis.groups()).lower().encode()).hexdigest()[:24]
+                    if spis else ""
+                )
+                cur = {"ike_id": m[2], "ike_epoch": epoch, "children": [], "child": None}
             elif line.startswith(CONNECTION + ":") and not m:
                 skipped += 1
             continue
@@ -183,15 +201,64 @@ def parse_sas(text, users):
             cur["established_seconds"] = int(m[1])
         m = child.match(line)
         if m:
-            cur["child"] = {} if m[1] == "irangate-ikev2-child" and m[2] == "INSTALLED" else None
+            cur["child"] = {"id": m[2]} if m[1] == "irangate-ikev2-child" and m[3] in ("INSTALLED", "REKEYED", "DELETING") else None
             if cur["child"] is not None:
                 cur["children"].append(cur["child"])
             continue
         m = counter.match(line)
         if m and cur["child"] is not None:
-            cur["child"]["rx" if m[1] == "in" else "tx"] = int(m[2])
+            direction = "rx" if m[1] == "in" else "tx"
+            cur["child"][direction] = int(m[3])
+            if re.fullmatch(r"[a-fA-F0-9]{8}", m[2]):
+                cur["child"][direction + "_spi"] = m[2].lower()
     flush()
     return rows, skipped
+
+
+def previous_published_counters():
+    try:
+        rows = json.loads(OUT.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {
+        (row.get("ike_id"), row.get("client_name"), row.get("connected_since")):
+        (row["current_received"], row["current_sent"])
+        for row in rows if isinstance(row, dict)
+        and all(type(row.get(field)) is int and row[field] >= 0
+                for field in ("current_received", "current_sent"))
+    }
+
+
+def child_identity(child):
+    if child.get("rx_spi") and child.get("tx_spi"):
+        return child["rx_spi"] + ":" + child["tx_spi"]
+    return child["id"]
+
+
+def accumulate_children(old, children, baseline, prior_children):
+    # A rekey can expose two CHILD_SAs together. Their IDs identify disjoint
+    # counters. Retain the last value of a retired CHILD until the IKE SA ends.
+    stored = dict(old.get("children", {}))
+    inherited = dict(old.get("inherited_children", {}))
+    for child in children:
+        identity = child_identity(child)
+        if identity not in stored and identity in prior_children:
+            # An IKE rekey may move an existing CHILD to the new IKE SA.
+            # The previous stream already owns the earlier counter values.
+            inherited[identity] = prior_children[identity]
+        prior_rx, prior_tx = stored.get(identity, (0, 0))
+        stored[identity] = (max(prior_rx, child["rx"]), max(prior_tx, child["tx"]))
+    rx = sum(max(0, counters[0] - inherited.get(identity, (0, 0))[0]) for identity, counters in stored.items())
+    tx = sum(max(0, counters[1] - inherited.get(identity, (0, 0))[1]) for identity, counters in stored.items())
+    offset_rx, offset_tx = old.get("child_offset", (0, 0))
+    if not old.get("children"):
+        # Preserve the last visible legacy counters when adopting this
+        # ledger for an already active IKE SA.
+        offset_rx = max(0, baseline[0] - rx)
+        offset_tx = max(0, baseline[1] - tx)
+    return stored, inherited, (offset_rx, offset_tx), rx + offset_rx, tx + offset_tx
 
 
 def parse():
@@ -208,49 +275,86 @@ def parse():
     items = []
     complete_snapshot = skipped == 0
     active_keys = set()
-    cur = None
-
-    def flush():
-        nonlocal cur
-        if not cur:
-            return
-
-        user = cur.get("user")
-        ike_id = cur.get("ike_id")
-        if not user or not ike_id:
-            cur = None
-            return
-
-        rx = int(cur.get("rx") or 0)
-        tx = int(cur.get("tx") or 0)
-        total = rx + tx
+    claimed_children = set()
+    historical_children = {}
+    for past in sessions_state.values():
+        if not isinstance(past, dict):
+            continue
+        history_by_user = historical_children.setdefault(past.get("user"), {})
+        for identity, (rx, tx) in past.get("children", {}).items():
+            if ":" in identity:
+                left, right = history_by_user.get(identity, (0, 0))
+                history_by_user[identity] = (max(left, rx), max(right, tx))
+    published = None
+    for cur in rows:
+        user, ike_id, epoch = cur["user"], cur["ike_id"], cur["ike_epoch"]
         real = cur.get("real_address") or ""
         vip = cur.get("virtual_ip") or ""
         n = now()
-
         key = f"{ike_id}:{user}"
+        if key in active_keys:
+            complete_snapshot = False
+            continue
         active_keys.add(key)
 
         old = sessions_state.get(key)
-        if not isinstance(old, dict):
+        if isinstance(old, dict) and old.get("ike_epoch") and not epoch:
+            complete_snapshot = False
+            continue
+        if not isinstance(old, dict) or (old.get("ike_epoch") and old["ike_epoch"] != epoch):
             old = {}
 
         established_seconds = cur.get("established_seconds")
+        observed_start = n - timedelta(seconds=established_seconds) if isinstance(established_seconds, int) else n
+        if old.get("connected_since"):
+            prior_start = datetime.fromisoformat(old["connected_since"].replace("Z", "+00:00"))
+            if not old.get("ike_epoch") and "established_seconds" in cur and abs((observed_start - prior_start).total_seconds()) > 5:
+                old = {}
+
         if old.get("connected_since"):
             connected_since = old["connected_since"]
-        elif isinstance(established_seconds, int) and established_seconds >= 0:
-            connected_since = iso(n - timedelta(seconds=established_seconds))
         else:
-            connected_since = iso(n)
+            connected_since = iso(observed_start)
+
+        children = []
+        for child in cur["children"]:
+            if not {"rx", "tx"} <= child.keys():
+                continue
+            identity = child_identity(child)
+            if ":" in identity:
+                if (user, identity) in claimed_children:
+                    continue
+                claimed_children.add((user, identity))
+            children.append(child)
+        if len(children) != len(cur["children"]) or not children:
+            complete_snapshot = False
+            print("IKEV2_PARTIAL_CHILD_COUNTERS", file=sys.stderr)
+        if not children:
+            continue
+        baseline = (0, 0)
+        if old and "children" not in old:
+            if published is None:
+                published = previous_published_counters()
+            baseline = published.get((ike_id, user, connected_since), baseline)
+        prior_children = historical_children.get(user, {})
+        child_ledger, inherited, offset, rx, tx = accumulate_children(old, children, baseline, prior_children)
+        session_id = old.get("session_id") or f"ike:{ike_id}"
+        if not old and epoch:
+            session_id = f"{session_id}:{epoch}"
 
         sessions_state[key] = {
             "user": user,
             "ike_id": ike_id,
+            "ike_epoch": epoch,
+            "session_id": session_id,
             "real_address": real,
             "virtual_ip": vip,
             "connected_since": connected_since,
-            "last_total": total,
+            "last_total": rx + tx,
             "last_seen": iso(n),
+            "children": child_ledger,
+            "inherited_children": inherited,
+            "child_offset": offset,
         }
 
         history[user] = {
@@ -263,11 +367,12 @@ def parse():
         items.append({
             "source_id": "ikev2",
             "ike_id": ike_id,
-            "session_id": f"ike:{ike_id}",
+            "ike_epoch": epoch,
+            "session_id": session_id,
             "client_name": user,
             "current_received": rx,
             "current_sent": tx,
-            "current_total": total,
+            "current_total": rx + tx,
             "last_seen": iso(n),
             "connected": True,
             "real_address": real,
@@ -275,24 +380,9 @@ def parse():
             "connected_since": connected_since,
         })
 
-        cur = None
-
-    for cur in rows:
-        complete = [child for child in cur["children"] if set(child) == {"rx", "tx"}]
-        if len(complete) != 1 or len(cur["children"]) != 1:
-            # Do not publish a fake zero or switch existing counter semantics
-            # mid-rekey. Full multi-CHILD accounting needs its own migration.
-            complete_snapshot = False
-            print("IKEV2_AMBIGUOUS_CHILD_COUNTERS: skipping sample", file=sys.stderr)
-            key = f'{cur["ike_id"]}:{cur["user"]}'
-            active_keys.add(key)
-            continue
-        cur.update(complete[0])
-        flush()
-
-    for key in list(sessions_state.keys()):
-        if key not in active_keys:
-            sessions_state.pop(key, None)
+    if complete_snapshot:
+        for key in sessions_state.keys() - active_keys:
+            del sessions_state[key]
 
     state["sessions"] = sessions_state
     save_state(state)
@@ -300,15 +390,23 @@ def parse():
 
     return items, complete_snapshot
 
-def target_session_ids(text, target):
+def target_session_ids(text, target, epoch=None):
     """Identify a specific account even after its credential row was removed."""
     if not USERNAME.fullmatch(target):
         raise ValueError("invalid username")
     rows, _ = parse_sas(text, {target})
-    return [row["ike_id"] for row in rows if row["user"] == target]
+    return [row["ike_id"] for row in rows if row["user"] == target
+            and (epoch is None or row["ike_epoch"] == epoch)]
 
 
 def main():
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with STATE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        publish()
+
+
+def publish():
     OUT.parent.mkdir(parents=True, exist_ok=True)
     data, complete = parse()
     tmp = OUT.with_suffix(".json.tmp")
@@ -353,7 +451,7 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
 """
     rows, skipped = parse_sas(sample, {"alice","bob"})
     assert [r["ike_id"] for r in rows] == ["11","12"]
-    assert rows[0]["user"] == "alice" and rows[0]["children"] == [{"rx":1024,"tx":2048}]
+    assert rows[0]["user"] == "alice" and rows[0]["children"] == [{"id":"21","rx":1024,"tx":2048}]
     assert rows[1]["user"] == "bob" and rows[1]["real_address"] == "[2001:db8::1]:4500"
     assert rows[1]["virtual_ip"] == "10.10.0.11" and skipped == 1
     assert parse_sas("", {"alice"}) == ([],0)
@@ -381,6 +479,55 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
             assert first[0]["current_total"] == second[0]["current_total"] == 3072
             proof=OUT.with_suffix(".meta.json")
             assert json.loads(proof.read_text())["complete"] is False
+
+            # An established legacy SA keeps its billing key when a real SPI
+            # starts being recorded. Rekey can show two CHILDs in one snapshot.
+            alice = sample.split("irangate-ikev2-mschapv2: #12")[0].replace(
+                "1:2", "0000000000000001_i* 0000000000000002_r")
+            new_child = """  irangate-ikev2-child: #23, reqid 1, INSTALLED, TUNNEL, ESP
+    in ghi, 10 bytes, 1 packets
+    out jkl, 20 bytes, 1 packets
+"""
+            rekey = alice.replace("1024", "1030") + new_child
+            rekey_row, _ = parse_sas(rekey, {"alice"})
+            epoch = rekey_row[0]["ike_epoch"]
+            assert epoch and target_session_ids(rekey, "alice", epoch) == ["11"]
+            assert target_session_ids(rekey, "alice", "0" * 24) == []
+            with patch(__name__+".known_users", return_value={"alice"}):
+                with patch(__name__+".run_swanctl", return_value=rekey):
+                    main()
+                result = json.loads(OUT.read_text())[0]
+                assert result["session_id"] == "ike:11" and result["ike_epoch"] == epoch
+                assert (result["current_received"], result["current_sent"]) == (1040, 2068)
+                retired = alice.split("  irangate-ikev2-child:")[0] + new_child.replace("10 bytes", "15 bytes")
+                with patch(__name__+".run_swanctl", return_value=retired):
+                    main()
+                    main()
+                result = json.loads(OUT.read_text())[0]
+                assert (result["current_received"], result["current_sent"]) == (1045, 2068)
+                # The same numeric IKE and CHILD IDs can recur after daemon
+                # restart. A new SPI pair must start an independent watermark.
+                reused = retired.replace("0000000000000002_r", "0000000000000003_r")
+                with patch(__name__+".run_swanctl", return_value=reused):
+                    main()
+                result = json.loads(OUT.read_text())[0]
+                assert result["session_id"].startswith("ike:11:") and result["ike_epoch"] != epoch
+                assert (result["current_received"], result["current_sent"]) == (15, 20)
+
+                # The CHILD keeps its SPIs when an IKE rekey moves it. The
+                # new accounting stream owns usage from that point onward.
+                parent = reused.replace("#11", "#16").replace("ghi", "12345678").replace("jkl", "9abcdef0")
+                with patch(__name__+".run_swanctl", return_value=parent):
+                    main()
+                moved = parent.replace("#16", "#17").replace("0000000000000003_r", "0000000000000004_r")
+                moved = moved.replace("15 bytes", "18 bytes").replace("20 bytes", "23 bytes")
+                with patch(__name__+".run_swanctl", return_value=moved):
+                    main()
+                    main()
+                result = json.loads(OUT.read_text())[0]
+                assert result["session_id"].startswith("ike:17:")
+                assert (result["current_received"], result["current_sent"]) == (3, 3)
+
             with patch(__name__+".known_users",return_value={"alice"}), patch(__name__+".run_swanctl",return_value=""):
                 main()
             assert json.loads(OUT.read_text()) == []
@@ -409,11 +556,14 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
-    elif len(sys.argv) == 3 and sys.argv[1] == "--session-ids":
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "--session-ids":
         target=sys.argv[2]
         if not USERNAME.fullmatch(target):
             raise SystemExit("invalid username")
-        for ike_id in target_session_ids(run_swanctl(), target):
+        epoch = sys.argv[3] if len(sys.argv) == 4 else None
+        if epoch is not None and not re.fullmatch(r"[0-9a-f]{24}", epoch):
+            raise SystemExit("invalid IKE epoch")
+        for ike_id in target_session_ids(run_swanctl(), target, epoch):
             print(ike_id)
     elif not sys.argv[1:]:
         main()

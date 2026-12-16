@@ -99,6 +99,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("SELECT count(*) FROM active_sessions WHERE client_name='alive'")==[(6,)]
     apply()
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
+    # A partial or delayed reading for the same IKE epoch may arrive during
+    # rekey. Replaying the original counters must not bill either direction.
+    write_snapshots([node_row("alive",100),node_row("victim",7)],
+                    [local_row("alive",20)],mixed,
+                    [dict(ike[0],current_received=20,current_sent=0,current_total=20)])
+    apply()
+    write_snapshots([node_row("alive",100),node_row("victim",7)],[local_row("alive",20)],mixed,ike)
+    apply()
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='alive'")==[(220,)]
+    assert query("SELECT rx_bytes,tx_bytes FROM traffic_sources WHERE client_name='alive' AND source_id LIKE 'ikev2@%'")==[(50,0)]
+    print("IKEV2_POSTGRES_LATE_SAMPLE_REPLAY=PASS",flush=True)
     ike_path=traffic/"ikev2_current_stats.json"
     proof=ike_path.with_suffix(".meta.json")
     old_seen=query("SELECT last_seen FROM active_sessions WHERE source_id='ikev2' AND client_name='alive'")

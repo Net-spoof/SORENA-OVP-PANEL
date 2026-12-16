@@ -263,13 +263,21 @@ def ikev2_kick_session(name, fingerprint):
     # EAP when remote-id equals remote-eap-id; an EAP-only check misses it.
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", name):
         return False, "invalid IKE account identity"
-    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?:\||$)", str(fingerprint))
+    match = re.search(r"(?:^|\|)session_id=ike:([0-9]+)(?::([a-f0-9]{24}))?(?:\||$)", str(fingerprint))
     if not match:
         return False, "missing IKE session identity"
-    wanted = match.group(1)
+    wanted, epoch = match.groups()
+    recorded = re.search(r"(?:^|\|)ike_epoch=([a-f0-9]{24})(?:\||$)", str(fingerprint))
+    if recorded:
+        if epoch and epoch != recorded[1]:
+            return False, "conflicting IKE session identity"
+        epoch = recorded[1]
+    query = ["/usr/local/sbin/irangate-ikev2-stats-snapshot", "--session-ids", name]
+    if epoch:
+        query.append(epoch)
     try:
         listing = subprocess.run(
-            ["/usr/local/sbin/irangate-ikev2-stats-snapshot", "--session-ids", name],
+            query,
             capture_output=True, text=True, timeout=12, check=True,
         ).stdout
         ids = listing.splitlines()
@@ -281,7 +289,12 @@ def ikev2_kick_session(name, fingerprint):
             ["swanctl", "--terminate", "--ike-id", wanted],
             capture_output=True, text=True, timeout=12,
         )
-        return proc.returncode == 0, "IKE SA termination"
+        if proc.returncode != 0:
+            return False, "IKE SA termination failed"
+        remaining = subprocess.run(query, capture_output=True, text=True, timeout=12, check=True).stdout.splitlines()
+        if any(not re.fullmatch(r"[0-9]+", ident) for ident in remaining) or wanted in remaining:
+            return False, "IKE SA termination remains unverified"
+        return True, "IKE SA termination confirmed"
     except (OSError, subprocess.SubprocessError):
         return False, "IKE session verification or termination failed"
 
@@ -1097,9 +1110,13 @@ def guard_enforcer_self_test():
     terminate = ["swanctl", "--terminate", "--ike-id", "9"]
     def result(stdout="", code=0):
         return subprocess.CompletedProcess([], code, stdout, "")
-    with patch.object(subprocess, "run", side_effect=[result("9\n12\n"), result()]) as run:
+    with patch.object(subprocess, "run", side_effect=[result("9\n12\n"), result(), result("12\n")]) as run:
         assert ikev2_kick_session("alice", fp)[0]
-        assert [c.args[0] for c in run.call_args_list] == [query, terminate]
+        assert [c.args[0] for c in run.call_args_list] == [query, terminate, query]
+    epoch = "a" * 24
+    with patch.object(subprocess, "run", side_effect=[result("9\n"), result(), result("9\n")]) as run:
+        assert not ikev2_kick_session("alice", fp + ":" + epoch)[0]
+        assert [c.args[0] for c in run.call_args_list] == [query + [epoch], terminate, query + [epoch]]
     for output in ("", "12\n", "9\n9\n", "9\nunexpected\n"):
         with patch.object(subprocess, "run", return_value=result(output)) as run:
             assert not ikev2_kick_session("alice", fp)[0]
