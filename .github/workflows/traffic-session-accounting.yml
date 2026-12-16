@@ -303,3 +303,7 @@ jobs:
             unshare --mount --net --propagation private python3 -u scripts/test-hosted-vpn-runtime.py
       - name: Real strongSwan CHILD_SA traffic, rekey and final accounting
         run: sudo scripts/ikev2-final-lab/run-tests.sh "$PWD" child-sa userspace
+      - name: Measure single-tunnel IKEv2 quota overshoot
+        run: |
+          sudo scripts/ikev2-final-lab/run-tests.sh "$PWD" quota userspace
+          sudo scripts/ikev2-final-lab/run-tests.sh "$PWD" quota-kernel userspace

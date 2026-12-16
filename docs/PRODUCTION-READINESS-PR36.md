@@ -70,6 +70,19 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - Run `scripts/ikev2-final-lab/run-tests.sh . child-sa userspace` on a disposable Linux Docker host with TUN. For the native backend use `child-sa xfrm`. The latter could not install an ESP SA in this Cloud kernel and remains **NOT TESTED**. Loss of bytes before a hard daemon or host crash can still occur if strongSwan emitted no final event.
 - The hosted runner's elevated shell lacked ripgrep. The fixture now uses the standard grep available on the supported Linux hosts.
 
+## Stage 8 — measured quota sampling and kernel filtering
+
+The same isolated strongSwan userspace topology measured a one-second sampler followed by the shipped IKEv2 block command. A separate experiment on that topology used a named nftables quota to drop excess UDP input before delivery. The rate is the sender's target IP throughput. Counts include headers. Neither test runs the distributed quota policy.
+
+| Target bytes/s | Quota bytes | Sampler final bytes | Sampler overshoot | Kernel accepted bytes | Kernel overshoot |
+|---:|---:|---:|---:|---:|---:|
+| 50,000 | 65,000 | 131,584 | 66,584 | 64,764 | 0 |
+| 50,000 | 260,000 | 305,316 | 45,316 | 259,056 | 0 |
+| 200,000 | 65,000 | 254,944 | 189,944 | 64,764 | 0 |
+| 200,000 | 260,000 | 511,944 | 251,944 | 259,056 | 0 |
+
+Use the `quota` and `quota-kernel` modes of `scripts/ikev2-final-lab/run-tests.sh` to repeat both experiments. The kernel result applies to accepted ingress on one tunnel. Shared enforcement needs an allocation and reconciliation mechanism spanning both directions, all protocol devices and all nodes, with protection against reuse of a lease after failures. The 10 MB distributed regression remains **NOT TESTED** on this candidate.
+
 ## Release gates still open
 
 - A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.

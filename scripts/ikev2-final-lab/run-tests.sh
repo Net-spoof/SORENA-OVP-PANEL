@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Usage: run-tests.sh [checkout] [ike-sa|child-sa] [userspace|xfrm]
+# Usage: run-tests.sh [checkout] [ike-sa|child-sa|quota|quota-kernel] [userspace|xfrm]
 # Runs disposable strongSwan peers on a dedicated local Docker daemon.
 set -euo pipefail
 umask 077
 fixture_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "${1:-$fixture_dir}" rev-parse --show-toplevel)
 docker_local=(env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH docker --host=unix:///var/run/docker.sock)
-image=surena-pr36-ikev2-test:bookworm
+image=surena-pr36-ikev2-test:bookworm-quota
 backend="${3:-userspace}"
 case "$backend" in
     userspace) config=strongswan.conf; devices=(--device /dev/net/tun);;
@@ -21,7 +21,7 @@ case "${2:-ike-sa}" in
         server_child=
         client_child=
         ;;
-    child-sa)
+    child-sa|quota|quota-kernel)
         childless=never
         initiate=(--child fixture-child)
         server_child='children {
@@ -39,7 +39,7 @@ case "${2:-ike-sa}" in
         }'
         ;;
     *)
-        printf '%s\n' 'Usage: run-tests.sh [checkout] [ike-sa|child-sa] [userspace|xfrm]' >&2
+        printf '%s\n' 'Usage: run-tests.sh [checkout] [ike-sa|child-sa|quota|quota-kernel] [userspace|xfrm]' >&2
         exit 2
         ;;
 esac
@@ -79,6 +79,7 @@ trap cleanup EXIT
 network=$("${docker_local[@]}" network create --internal "surena-ikev2-${fixture##*.}")
 start_peer() {
     "${docker_local[@]}" run --detach --tty --network "$network" --cap-add=NET_ADMIN \
+        --label io.surena.ikev2-final-lab=true \
         "${devices[@]}" --security-opt no-new-privileges \
         --mount "type=bind,source=$fixture_dir/$config,target=/etc/strongswan.conf,readonly" --entrypoint /usr/lib/ipsec/charon "$image"
 }
@@ -175,7 +176,7 @@ CLIENT
 "${docker_local[@]}" cp "$repo/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" "$server:/usr/local/sbin/irangate-ikev2-stats-snapshot"
 "${docker_local[@]}" exec "$server" /usr/local/sbin/irangate-ikev2 add "$user" "$password" >/dev/null
 "${docker_local[@]}" exec "$client" swanctl --load-all --noprompt >/dev/null
-if [[ "${2:-ike-sa}" == child-sa ]]; then
+if [[ "${2:-ike-sa}" != ike-sa ]]; then
     "${docker_local[@]}" exec "$server" /usr/local/sbin/irangate-ikev2-stats-snapshot --watch-events >"$fixture/watcher.log" 2>&1 &
     watcher=$!
     for attempt in {1..20}; do
@@ -183,6 +184,11 @@ if [[ "${2:-ike-sa}" == child-sa ]]; then
         sleep .25
     done
     grep -F IKEV2_FINAL_SUBSCRIPTION_READY "$fixture/watcher.log"
+fi
+if [[ "${2:-ike-sa}" == quota || "${2:-ike-sa}" == quota-kernel ]]; then
+    env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+        python3 "$fixture_dir/quota-probe.py" "$server" "$client" "$user" "$2"
+    exit
 fi
 tunnel_traffic() {
     "${docker_local[@]}" exec "$server" python3 -c 'import socket
