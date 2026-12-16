@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -1402,16 +1404,36 @@ func sendOpenVPNManagementCommand(
 		)
 	}
 
-	if _, err := conn.Write(
-		[]byte(
-			command +
-				"\nquit\n",
-		),
-	); err != nil {
+	if strings.ContainsAny(command, "\r\n") || !strings.HasPrefix(command, "kill ") {
+		return fmt.Errorf("invalid management command")
+	}
+	if _, err := conn.Write([]byte(command + "\n")); err != nil {
 		return err
 	}
+	return readOpenVPNKillAck(conn)
+}
 
-	return nil
+// The management socket is asynchronous: writing a command is not proof
+// that OpenVPN executed it. Ignore banners and asynchronous notifications.
+func readOpenVPNKillAck(reader io.Reader) error {
+	scanner := bufio.NewScanner(io.LimitReader(reader, 1024*1024))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "SUCCESS:") {
+			return nil
+		}
+		if strings.HasPrefix(line, "ERROR:") {
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "not found") || strings.Contains(lower, "no matching") {
+				return nil
+			}
+			return fmt.Errorf("OpenVPN rejected disconnect command")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("OpenVPN disconnect acknowledgement: %w", err)
+	}
+	return fmt.Errorf("OpenVPN disconnect acknowledgement missing")
 }
 
 func killOpenVPNClientEverywhere(
