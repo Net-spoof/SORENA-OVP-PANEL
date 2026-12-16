@@ -99,4 +99,16 @@ wait "$b"
 python3 "$AUDIT" --tsv "$TSV" --conf "$CONF" --strict >/dev/null
 [[ "$(wc -l < "$TSV")" == "3" ]] || { echo "FAILED: concurrent users lost"; exit 1; }
 
+# Deletion must revoke authentication even if the remaining SA cannot be killed.
+if MOCK_SA_REMAINS=1 "$MANAGER" del beta >/dev/null 2>&1; then
+  echo "FAILED: deletion reported success while SA remains"
+  exit 1
+fi
+if grep -q 
+^beta\t' "$TSV"; then
+  echo "FAILED: deleted credentials restored after termination failure"
+  exit 1
+fi
+python3 "$AUDIT" --tsv "$TSV" --conf "$CONF" --strict >/dev/null
+"$MANAGER" del beta >/dev/null
 echo "IKEV2_CREDENTIAL_INTEGRITY_TEST=PASS"
