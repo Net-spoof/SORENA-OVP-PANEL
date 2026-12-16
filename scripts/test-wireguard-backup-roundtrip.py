@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Isolated restore regression; never invokes systemd or touches live files."""
 import base64
+import hashlib
 import importlib.util
 import json
 import sys
@@ -92,3 +93,35 @@ with tempfile.TemporaryDirectory() as tmp:
     except RuntimeError:
         pass
 print("OpenVPN quarantine evidence backup and archive validation PASS")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    runtime = root / "source"
+    archive = root / "archive"
+    spool = runtime / "finals"
+    spool.mkdir(parents=True)
+    raw = json.dumps(dict(client_name="fixture", ike_id="12", ike_epoch="a"*24,
+                          session_id="ike:12:"+"a"*24, connected=False, connected_since="2026-01-01T00:00:00Z",
+                          current_received=8224, current_sent=8224, current_total=16448)).encode()
+    filename = hashlib.sha256(raw).hexdigest()+".json"
+    (spool / filename).write_bytes(raw)
+    (spool / ".event-in-progress").touch()
+    exporter.copy_ikev2_final_spool(archive, runtime)
+    manifest = {"components": ["ikev2-final-accounting"]}
+    imp.validate_ikev2_final_accounting_archive(archive, manifest)
+    destination = root / "restored"
+    (destination / "finals").mkdir(parents=True)
+    (destination / "finals/stale").touch()
+    (destination / "stats_state.json").touch()
+    imp.restore_ikev2_final_accounting_spool(archive, destination)
+    assert list((destination / "finals").iterdir()) == [destination / "finals" / filename]
+    assert (destination / "finals" / filename).read_bytes() == raw
+    assert (destination / "finals" / filename).stat().st_mode & 0o777 == 0o600
+    assert not (destination / "stats_state.json").exists()
+    (archive / "config/ikev2-final-accounting" / filename).write_text("{}")
+    try:
+        imp.validate_ikev2_final_accounting_archive(archive, manifest)
+        raise AssertionError("Corrupt IKEv2 accounting event accepted")
+    except RuntimeError:
+        pass
+print("IKEv2 final journal checkpoint, restore and corruption rejection PASS")

@@ -4088,6 +4088,8 @@ update_panel() (
         "/etc/systemd/system/irangate-ikev2-firewall.service"
         "/etc/systemd/system/irangate-ikev2-stats.service"
         "/etc/systemd/system/irangate-ikev2-stats.timer"
+        "/etc/systemd/system/irangate-ikev2-final-accounting.service"
+        "/etc/systemd/system/irangate-ikev2-stats.timer.wants/irangate-ikev2-final-accounting.service"
         "/etc/systemd/system/irangate-routing.service"
         "/etc/systemd/system/irangate-routing-rules.service"
 
@@ -4247,6 +4249,7 @@ update_panel() (
     systemctl stop \
         irangate-ikev2-stats.timer \
         irangate-ikev2-firewall.service \
+        irangate-ikev2-final-accounting.service \
         >/dev/null 2>&1 || true
 
     # Verify before removing any live files; preserve recovery material on failure.

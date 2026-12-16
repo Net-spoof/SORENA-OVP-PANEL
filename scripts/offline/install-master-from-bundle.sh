@@ -463,7 +463,8 @@ install_extras_stage() {
 check_final_services() {
     wait_for_panel
     python3 -I "$SCRIPT_DIR/scripts/check-master-web-access.py" || die "Final web access safety check failed"
-    for service in irangate-webpanel openvpn@server postgresql nginx strongswan irangate-wireguard; do
+    for service in irangate-webpanel openvpn@server postgresql nginx strongswan irangate-wireguard \
+                   irangate-ikev2-final-accounting.service; do
         systemctl is-active --quiet "$service" ||
             die "Required service not active: $service"
     done

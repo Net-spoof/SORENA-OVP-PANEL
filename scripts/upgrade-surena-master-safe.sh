@@ -197,6 +197,8 @@ runtime_baseline() {
     TICK_TIMER_WAS_ACTIVE=0
     OPENVPN_WAS_ACTIVE=0
     IKEV2_WAS_ACTIVE=0
+    IKEV2_FINAL_WAS_ACTIVE=0
+    IKEV2_STATS_WAS_ACTIVE=0
     RUNTIME_UNITS_WERE_ACTIVE=()
     if [[ -e "$WG_STATE" || -L "$WG_STATE" ]]; then
         [[ -f "$WG_STATE" && ! -L "$WG_STATE" && -x "$WG_TOOL" ]] || return 1
@@ -212,9 +214,13 @@ runtime_baseline() {
             case "$unit" in
                 openvpn@server.service|openvpn-server@server.service) OPENVPN_WAS_ACTIVE=1;;
                 strongswan.service|strongswan-starter.service) IKEV2_WAS_ACTIVE=1;;
+                irangate-ikev2-stats.timer) IKEV2_STATS_WAS_ACTIVE=1;;
             esac
         fi
     done
+    if systemctl is-active --quiet irangate-ikev2-final-accounting.service; then
+        IKEV2_FINAL_WAS_ACTIVE=1
+    fi
     db_health || return 1
     if (( WG_EXPECTED )); then
         (( WG_WAS_ACTIVE && TICK_TIMER_WAS_ACTIVE )) || return 1
@@ -503,6 +509,16 @@ restart_legacy_timers() {
 rollback_code() {
     local unit file loaded
     systemctl stop irangate-webpanel || return 1
+    unit=irangate-ikev2-final-accounting.service
+    if [[ -f "/etc/systemd/system/$unit" && ! -L "/etc/systemd/system/$unit" ]]; then
+        systemctl stop "$unit" || return 1
+        if [[ ! -e "$BACK/units/$unit" && ! -L "$BACK/units/$unit" ]]; then
+            systemctl disable "$unit" || return 1
+            rm -f "/etc/systemd/system/$unit" || return 1
+        else
+            cp -a --remove-destination "$BACK/units/$unit" "/etc/systemd/system/$unit" || return 1
+        fi
+    fi
     for unit in irangate-wireguard.service irangate-pg-usage-tick.timer irangate-pg-usage-tick.service irangate-openvpn-final-accounting-activate.service irangate-openvpn-final-accounting-activate.timer; do
         loaded="$(systemctl show -p LoadState --value "$unit")" || return 1
         if [[ "$loaded" != not-found ]]; then
@@ -542,6 +558,9 @@ rollback_code() {
         sleep 1
     done
     restore_runtime rollback || return 1
+    if (( IKEV2_FINAL_WAS_ACTIVE )); then
+        systemctl start irangate-ikev2-final-accounting.service || return 1
+    fi
     restart_legacy_timers || return 1
     retained_protocol_health || return 1
     # Failure before capture has not installed new code. Restore service
@@ -723,6 +742,10 @@ fi
 for unit in irangate-wireguard.service irangate-pg-usage-tick.service irangate-openvpn-final-accounting-activate.service irangate-openvpn-final-accounting-activate.timer; do
     [[ ! -f "/etc/systemd/system/$unit" ]] || cp -a "/etc/systemd/system/$unit" "$BACK/units/"
 done
+IKEV2_FINAL_UNIT=irangate-ikev2-final-accounting.service
+if [[ -e "/etc/systemd/system/$IKEV2_FINAL_UNIT" || -L "/etc/systemd/system/$IKEV2_FINAL_UNIT" ]]; then
+    cp -a "/etc/systemd/system/$IKEV2_FINAL_UNIT" "$BACK/units/"
+fi
 log "Backup and database export: $BACK"
 for f in irangate-webpanel irangate ovp-panel surena-panel irangate-routing \
          irangate-backup-v2-export irangate-backup-v2-import \
@@ -866,6 +889,10 @@ install -m 0755 "$SRC/scripts/irangate-openvpn-port-locations" /usr/local/sbin/i
 [[ ! -f "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" ]] ||
     install -m 0755 "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" \
         /usr/local/sbin/irangate-ikev2-stats-snapshot
+if [[ ! -L "/etc/systemd/system/$IKEV2_FINAL_UNIT" ]]; then
+    install -m 0644 "$SRC/deploy/master/systemd/$IKEV2_FINAL_UNIT" "/etc/systemd/system/$IKEV2_FINAL_UNIT"
+    systemctl daemon-reload
+fi
 install -m 0755 "$SRC/deploy/master/ikev2/irangate-ikev2" \
     /usr/local/sbin/irangate-ikev2
 install -m 0755 "$SRC/scripts/audit-ikev2-credential-parity.py" \
@@ -920,6 +947,12 @@ if (( LEGACY )); then
     LEGACY_ACCOUNTING_STARTED=1
 fi
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; recovery required"
+if (( IKEV2_FINAL_WAS_ACTIVE )); then
+    systemctl restart "$IKEV2_FINAL_UNIT" || die "IKEv2 final accounting could not resubscribe to strongSwan"
+elif (( IKEV2_WAS_ACTIVE && IKEV2_STATS_WAS_ACTIVE )) &&
+    [[ ! -e "$BACK/units/$IKEV2_FINAL_UNIT" && ! -L "$BACK/units/$IKEV2_FINAL_UNIT" ]]; then
+    systemctl enable --now "$IKEV2_FINAL_UNIT" || die "IKEv2 final accounting could not subscribe to strongSwan"
+fi
 restart_legacy_timers || die "Legacy synchronization timers failed to resume"
 retained_protocol_health || die "Previously active VPN or accounting services failed health checks"
 check_data_continuity || die "Data continuity failed; do not overwrite live database automatically"

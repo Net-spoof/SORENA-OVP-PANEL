@@ -1858,6 +1858,7 @@ def validate_extracted(
 
     validate_wireguard_archive(root)
     validate_final_accounting_archive(root)
+    validate_ikev2_final_accounting_archive(root, manifest)
 
     pg_objects = validate_pg_dump(
         root
@@ -2416,6 +2417,7 @@ def restore_filesystem(root: Path) -> None:
     )
 
     restore_final_accounting_spool(root)
+    restore_ikev2_final_accounting_spool(root)
     normalize_restored_openvpn_runtime()
 
 
@@ -2820,6 +2822,40 @@ def restore_final_accounting_spool(root):
     (target/"done").chmod(0o711)
 
 
+def validate_ikev2_final_accounting_archive(root, manifest):
+    source = root / "config/ikev2-final-accounting"
+    declared = "ikev2-final-accounting" in manifest.get("components", [])
+    if source.is_symlink() or declared != source.is_dir():
+        fail("Invalid IKEv2 final accounting archive directory")
+    if not declared:
+        return
+    for path in source.iterdir():
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size > 8192
+                or not re.fullmatch(r"[a-f0-9]{64}\.json", path.name)
+                or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem):
+            fail("Invalid IKEv2 final accounting archive entry")
+
+
+def restore_ikev2_final_accounting_spool(root, runtime=Path("/opt/irangate/ikev2")):
+    source = root / "config/ikev2-final-accounting"
+    target = runtime / "finals"
+    if not source.is_dir() and not target.exists():
+        return
+    runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (runtime / "stats_state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if source.is_dir():
+            atomic_restore_tree(source, target)
+            target.chmod(0o700)
+            for entry in target.iterdir():
+                entry.chmod(0o600)
+        else:
+            remove_path(target)
+        # A destination daemon can recycle numeric IKE IDs after restore.
+        # Pending events carry their own epoch, start time and watermarks.
+        (runtime / "stats_state.json").unlink(missing_ok=True)
+
+
 def restore_wireguard_routing_data(root):
     # Routing configuration belongs to the restored listener identities.
     # Never replace installed executable code with older backup binaries.
@@ -2943,6 +2979,8 @@ def perform_restore(
     active_openvpn = (
         active_openvpn_services()
     )
+    ikev2_units = [unit for unit in ("strongswan.service", "strongswan-starter.service",
+                                   "irangate-ikev2-final-accounting.service") if is_active(unit)]
 
     with tempfile.TemporaryDirectory(
         prefix="irangate-import-v2-"
@@ -2966,6 +3004,8 @@ def perform_restore(
                 fail("Accounting timer must be active before WireGuard restore")
         if (import_root/"config/openvpn-final-accounting").is_dir() and not Path("/usr/local/bin/irangate-openvpn-accounting-hook.py").is_file():
             fail("Install the current OpenVPN accounting hook before restore")
+        if (import_root/"config/ikev2-final-accounting").is_dir() and not Path("/etc/systemd/system/irangate-ikev2-final-accounting.service").is_file():
+            fail("Install the current IKEv2 final accounting service before restore")
         safety_archive = (
             create_safety_backup()
         )
@@ -3015,6 +3055,7 @@ def perform_restore(
                 stop_units(
                     active_openvpn
                 )
+                stop_units(list(reversed(ikev2_units)))
 
                 mutation_started = True
 
@@ -3108,6 +3149,7 @@ def perform_restore(
                 start_units(
                     active_openvpn
                 )
+                start_units(ikev2_units)
 
                 log(
                     "starting previously-active pipeline timers"

@@ -242,6 +242,7 @@ def live_accounting_checkpoint(stage,
                 # events; the snapshot may include an event already committed
                 # but not yet removed. Its stable token makes replay safe.
                 final_present=copy_final_accounting_spool(stage)
+                copy_ikev2_final_spool(stage)
                 traffic_present=copy_traffic_state(stage)
             finally:
                 fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
@@ -472,6 +473,25 @@ def copy_final_accounting_spool(stage):
     return True
 
 
+def copy_ikev2_final_spool(stage, runtime=Path("/opt/irangate/ikev2")):
+    source = runtime / "finals"
+    if not source.is_dir():
+        return
+    with (runtime / "stats_state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        paths = sorted(source.glob("*.json"))
+        if len(paths) > 2048:
+            raise RuntimeError("IKEv2 final journal backlog too large for online backup")
+        target = stage / "config/ikev2-final-accounting"
+        target.mkdir(parents=True, mode=0o700)
+        for path in paths:
+            if (path.is_symlink() or not path.is_file() or path.stat().st_size > 8192
+                    or not re.fullmatch(r"[a-f0-9]{64}\.json", path.name)
+                    or sha256_file(path) != path.stem):
+                raise RuntimeError("Invalid pending IKEv2 accounting event")
+            shutil.copy2(path, target / path.name)
+
+
 def copy_quarantine_evidence(stage, source=None):
     """Copy immutable, non-billable evidence outside the live tick lock."""
     import irangate_local_snapshot as journal
@@ -549,8 +569,9 @@ def copy_runtime_extras(stage: Path) -> int:
             )
             if checked.returncode != 0:
                 raise RuntimeError("IKEv2 live credential parity check failed; backup aborted")
-            if copy_optional(canonical.parent, root / "opt/irangate/ikev2"):
-                copied += 1
+            shutil.copytree(canonical.parent, root / "opt/irangate/ikev2", symlinks=True,
+                            dirs_exist_ok=True, ignore=shutil.ignore_patterns("finals", "stats_state.json.tmp"))
+            copied += 1
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     for raw_source in sources:
@@ -1459,6 +1480,8 @@ def main() -> int:
         if final_present:
             copy_quarantine_evidence(stage)
             components.append("openvpn-final-accounting")
+        if (stage/"config/ikev2-final-accounting").is_dir():
+            components.append("ikev2-final-accounting")
         if traffic_present:
             components.append("traffic-state")
 

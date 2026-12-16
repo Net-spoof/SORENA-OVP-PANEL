@@ -59,3 +59,19 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - Upgrade preflight checks rollback disk capacity. The updater records active OpenVPN, strongSwan and accounting units and verifies control-plane health after application and rollback. Fault-injection fixtures exercised a missing worker and failed control probes. An actual deployment upgrade and code rollback with live traffic remains **NOT TESTED**.
 - The narrow logrotate exception passed its file ownership, read-only filesystem and effective-unit tests. The scheduled rotation of an installed service remains **NOT TESTED**.
 - CI exposed that the changed usage writer was outside the isolated UUID gate's exact blob allowlist. The usage writer and raw-workspace change were reviewed and pinned. Old rollback hashes and UUID receipt checks are retained.
+
+## Stage 7 — IKEv2 final traffic journal
+
+- The strongSwan VICI subscriber observes terminal CHILD counters on disconnect and rekey. Root-only, digest-addressed events share the collector's watermark lock and survive worker or database outages. The usage tick merges events with its snapshots and acknowledges them after successful commit.
+- Online backup copies pending events inside the PostgreSQL MVCC checkpoint. Restore validates the digest, replaces the destination's pending events and clears the old collector state. The local fixture exercised checkpoint, restore and corruption rejection. Full remote restore with live VPN clients remains **NOT TESTED**.
+- Two disposable strongSwan peers exchanged eight 1,000-byte UDP datagrams in each direction through a userspace CHILD_SA. An unsampled disconnected session recorded 8,224 bytes per direction. A second tunnel verified CHILD rekey capture, then removing credentials terminated the active connection and denied reauthentication.
+- The PostgreSQL fixture recorded 16,448 bytes for an unsampled session, removed the acknowledged event, accepted its replay without another charge and returned the same total in the display mirror.
+- The PostgreSQL 16 rehearsal passed with 10,000 accounts, 20,000 simulated node sessions, 150,000 historical epochs and six cycles. The first tick took 1.95 s, replay 1.34 s and median cycle duration 2.074 s. In 54 Docker samples, median CPU was 102.39% of one core, peak CPU 191.29% and peak container memory about 1,889 MiB, including PostgreSQL and cache.
+- Run `scripts/ikev2-final-lab/run-tests.sh . child-sa userspace` on a disposable Linux Docker host with TUN. For the native backend use `child-sa xfrm`. The latter could not install an ESP SA in this Cloud kernel and remains **NOT TESTED**. Loss of bytes before a hard daemon or host crash can still occur if strongSwan emitted no final event.
+
+## Release gates still open
+
+- A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.
+- Verify real session replacement for all nine live pairs and simultaneous reconnects across independent Master and node instances.
+- Exercise all delegated credit lifecycle operations concurrently, particularly ownership transfer and recovery with ledger history.
+- Rehearse end-to-end backup, restore, failed upgrade, rollback, PostgreSQL service recovery, node replacement and scheduled log rotation on the intended service layout. Exercise native strongSwan XFRM independently of the userspace lab.

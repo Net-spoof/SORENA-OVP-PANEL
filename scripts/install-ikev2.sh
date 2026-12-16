@@ -364,6 +364,8 @@ main() {
     install -m 0644 \
         "$SYSTEMD_DIR/irangate-ikev2-stats.timer" \
         /etc/systemd/system/irangate-ikev2-stats.timer
+    install -m 0644 "$SYSTEMD_DIR/irangate-ikev2-final-accounting.service" \
+        /etc/systemd/system/irangate-ikev2-final-accounting.service
 
     cat >/etc/sysctl.d/99-irangate-ikev2.conf <<'EOF'
 net.ipv4.ip_forward=1
@@ -443,12 +445,14 @@ EOF
     systemctl restart irangate-ikev2-firewall.service
 
     systemctl enable --now irangate-ikev2-stats.timer
+    systemctl enable --now irangate-ikev2-final-accounting.service
 
     /usr/local/sbin/irangate-ikev2-stats-snapshot
 
     systemctl is-active --quiet strongswan
     systemctl is-active --quiet irangate-ikev2-firewall.service
     systemctl is-active --quiet irangate-ikev2-stats.timer
+    systemctl is-active --quiet irangate-ikev2-final-accounting.service
 
     for port in 500 4500; do
         if ! ss -lunH |

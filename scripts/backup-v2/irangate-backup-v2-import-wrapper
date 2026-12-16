@@ -307,7 +307,9 @@ restore_item /opt/irangate/traffic/ikev2_last_seen.json
 restore_item /opt/irangate/traffic/global_usage_totals.json
 restore_item /opt/irangate/webpanel/server.json
 # Preserve installed credential manager; old backups may contain an unsafe older version.
-restore_item /usr/local/sbin/irangate-ikev2-stats-snapshot
+if [[ ! -x /usr/local/sbin/irangate-ikev2-stats-snapshot ]]; then
+    restore_item /usr/local/sbin/irangate-ikev2-stats-snapshot
+fi
 restore_item /usr/local/sbin/irangate-ikev2-firewall.sh
 restore_item /etc/systemd/system/irangate-ikev2-firewall.service
 restore_item /etc/systemd/system/irangate-ikev2-stats.service

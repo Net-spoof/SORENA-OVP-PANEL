@@ -110,6 +110,7 @@ require_file deploy/master/scripts/irangate-local-status-snapshot.py
 require_file deploy/master/scripts/irangate-pg-usage-tick.py
 require_file deploy/master/scripts/irangate-pg-sync-sessions.py
 require_file deploy/master/systemd/irangate-pg-usage-tick.service
+require_file deploy/master/systemd/irangate-ikev2-final-accounting.service
 require_file scripts/repair/surena-migrated-local-baseline.py
 require_text deploy/master/scripts/irangate_local_snapshot.py 'COUNTER_KIND = "openvpn_session"'
 require_text deploy/master/scripts/irangate_local_snapshot.py 'openvpn_session_stats.json'

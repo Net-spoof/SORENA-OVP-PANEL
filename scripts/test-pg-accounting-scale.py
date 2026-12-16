@@ -185,6 +185,26 @@ with tempfile.TemporaryDirectory() as tmp:
     apply()
     assert query("SELECT total_bytes FROM traffic_totals WHERE client_name=%s",("long",))==[(180,)]
     print("OPENVPN_FINAL_POSTGRES_PASS short, live/final delta, stale presence, replay")
+    ike_spool=root/"ikev2/finals"
+    ike_spool.mkdir(parents=True)
+    account("ike-short-qa")
+    epoch="6"*24
+    final=dict(client_name="ike-short-qa",ike_id="501",ike_epoch=epoch,session_id=f"ike:501:{epoch}",
+               connected_since=stamp,connected=False,current_received=8224,current_sent=8224,current_total=16448)
+    raw=json.dumps(final,sort_keys=True,separators=(",",":")).encode()
+    event=ike_spool/(hashlib.sha256(raw).hexdigest()+".json")
+    event.write_bytes(raw)
+    apply()
+    assert not event.exists()
+    assert query("SELECT rx_bytes,tx_bytes,total_bytes FROM traffic_totals WHERE client_name='ike-short-qa'")==[(8224,8224,16448)]
+    assert query("SELECT count(*) FROM active_sessions WHERE client_name='ike-short-qa'")==[(0,)]
+    event.write_bytes(raw)
+    apply()
+    assert not event.exists()
+    assert query("SELECT total_bytes FROM traffic_totals WHERE client_name='ike-short-qa'")==[(16448,)]
+    mirror=json.loads((traffic/"global_usage_totals.json").read_text())
+    assert mirror["totals"]["ike-short-qa"]["total"]==16448
+    print("IKEV2_FINAL_POSTGRES_PASS short unsampled session, replay and mirror")
     # Synthetic accounts, two remote sessions each, plus mixed protocols.
     n=int(os.environ.get("SURENA_SCALE_USERS","3000"))
     assert 1 <= n <= 20000
@@ -212,7 +232,7 @@ with tempfile.TemporaryDirectory() as tmp:
     mirror=json.loads(mirror_file.read_text())
     assert mirror["totals"]["load-0000"]=={"rx":100,"tx":0,"total":100}
     assert mirror["blocked"]["load-0000"]=={"fixture":True,"reason":"traffic_limit"}
-    assert len(mirror["totals"])==n+3
+    assert len(mirror["totals"])==n+4
     assert mirror_file.stat().st_size < 180*(n+4)+4096
     assert query("SELECT count(*),COALESCE(sum(total_bytes),0) FROM traffic_sources WHERE session_fingerprint LIKE 'history-%'")==[(history,3*history)]
     print(f"COMPACT_MIRROR_SCALE_PASS accounts={n} historical_epochs={history} bytes={mirror_file.stat().st_size} replay_seconds={replay:.3f}s")

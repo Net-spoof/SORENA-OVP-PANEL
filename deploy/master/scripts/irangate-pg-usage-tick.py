@@ -4,6 +4,7 @@ import os
 import argparse
 import hashlib
 import fcntl
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ ENV = Path("/etc/irangate-db.env")
 LOCAL = Path("/opt/irangate/traffic/openvpn_session_stats.json")
 NODE = Path("/opt/irangate/traffic/node_current_stats.json")
 IKEV2 = Path("/opt/irangate/traffic/ikev2_current_stats.json")
+IKEV2_FINALS = Path("/opt/irangate/ikev2/finals")
 WIREGUARD = Path("/opt/irangate/traffic/wireguard_current_stats.json")
 WIREGUARD_TOOL = Path("/usr/local/sbin/irangate-wireguard")
 GLOBAL_MIRROR = Path("/opt/irangate/traffic/global_usage_totals.json")
@@ -343,6 +345,45 @@ def load_ike_snapshot(path, max_age_seconds=90):
     except (OSError, ValueError):
         complete = False
     return rows, complete, sample_time
+
+
+def load_ike_final_events(directory, limit=2048):
+    events = []
+    for path in sorted(directory.glob("*.json"), key=lambda entry: entry.name):
+        try:
+            if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name) or path.is_symlink():
+                continue
+            with path.open("rb") as handle:
+                raw = handle.read(8193)
+            if len(raw) > 8192 or hashlib.sha256(raw).hexdigest() != path.stem:
+                continue
+            row = json.loads(raw)
+            name, epoch, identity = (row.get(key, "") for key in ("client_name", "ike_epoch", "ike_id"))
+            rx, tx, total = (row.get(key) for key in ("current_received", "current_sent", "current_total"))
+            if (not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", name) or not re.fullmatch(r"[0-9a-f]{24}", epoch)
+                    or not re.fullmatch(r"[0-9]{1,10}", identity)
+                    or row.get("session_id") not in (f"ike:{identity}", f"ike:{identity}:{epoch}")
+                    or row.get("connected") is not False or parse_time(row.get("connected_since")) is None
+                    or any(type(value) is not int or value < 0 for value in (rx, tx, total))
+                    or rx + tx != total or total > 2**63 - 1):
+                continue
+            events.append((path, row))
+            if len(events) == limit:
+                break
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return events
+
+
+def merge_ike_final_counters(rows, events):
+    merged = {(name_of(row), row.get("session_id") or session_of(row)): row for row in rows}
+    for _, final in events:
+        key = (final["client_name"], final["session_id"])
+        row = merged.setdefault(key, dict(final))
+        rx = max(rx_of(row), final["current_received"])
+        tx = max(tx_of(row), final["current_sent"])
+        row.update(current_received=rx, current_sent=tx, current_total=rx + tx, _ikev2_final=True)
+    return list(merged.values())
 
 
 def v5_should_baseline_local(is_migration, source, historical_local, existing_total):
@@ -917,7 +958,8 @@ for x in load_fresh_node_json(NODE):
 items.extend(lab_rows)
 
 ike_rows, ike_snapshot_complete, ike_sample_time = load_ike_snapshot(IKEV2)
-for x in ike_rows:
+ike_finals = load_ike_final_events(IKEV2_FINALS)
+for x in merge_ike_final_counters(ike_rows, ike_finals):
     x["_source_id"] = "ikev2"
     items.append(x)
 
@@ -1045,7 +1087,8 @@ with conn.cursor() as cur:
     names = set()
     for x in items:
         name = str(name_of(x) or "").strip()
-        if not name or name.upper() == "UNDEF" or known_clients.get(name) == "deleted" or (name not in known_clients and name not in canonical_names):
+        if (not name or name.upper() == "UNDEF" or (known_clients.get(name) == "deleted" and not x.get("_ikev2_final"))
+                or (name not in known_clients and name not in canonical_names)):
             continue
         source = str(x["_source_id"])
         stream_keys.add((counter_epoch_key(source,x,session_of(x)),name))
@@ -1081,7 +1124,7 @@ with conn.cursor() as cur:
                 )
             continue
 
-        if known_clients.get(name) == "deleted" or (name not in known_clients and name not in canonical_names):
+        if (known_clients.get(name) == "deleted" and not x.get("_ikev2_final")) or (name not in known_clients and name not in canonical_names):
             continue
         source = str(x["_source_id"])
         mode = counter_mode(source)
@@ -1090,7 +1133,7 @@ with conn.cursor() as cur:
         total = max(0, total_of(x))
         if "_node_uuid" in x:
             rx,tx,total=x["current_received"],x["current_sent"],x["current_total"]
-        connected = connected_of(x)
+        connected = connected_of(x) and known_clients.get(name) != "deleted"
         session = session_of(x)
         accounting_source = counter_epoch_key(source, x, session)
         if source in ("local", "wireguard"):
@@ -1433,6 +1476,12 @@ if args.apply:
             acknowledge_final(path,row)
         except OSError as exc:
             print("OPENVPN_FINAL_ACK_PENDING",path.name,exc)
+    for path, row in ike_finals:
+        if row["client_name"] in known_clients or row["client_name"] in canonical_names:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                print("IKEV2_FINAL_ACK_PENDING", type(exc).__name__)
 
     try:
         prune_acknowledged_if_due()

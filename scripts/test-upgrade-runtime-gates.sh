@@ -14,7 +14,7 @@ SURENA_CONFIRM_LOCAL_ONLY=1
 touch "$WG_STATE" "$WG_TOOL"
 chmod 700 "$WG_TOOL"
 wg=1;timer=1;db=1;tick=1;panel=1;iface=1;startwg=1
-ovpn=0;ike=0;worker=0;vpn_management=1;ike_management=1
+ovpn=0;ike=0;ike_stats=0;ike_finals=0;worker=0;vpn_management=1;ike_management=1
 log(){ :; }
 db_health(){ (( db )); }
 health(){ (( panel )); }
@@ -27,8 +27,10 @@ systemctl(){
         "is-active --quiet irangate-pg-usage-tick.timer") (( timer ));;
         "is-active --quiet openvpn@server.service") (( ovpn ));;
         "is-active --quiet strongswan.service") (( ike ));;
+        "is-active --quiet irangate-ikev2-stats.timer") (( ike_stats ));;
+        "is-active --quiet irangate-ikev2-final-accounting.service") (( ike_finals ));;
         "is-active --quiet irangate-pg-enforcer.timer") (( worker ));;
-        "is-active --quiet openvpn-server@server.service"|"is-active --quiet strongswan-starter.service"|"is-active --quiet irangate-openvpn-port-locations.service"|"is-active --quiet irangate-ikev2-stats.timer"|"is-active --quiet irangate-pg-sync-clients.timer"|"is-active --quiet irangate-node-usage-sync.timer") return 1;;
+        "is-active --quiet openvpn-server@server.service"|"is-active --quiet strongswan-starter.service"|"is-active --quiet irangate-openvpn-port-locations.service"|"is-active --quiet irangate-pg-sync-clients.timer"|"is-active --quiet irangate-node-usage-sync.timer") return 1;;
         "start irangate-pg-usage-tick.timer") timer=1;;
         "start irangate-pg-usage-tick.service") (( tick ));;
         "start irangate-wireguard.service") (( startwg )) || return 1; wg=1;;
@@ -38,9 +40,9 @@ systemctl(){
 reject(){ if "$@"; then echo "FAIL: unexpectedly passed $*" >&2; exit 1; fi; }
 runtime_baseline
 (( WG_EXPECTED && WG_WAS_ACTIVE && TICK_TIMER_WAS_ACTIVE ))
-ovpn=1;ike=1;worker=1
+ovpn=1;ike=1;ike_stats=1;ike_finals=1;worker=1
 runtime_baseline
-(( OPENVPN_WAS_ACTIVE && IKEV2_WAS_ACTIVE ))
+(( OPENVPN_WAS_ACTIVE && IKEV2_WAS_ACTIVE && IKEV2_STATS_WAS_ACTIVE && IKEV2_FINAL_WAS_ACTIVE ))
 worker=0
 reject retained_protocol_health
 worker=1;vpn_management=0
@@ -49,9 +51,9 @@ vpn_management=1;ike_management=0
 reject retained_protocol_health
 ike_management=1
 retained_protocol_health
-ovpn=0;ike=0;worker=0
+ovpn=0;ike=0;ike_stats=0;ike_finals=0;worker=0
 runtime_baseline
-(( !OPENVPN_WAS_ACTIVE && !IKEV2_WAS_ACTIVE ))
+(( !OPENVPN_WAS_ACTIVE && !IKEV2_WAS_ACTIVE && !IKEV2_STATS_WAS_ACTIVE && !IKEV2_FINAL_WAS_ACTIVE ))
 retained_protocol_health
 echo "UPGRADE_PREVIOUS_VPN_AND_WORKER_INTENT=PASS"
 wg=0

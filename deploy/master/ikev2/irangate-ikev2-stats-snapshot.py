@@ -7,6 +7,12 @@ import sys
 import os
 import re
 import subprocess
+import io
+import select
+import socket
+import struct
+import tempfile
+import time
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -14,11 +20,21 @@ OUT = Path("/opt/irangate/traffic/ikev2_current_stats.json")
 STATE = Path("/opt/irangate/ikev2/stats_state.json")
 HISTORY = Path("/opt/irangate/traffic/ikev2_last_seen.json")
 USERS = Path("/opt/irangate/ikev2/users.tsv")
+CLIENTS = Path("/opt/irangate/database/clients")
 CONNECTION = "irangate-ikev2-mschapv2"
 USERNAME = re.compile(r"[A-Za-z0-9._-]{3,64}")
+VICI_SOCKET = "/var/run/charon.vici"
+VICI_EVENTS = (b"child-updown", b"child-rekey")
 
 def now():
     return datetime.now(timezone.utc)
+
+
+def ike_epoch(initiator, responder):
+    values = (initiator.lower(), responder.lower())
+    if not all(re.fullmatch(r"[0-9a-f]{16}", value) for value in values):
+        return ""
+    return hashlib.sha256(":".join(values).encode()).hexdigest()[:24]
 
 def iso(dt):
     return dt.isoformat().replace("+00:00", "Z")
@@ -159,10 +175,7 @@ def parse_sas(text, users):
             m = header.match(line)
             if m and m[1] == CONNECTION and m[3] == "ESTABLISHED":
                 spis = ike_spis.search(line, m.end())
-                epoch = (
-                    hashlib.sha256(":".join(spis.groups()).lower().encode()).hexdigest()[:24]
-                    if spis else ""
-                )
+                epoch = ike_epoch(*spis.groups()) if spis else ""
                 cur = {"ike_id": m[2], "ike_epoch": epoch, "children": [], "child": None}
             elif line.startswith(CONNECTION + ":") and not m:
                 skipped += 1
@@ -261,6 +274,33 @@ def accumulate_children(old, children, baseline, prior_children):
     return stored, inherited, (offset_rx, offset_tx), rx + offset_rx, tx + offset_tx
 
 
+def remember_retired(state, record):
+    epoch = record.get("ike_epoch")
+    if epoch:
+        state.setdefault("retired_sessions", {})[epoch] = dict(record, retired_at=time.time())
+
+
+def trim_retired(state):
+    retired = state.get("retired_sessions", {})
+    if not retired:
+        return
+    cutoff = time.time() - 86400
+    for epoch, record in tuple(retired.items()):
+        if record.get("retired_at", 0) <= cutoff:
+            del retired[epoch]
+    if len(retired) > 20000:
+        for epoch in sorted(retired, key=lambda key: retired[key]["retired_at"])[:-20000]:
+            del retired[epoch]
+
+
+def remember_child_watermarks(history, record):
+    watermarks = history.setdefault(record.get("user"), {})
+    for identity, (rx, tx) in record.get("children", {}).items():
+        if ":" in identity:
+            left, right = watermarks.get(identity, (0, 0))
+            watermarks[identity] = (max(left, rx), max(right, tx))
+
+
 def parse():
     state = load_state()
     history = load_history()
@@ -277,14 +317,10 @@ def parse():
     active_keys = set()
     claimed_children = set()
     historical_children = {}
-    for past in sessions_state.values():
-        if not isinstance(past, dict):
-            continue
-        history_by_user = historical_children.setdefault(past.get("user"), {})
-        for identity, (rx, tx) in past.get("children", {}).items():
-            if ":" in identity:
-                left, right = history_by_user.get(identity, (0, 0))
-                history_by_user[identity] = (max(left, rx), max(right, tx))
+    for records in (sessions_state, state.get("retired_sessions", {})):
+        for past in records.values():
+            if isinstance(past, dict):
+                remember_child_watermarks(historical_children, past)
     published = None
     for cur in rows:
         user, ike_id, epoch = cur["user"], cur["ike_id"], cur["ike_epoch"]
@@ -301,7 +337,10 @@ def parse():
         if isinstance(old, dict) and old.get("ike_epoch") and not epoch:
             complete_snapshot = False
             continue
-        if not isinstance(old, dict) or (old.get("ike_epoch") and old["ike_epoch"] != epoch):
+        if not isinstance(old, dict):
+            old = {}
+        elif old.get("ike_epoch") and old["ike_epoch"] != epoch:
+            remember_retired(state, old)
             old = {}
 
         established_seconds = cur.get("established_seconds")
@@ -382,7 +421,8 @@ def parse():
 
     if complete_snapshot:
         for key in sessions_state.keys() - active_keys:
-            del sessions_state[key]
+            remember_retired(state, sessions_state.pop(key))
+    trim_retired(state)
 
     state["sessions"] = sessions_state
     save_state(state)
@@ -397,6 +437,208 @@ def target_session_ids(text, target, epoch=None):
     rows, _ = parse_sas(text, {target})
     return [row["ike_id"] for row in rows if row["user"] == target
             and (epoch is None or row["ike_epoch"] == epoch)]
+
+
+def read_exact(reader, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = reader.read(size - len(data))
+        if not chunk:
+            raise EOFError("Incomplete VICI packet")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def read_vici_packet(reader):
+    size, = struct.unpack("!I", read_exact(reader, 4))
+    if not 1 <= size <= 1024 * 1024:
+        raise ValueError("Invalid VICI packet size")
+    return read_exact(reader, size)
+
+
+def decode_vici_message(raw):
+    reader = io.BytesIO(raw)
+    message = {}
+    stack = [message]
+    sequence = None
+
+    def named():
+        return read_exact(reader, read_exact(reader, 1)[0]).decode("ascii")
+
+    def value():
+        length, = struct.unpack("!H", read_exact(reader, 2))
+        return read_exact(reader, length).decode("utf-8", "replace")
+
+    while (part := reader.read(1)):
+        kind = part[0]
+        if kind == 1 and sequence is None and len(stack) < 16:
+            name = named()
+            section = {}
+            stack[-1][name] = section
+            stack.append(section)
+        elif kind == 2 and sequence is None and len(stack) > 1:
+            stack.pop()
+        elif kind == 3 and sequence is None:
+            name = named()
+            stack[-1][name] = value()
+        elif kind == 4 and sequence is None:
+            name = named()
+            sequence = []
+            stack[-1][name] = sequence
+        elif kind == 5 and sequence is not None:
+            sequence.append(value())
+        elif kind == 6 and sequence is not None:
+            sequence = None
+        else:
+            raise ValueError("Invalid VICI message structure")
+    if len(stack) != 1 or sequence is not None:
+        raise ValueError("Incomplete VICI message")
+    return message
+
+
+def child_final_from_vici(packet):
+    if packet[0] != 7 or len(packet) < 3:
+        return None
+    name_end = 2 + packet[1]
+    event = packet[2:name_end]
+    if event not in VICI_EVENTS:
+        return None
+    message = decode_vici_message(packet[name_end:])
+    if event == b"child-updown" and "up" in message:
+        return None
+    ike = message.get(CONNECTION)
+    if not isinstance(ike, dict) or ike.get("version") != "2":
+        return None
+    user = ike.get("remote-eap-id", ike.get("remote-id", ""))
+    epoch = ike_epoch(ike.get("initiator-spi", ""), ike.get("responder-spi", ""))
+    identity = ike.get("uniqueid", "")
+    if not (USERNAME.fullmatch(user) and epoch and re.fullmatch(r"[0-9]{1,10}", identity)):
+        return None
+    children = []
+    for child_name, child in ike.get("child-sas", {}).items():
+        if event == b"child-rekey":
+            child = child.get("old", {})
+        fields = [child.get(key, "") for key in ("spi-in", "spi-out", "bytes-in", "bytes-out")]
+        if child.get("name", child_name) != "irangate-ikev2-child" or not all(
+                re.fullmatch(pattern, value) for pattern, value in zip(
+                    (r"[0-9a-f]{8}", r"[0-9a-f]{8}", r"[0-9]{1,19}", r"[0-9]{1,19}"), fields)):
+            continue
+        children.append(dict(rx_spi=fields[0], tx_spi=fields[1], rx=int(fields[2]), tx=int(fields[3])))
+    if not children:
+        return None
+    elapsed = ike.get("established", "")
+    start = now() - timedelta(seconds=int(elapsed)) if re.fullmatch(r"[0-9]{1,9}", elapsed) else now()
+    return user, identity, epoch, iso(start), children
+
+
+def spool_ike_final(directory, row):
+    raw = json.dumps(row, separators=(",", ":"), sort_keys=True).encode()
+    filename = hashlib.sha256(raw).hexdigest() + ".json"
+    fd, path = tempfile.mkstemp(prefix=".event-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(path, directory / filename)
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def record_ike_finals(events):
+    if not events:
+        return
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    directory = STATE.parent / "finals"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with STATE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        sessions = state.setdefault("sessions", {})
+        retired = state.setdefault("retired_sessions", {})
+        inventory = known_users()
+        historical_children = {}
+        for records in (sessions, retired):
+            for record in records.values():
+                remember_child_watermarks(historical_children, record)
+        for user, identity, epoch, start, children in events:
+            key = f"{identity}:{user}"
+            prior = sessions.get(key, {})
+            retired_record = retired.get(epoch, {})
+            if retired_record and (retired_record.get("ike_id") != identity or retired_record.get("user") != user):
+                continue
+            old = retired_record or (prior if prior.get("ike_epoch") in (None, "", epoch) else {})
+            if user not in inventory and not old and not (CLIENTS / f"{user}.json").is_file():
+                continue
+            connected_since = old.get("connected_since", start)
+            baseline = previous_published_counters().get((identity, user, connected_since), (0, 0)) if old and "children" not in old else (0, 0)
+            prior_children = historical_children.get(user, {})
+            child_ledger, inherited, offset, rx, tx = accumulate_children(old, children, baseline, prior_children)
+            if rx + tx > 2**63 - 1:
+                raise ValueError("Invalid IKEv2 final counter")
+            session_id = old.get("session_id") or (f"ike:{identity}" if old else f"ike:{identity}:{epoch}")
+            row = dict(client_name=user, ike_id=identity, ike_epoch=epoch, session_id=session_id,
+                       connected_since=connected_since, connected=False,
+                       current_received=rx, current_sent=tx, current_total=rx + tx)
+            spool_ike_final(directory, row)
+            updated = dict(old, user=user, ike_id=identity, ike_epoch=epoch, session_id=session_id,
+                           connected_since=connected_since, children=child_ledger,
+                           inherited_children=inherited, child_offset=offset)
+            remember_child_watermarks(historical_children, updated)
+            if retired_record or (prior and old is not prior):
+                remember_retired(state, updated)
+            else:
+                sessions[key] = updated
+        directory_fd = os.open(directory, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        trim_retired(state)
+        save_state(state)
+
+
+def watch_ike_finals():
+    delay = 1
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(8)
+                conn.connect(VICI_SOCKET)
+                with conn.makefile("rb", buffering=0) as reader:
+                    for event in VICI_EVENTS:
+                        registration = bytes((3, len(event))) + event
+                        conn.sendall(struct.pack("!I", len(registration)) + registration)
+                        pending = read_vici_packet(reader)
+                        while pending[0] == 7:
+                            final = child_final_from_vici(pending)
+                            if final:
+                                record_ike_finals([final])
+                            pending = read_vici_packet(reader)
+                        if pending != b"\x05":
+                            raise ValueError("strongSwan refused VICI subscription")
+                    conn.settimeout(None)
+                    delay = 1
+                    notify = os.environ.get("NOTIFY_SOCKET")
+                    if notify:
+                        address = "\0" + notify[1:] if notify.startswith("@") else notify
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+                            notifier.sendto(b"READY=1", address)
+                    print("IKEV2_FINAL_SUBSCRIPTION_READY", flush=True)
+                    while True:
+                        events = []
+                        for _ in range(128):
+                            packet = read_vici_packet(reader)
+                            final = child_final_from_vici(packet)
+                            if final:
+                                events.append(final)
+                            if not select.select([conn], [], [], 0)[0]:
+                                break
+                        record_ike_finals(events)
+        except (OSError, EOFError, ValueError, TypeError, AttributeError) as exc:
+            print("IKEV2_FINAL_SUBSCRIPTION_RETRY", type(exc).__name__, flush=True)
+            time.sleep(delay)
+            delay = min(60, delay * 2)
 
 
 def main():
@@ -548,6 +790,38 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
                 except subprocess.CalledProcessError: pass
                 else: raise AssertionError("query failure accepted")
             assert OUT.read_bytes()==old and proof.read_bytes()==old_proof
+            child = {"name": "irangate-ikev2-child", "spi-in": "12345678", "spi-out": "feedbeef",
+                     "bytes-in": "654", "bytes-out": "321"}
+            ike = {"version": "2", "uniqueid": "88", "remote-id": "device", "remote-eap-id": "alice",
+                   "initiator-spi": "0123456789abcdef", "responder-spi": "fedcba9876543210",
+                   "established": "1", "child-sas": {"irangate-ikev2-child": child}}
+
+            def encode_vici(values):
+                parts = []
+                for key, value in values.items():
+                    name = bytes((len(key),)) + key.encode()
+                    if isinstance(value, dict):
+                        parts.extend((b"\x01" + name, encode_vici(value), b"\x02"))
+                    else:
+                        payload = value.encode()
+                        parts.append(b"\x03" + name + struct.pack("!H", len(payload)) + payload)
+                return b"".join(parts)
+
+            name = b"child-updown"
+            header = bytes((7, len(name))) + name
+            packet = header + encode_vici({CONNECTION: ike})
+            assert child_final_from_vici(header + encode_vici({"up": "yes", CONNECTION: ike})) is None
+            final = child_final_from_vici(packet)
+            assert final[0:2] == ("alice", "88") and final[-1][0]["rx"] == 654
+            with patch(__name__+".known_users", return_value={"alice"}):
+                record_ike_finals([final, final])
+            paths = list((STATE.parent / "finals").glob("*.json"))
+            assert len(paths) == 1
+            row = json.loads(paths[0].read_text())
+            assert row["session_id"].startswith("ike:88:") and row["current_total"] == 975 and not row["connected"]
+            rekey = dict(ike, **{"child-sas": {"irangate-ikev2-child": {"old": child, "new": {}}}})
+            rekey_name = b"child-rekey"
+            assert child_final_from_vici(bytes((7, len(rekey_name))) + rekey_name + encode_vici({CONNECTION: rekey}))[-1] == final[-1]
     finally:
         OUT,STATE,HISTORY=old_paths
     print("IKEV2_IDENTITY_AND_SNAPSHOT_REGRESSION=PASS")
@@ -556,6 +830,8 @@ irangate-ikev2-mschapv2: #15, CONNECTING, IKEv2, 9:0
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
+    elif sys.argv[1:] == ["--watch-events"]:
+        watch_ike_finals()
     elif len(sys.argv) in (3, 4) and sys.argv[1] == "--session-ids":
         target=sys.argv[2]
         if not USERNAME.fullmatch(target):
