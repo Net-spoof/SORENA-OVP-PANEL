@@ -68,6 +68,7 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - The PostgreSQL fixture recorded 16,448 bytes for an unsampled session, removed the acknowledged event, accepted its replay without another charge and returned the same total in the display mirror.
 - The PostgreSQL 16 rehearsal passed with 10,000 accounts, 20,000 simulated node sessions, 150,000 historical epochs and six cycles. The first tick took 1.95 s, replay 1.34 s and median cycle duration 2.074 s. In 54 Docker samples, median CPU was 102.39% of one core, peak CPU 191.29% and peak container memory about 1,889 MiB, including PostgreSQL and cache.
 - Run `scripts/ikev2-final-lab/run-tests.sh . child-sa userspace` on a disposable Linux Docker host with TUN. For the native backend use `child-sa xfrm`. The latter could not install an ESP SA in this Cloud kernel and remains **NOT TESTED**. Loss of bytes before a hard daemon or host crash can still occur if strongSwan emitted no final event.
+- The hosted runner's elevated shell lacked ripgrep. The fixture now uses the standard grep available on the supported Linux hosts.
 
 ## Release gates still open
 

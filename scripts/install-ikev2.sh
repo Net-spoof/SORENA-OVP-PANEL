@@ -445,7 +445,8 @@ EOF
     systemctl restart irangate-ikev2-firewall.service
 
     systemctl enable --now irangate-ikev2-stats.timer
-    systemctl enable --now irangate-ikev2-final-accounting.service
+    systemctl enable irangate-ikev2-final-accounting.service
+    systemctl restart irangate-ikev2-final-accounting.service
 
     /usr/local/sbin/irangate-ikev2-stats-snapshot
 

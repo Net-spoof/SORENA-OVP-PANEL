@@ -179,10 +179,10 @@ if [[ "${2:-ike-sa}" == child-sa ]]; then
     "${docker_local[@]}" exec "$server" /usr/local/sbin/irangate-ikev2-stats-snapshot --watch-events >"$fixture/watcher.log" 2>&1 &
     watcher=$!
     for attempt in {1..20}; do
-        if rg -q IKEV2_FINAL_SUBSCRIPTION_READY "$fixture/watcher.log"; then break; fi
+        if grep -Fq IKEV2_FINAL_SUBSCRIPTION_READY "$fixture/watcher.log"; then break; fi
         sleep .25
     done
-    rg IKEV2_FINAL_SUBSCRIPTION_READY "$fixture/watcher.log"
+    grep -F IKEV2_FINAL_SUBSCRIPTION_READY "$fixture/watcher.log"
 fi
 tunnel_traffic() {
     "${docker_local[@]}" exec "$server" python3 -c 'import socket
@@ -194,7 +194,7 @@ for _ in range(8):
     s.sendto(payload, source)' &
     echo_job=$!
     for attempt in {1..20}; do
-        if "${docker_local[@]}" exec "$server" ss -Hl 'sport = :41990' | rg -q 41990; then break; fi
+        if "${docker_local[@]}" exec "$server" ss -Hl 'sport = :41990' | grep -Fq 41990; then break; fi
         sleep .2
     done
     "${docker_local[@]}" exec "$client" python3 -c 'import socket
