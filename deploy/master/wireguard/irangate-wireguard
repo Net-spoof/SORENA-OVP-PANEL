@@ -905,8 +905,20 @@ def accounting_service_wants_runtime():
 def accounting_failed(state):
     if not accounting_service_wants_runtime():
         return
-    atomic(ACCOUNTING_SUSPENDED, {"reason": "accounting_failure"}, 0o600)
-    stop_all(state)
+    if not ACCOUNTING_SUSPENDED.is_file():
+        atomic(ACCOUNTING_SUSPENDED, {"reason": "accounting_failure"}, 0o600)
+    try:
+        stop_all(state)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        # A failed final counter read can still leave every interface safely
+        # down. Retain the unit's recovery intent in that case.
+        if iface_identity():
+            raise
+        for ident in state.get("locations", {}):
+            with location_context(state, ident):
+                if iface_identity():
+                    raise
+        print("WIREGUARD_ACCOUNTING_SUSPENDED_WITH_INCOMPLETE_FINAL_CAPTURE", file=sys.stderr)
     print("WIREGUARD_ACCOUNTING_SUSPENDED")
 
 
@@ -916,13 +928,23 @@ def accounting_recovered(state):
     if not accounting_service_wants_runtime():
         ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
         return
+    marker = json.loads(ACCOUNTING_SUSPENDED.read_text())
+    if marker.get("retry_at", 0) > time.time():
+        return
     try:
         database_eligibility()
     except Exception:
         # Never reopen forwarding on a stale success from the previous tick.
         print("WIREGUARD_RECOVERY_DEFERRED_DATABASE_UNAVAILABLE")
         return
-    start_all(state)
+    try:
+        start_all(state)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        attempts = min(3, marker.get("attempts", 0) + 1)
+        marker.update(attempts=attempts, retry_at=time.time() + 10 * 2**attempts)
+        atomic(ACCOUNTING_SUSPENDED, marker, 0o600)
+        print("WIREGUARD_ACCOUNTING_RECOVERY_RUNTIME_DEFERRED", file=sys.stderr)
+        return
     # No peers are installed by start_all; the next normal accounting
     # snapshot reattaches only currently eligible credentials.
     ACCOUNTING_SUSPENDED.unlink(missing_ok=True)
@@ -1118,6 +1140,20 @@ def self_test():
             assert start_mock.call_count == 1
             accounting_failed(state)
             assert not marker.exists()
+            desired.return_value = True
+            stop_mock.side_effect = RuntimeError("counter capture failed after interface cleanup")
+            with patch(__name__ + ".iface_identity", return_value=None):
+                accounting_failed(state)
+            assert marker.is_file()
+            start_mock.side_effect = RuntimeError("UDP port busy")
+            accounting_recovered(state)
+            assert json.loads(marker.read_text())["attempts"] == 1
+            accounting_recovered(state)
+            assert start_mock.call_count == 2
+            start_mock.side_effect = None
+            with patch(__name__ + ".time.time", return_value=time.time() + 30):
+                accounting_recovered(state)
+            assert not marker.exists() and start_mock.call_count == 3
     print("WIREGUARD_ACCOUNTING_RECOVERY_SELF_TEST=PASS")
     print("wireguard runtime unit tests PASS")
 

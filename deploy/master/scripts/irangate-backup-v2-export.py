@@ -1438,7 +1438,7 @@ def main() -> int:
     components: list[str] = []
 
     with tempfile.TemporaryDirectory(
-        prefix="irangate-backup-v2-"
+        prefix="payload-", dir=raw_dir,
     ) as temp_dir:
 
         stage = (

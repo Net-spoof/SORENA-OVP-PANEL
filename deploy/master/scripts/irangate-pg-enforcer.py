@@ -1198,7 +1198,7 @@ retry_backends = 0
 retry_outstanding = 0
 
 env = load_env()
-conn = psycopg2.connect(env["IRANGATE_DB_DSN"])
+conn = psycopg2.connect(env["IRANGATE_DB_DSN"], connect_timeout=5)
 conn.autocommit = False
 
 blocked_now = 0

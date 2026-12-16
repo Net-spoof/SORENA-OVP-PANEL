@@ -130,16 +130,91 @@ except Exception:
 PYWG
 }
 
+openvpn_runtime_health() {
+    python3 -I - <<'PYOVPN'
+import json
+import socket
+import time
+from pathlib import Path
+
+ports = {7505}
+config = Path("/opt/irangate/routing/openvpn-port-locations.json")
+try:
+    if config.is_file():
+        for location in json.loads(config.read_text())["locations"]:
+            if not location.get("enabled", True):
+                continue
+            port = location["management_port"]
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("Invalid OpenVPN management port")
+            ports.add(port)
+    for port in sorted(ports):
+        deadline = time.monotonic() + 5
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+            sock.sendall(b"status 3\n")
+            pending = b""
+            size = 0
+            header = False
+            complete = False
+            while time.monotonic() < deadline:
+                sock.settimeout(max(0.001, deadline - time.monotonic()))
+                block = sock.recv(65536)
+                size += len(block)
+                if not block or size > 8 * 1024 * 1024:
+                    break
+                lines = (pending + block).split(b"\n")
+                pending = lines.pop()
+                lines = [line.rstrip(b"\r") for line in lines]
+                header |= any(line.startswith(b"HEADER\tCLIENT_LIST\t") for line in lines)
+                if b"END" in lines and header:
+                    complete = True
+                    break
+            if not complete:
+                raise RuntimeError("Invalid OpenVPN management response")
+except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+    raise SystemExit("OpenVPN management health check failed")
+PYOVPN
+}
+
+ikev2_runtime_health() {
+    timeout 10 swanctl --list-sas >/dev/null 2>&1 || return 1
+    [[ -n "$(ss -H -lun 'sport = :500')" && -n "$(ss -H -lun 'sport = :4500')" ]]
+}
+
+retained_protocol_health() {
+    local unit
+    for unit in "${RUNTIME_UNITS_WERE_ACTIVE[@]}"; do
+        systemctl is-active --quiet "$unit" || return 1
+    done
+    if (( OPENVPN_WAS_ACTIVE )); then openvpn_runtime_health || return 1; fi
+    if (( IKEV2_WAS_ACTIVE )); then ikev2_runtime_health || return 1; fi
+}
+
 runtime_baseline() {
+    local unit
     WG_EXPECTED=0
     WG_WAS_ACTIVE=0
     TICK_TIMER_WAS_ACTIVE=0
+    OPENVPN_WAS_ACTIVE=0
+    IKEV2_WAS_ACTIVE=0
+    RUNTIME_UNITS_WERE_ACTIVE=()
     if [[ -e "$WG_STATE" || -L "$WG_STATE" ]]; then
         [[ -f "$WG_STATE" && ! -L "$WG_STATE" && -x "$WG_TOOL" ]] || return 1
         WG_EXPECTED=1
     fi
     if systemctl is-active --quiet irangate-wireguard.service; then WG_WAS_ACTIVE=1; fi
     if systemctl is-active --quiet irangate-pg-usage-tick.timer; then TICK_TIMER_WAS_ACTIVE=1; fi
+    for unit in openvpn@server.service openvpn-server@server.service strongswan.service strongswan-starter.service \
+        irangate-openvpn-port-locations.service irangate-ikev2-stats.timer \
+        irangate-pg-enforcer.timer irangate-pg-sync-clients.timer irangate-node-usage-sync.timer; do
+        if systemctl is-active --quiet "$unit"; then
+            RUNTIME_UNITS_WERE_ACTIVE+=("$unit")
+            case "$unit" in
+                openvpn@server.service|openvpn-server@server.service) OPENVPN_WAS_ACTIVE=1;;
+                strongswan.service|strongswan-starter.service) IKEV2_WAS_ACTIVE=1;;
+            esac
+        fi
+    done
     db_health || return 1
     if (( WG_EXPECTED )); then
         (( WG_WAS_ACTIVE && TICK_TIMER_WAS_ACTIVE )) || return 1
@@ -147,6 +222,7 @@ runtime_baseline() {
     elif (( WG_WAS_ACTIVE )); then
         return 1
     fi
+    retained_protocol_health
 }
 
 run_wg_probe() {
@@ -467,6 +543,7 @@ rollback_code() {
     done
     restore_runtime rollback || return 1
     restart_legacy_timers || return 1
+    retained_protocol_health || return 1
     # Failure before capture has not installed new code. Restore service
     # availability but do not claim a verified continuity check.
     [[ -f "$BACK/data-continuity.json.dump.enc" ]] || return 1
@@ -621,13 +698,13 @@ python3 "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" --self-test
 log "IKEV2_CREDENTIAL_AND_BACKUP_TESTS=PASS"
 log "Current then proposed webpanel SHA256:"
 sha256sum "$BIN" "$WORK/build/webpanel"
+[[ "$(df -Pk /root | awk 'END{print $4}')" -gt 2097152 ]] ||
+    die "Require >2 GiB free on root volume for safe rollback"
 if [[ "$MODE" == --preflight ]]; then
     log "PREFLIGHT PASSED: no live Master file modified"
     exit 0
 fi
 
-[[ "$(df -Pk /root | awk 'END{print $4}')" -gt 2097152 ]] ||
-    die "Require >2 GiB free on root volume for safe rollback"
 [[ -d /opt/irangate/database/clients && -s /opt/irangate/webpanel/nodes.json ]] ||
     die "Clients or nodes store missing"
 BACK="$(mktemp -d /root/surena-code-rollback.XXXXXXXX)"
@@ -844,6 +921,7 @@ if (( LEGACY )); then
 fi
 restore_runtime post-upgrade || die "Database, accounting, WireGuard, client probe or panel health failed; recovery required"
 restart_legacy_timers || die "Legacy synchronization timers failed to resume"
+retained_protocol_health || die "Previously active VPN or accounting services failed health checks"
 check_data_continuity || die "Data continuity failed; do not overwrite live database automatically"
 python3 -I "$BACK/check-node-uuid-upgrade-lab.py" check --baseline "$BACK/uuid-baseline.json" --source "$SRC/deploy/master/scripts" || die "UUID continuity failed"
 check_web_access "$BACK/check-master-web-access.py" post-upgrade || die "Final web access check failed"
@@ -854,7 +932,7 @@ fi
 if [[ -n "$PANEL_DOMAIN" ]]; then
     curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "Final HTTPS health check failed"
 fi
-log "RUNTIME_HEALTH_PASS: previously active accounting and configured WireGuard verified"
+log "RUNTIME_HEALTH_PASS previously active VPN protocols and accounting workers verified locally"
 if (( WG_EXPECTED )) && [[ -z "$WG_PROBE" ]]; then
     log "WG_EXTERNAL_CLIENT_PROBE=NOT_TESTED; local runtime verified, external client path still requires validation"
 fi
