@@ -3673,13 +3673,28 @@ managed_update_panel() (
     set -Eeuo pipefail
     umask 077
     local mode="${1:-apply}"
+    local pinned="${2:-}"
     local ledger=/opt/surena-releases/CURRENT
     local adopted=/opt/surena-releases/MENU_BASELINE
+    local channel_file=/opt/surena-releases/MENU_CHANNEL
     local remote=https://github.com/Net-spoof/SORENA-OVP-PANEL.git
     local api=https://api.github.com/repos/Net-spoof/SORENA-OVP-PANEL
     local branch=perf/pg-accounting-scale
-    local current latest baseline adopted_current adopted_rev extra response work answer
+    local readiness_branch=fix/production-readiness-20261216
+    local current latest baseline adopted_current adopted_rev extra response probe answer
+    local work="" channel_tmp=""
     local -a fetch=(curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https')
+    if [[ "$mode" == enroll ]]; then
+        [[ "$pinned" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "Usage: ovp-panel --update-readiness COMMIT_SHA" >&2; return 2; }
+        branch="$readiness_branch"
+    elif [[ -e "$channel_file" || -L "$channel_file" ]]; then
+        [[ -f "$channel_file" && ! -L "$channel_file" && "$(stat -c '%u:%a' "$channel_file")" == 0:600 ]] ||
+            { echo "Invalid managed menu channel file." >&2; return 1; }
+        branch="$(cat "$channel_file")"
+        [[ "$branch" == "$readiness_branch" ]] ||
+            { echo "Unsupported managed menu channel." >&2; return 1; }
+    fi
     [[ -f "$ledger" && ! -L "$ledger" && "$(stat -c %u "$ledger")" == 0 ]] ||
         { echo "Managed release ledger missing or invalid; use the documented migration first." >&2; return 1; }
     current="$(cat "$ledger")"
@@ -3698,29 +3713,47 @@ managed_update_panel() (
     read -r latest extra <<< "$response"
     [[ "$latest" =~ ^[0-9a-f]{40}$ && "$extra" == "refs/heads/$branch" && "$response" != *$'\n'* ]] ||
         { echo "Cannot resolve an exact update commit." >&2; return 1; }
+    require_update_ancestor() {
+        "${fetch[@]}" "$api/compare/$1...$2" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+sha = sys.argv[1]
+if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==sha and d["merge_base_commit"]["sha"]==sha):
+    raise SystemExit("Non-fast-forward update refused")
+' "$1"
+    }
+    if [[ "$mode" == enroll && "$pinned" != "$latest" ]]; then
+        require_update_ancestor "$pinned" "$latest" ||
+            { echo "The pinned commit is outside the readiness channel." >&2; return 1; }
+        latest="$pinned"
+    fi
+    if [[ "$mode" == enroll && "$latest" == "$baseline" ]]; then
+        # A component adoption record alone does not install the new menu.
+        baseline="$current"
+    fi
     echo "Update channel: $branch"
     echo "Full installed release: $current"
     echo "Update reference: $baseline"
-    echo "Latest source: $latest"
+    if [[ "$mode" == enroll ]]; then
+        echo "Pinned candidate: $latest"
+    else
+        echo "Latest source: $latest"
+    fi
+    if [[ "$branch" == "$readiness_branch" ]]; then
+        echo "PR #36 candidate channel. Production readiness has not been verified."
+    fi
     if [[ "$baseline" != "$current" ]]; then
         echo "Reference includes explicitly adopted component updates; CURRENT is not rewritten."
     fi
-    if [[ "$latest" == "$baseline" ]]; then
+    if [[ "$latest" == "$baseline" && "$mode" != enroll ]]; then
         echo "No newer source commit on the configured channel. No services changed."
         echo "MANAGED_UPDATE_NO_NEW_SOURCE"
         return 0
     fi
-    work="$(mktemp -d /root/surena-menu-update.XXXXXXXX)"
-    trap 'rm -rf -- "$work"' EXIT
-    "${fetch[@]}" "$api/compare/$baseline...$latest" -o "$work/compare.json" || return 1
-    python3 -I - "$work/compare.json" "$baseline" <<'PY_COMPARE'
-import json,sys
-from pathlib import Path
-d=json.loads(Path(sys.argv[1]).read_text())
-if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==sys.argv[2] and d["merge_base_commit"]["sha"]==sys.argv[2]):
-    raise SystemExit("Non-fast-forward update refused")
-print("MANAGED_UPDATE_FAST_FORWARD=PASS")
-PY_COMPARE
+    if [[ "$latest" != "$baseline" ]]; then
+        require_update_ancestor "$baseline" "$latest" || return 1
+        echo "MANAGED_UPDATE_FAST_FORWARD=PASS"
+    fi
     if [[ "$mode" == check ]]; then
         echo "New source available; no services changed."
         return 0
@@ -3744,11 +3777,23 @@ PY_COMPARE
     fi
     read -r -p "Apply this exact revision in a maintenance window? [y/N]: " answer
     [[ "$answer" == y || "$answer" == Y ]] || { echo "Update cancelled."; return 0; }
-    "${fetch[@]}" "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$latest/scripts/upgrade-surena-master-safe.sh" -o "$work/upgrade.sh"
-    bash -n "$work/upgrade.sh"
-    unset SURENA_STAGING_FAIL_AFTER_CODE SURENA_LEGACY_REHEARSAL SURENA_STAGING_ROLLBACK_REHEARSAL SURENA_CONFIRM_LOCAL_ONLY
-    SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest" </dev/null
+    trap 'if [[ -n "$work" ]]; then rm -rf -- "$work"; fi; if [[ -n "$channel_tmp" ]]; then rm -f -- "$channel_tmp"; fi' EXIT
+    if [[ "$latest" != "$current" ]]; then
+        work="$(mktemp -d /root/surena-menu-update.XXXXXXXX)"
+        "${fetch[@]}" "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$latest/scripts/upgrade-surena-master-safe.sh" -o "$work/upgrade.sh"
+        bash -n "$work/upgrade.sh"
+        unset SURENA_STAGING_FAIL_AFTER_CODE SURENA_LEGACY_REHEARSAL SURENA_STAGING_ROLLBACK_REHEARSAL SURENA_CONFIRM_LOCAL_ONLY
+        SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest" </dev/null
+    fi
     [[ "$(cat "$ledger")" == "$latest" ]] || { echo "Release ledger not updated." >&2; return 1; }
+    if [[ "$mode" == enroll ]]; then
+        grep -Fq -- '--update-readiness)' /usr/local/bin/ovp-panel ||
+            { echo "Installed menu does not support the readiness channel." >&2; return 1; }
+        channel_tmp="$(mktemp "$channel_file.XXXXXXXX")"
+        printf '%s\n' "$readiness_branch" > "$channel_tmp"
+        mv -T -- "$channel_tmp" "$channel_file"
+        echo "MANAGED_READINESS_CHANNEL_ENABLED"
+    fi
     echo "MANAGED_MENU_UPDATE=PASS"
 )
 # END MANAGED MENU UPDATE
@@ -4512,6 +4557,11 @@ case "${1:-}" in
         managed_update_panel check
         ;;
 
+    --update-readiness)
+        [[ "$#" -eq 2 ]] || { echo "Usage: ovp-panel --update-readiness COMMIT_SHA" >&2; exit 2; }
+        managed_update_panel enroll "$2"
+        ;;
+
     --restore-replaced-node)
         /usr/local/bin/irangate-node-migrate-restore
         ;;
@@ -4533,7 +4583,7 @@ case "${1:-}" in
         ;;
 
     *)
-        echo "Usage: ovp-panel [--check-update|--rebuild-nginx|--restore-replaced-node]"
+        echo "Usage: ovp-panel [--check-update|--update-readiness COMMIT_SHA|--rebuild-nginx|--restore-replaced-node]"
         exit 2
         ;;
 esac

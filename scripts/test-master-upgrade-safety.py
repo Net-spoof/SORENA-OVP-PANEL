@@ -348,7 +348,7 @@ menu=(ROOT/"ovp-panel").read_text()
 managed=menu.split("# BEGIN MANAGED MENU UPDATE\n",1)[1].split("# END MANAGED MENU UPDATE",1)[0]
 assert 'branch=perf/pg-accounting-scale' in managed
 assert 'git ls-remote --exit-code' in managed
-assert 'd["status"]=="ahead"' in managed and 'd["merge_base_commit"]["sha"]==sys.argv[2]' in managed
+assert 'd["status"]=="ahead"' in managed and 'd["merge_base_commit"]["sha"]==sha' in managed
 assert 'flock' not in managed
 assert managed.index('MANAGED_UPDATE_NO_NEW_SOURCE') < managed.index('bash "$work/upgrade.sh" --apply "$latest"')
 # Managed WireGuard prefers a secured external probe, but supports the
@@ -377,6 +377,100 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "MANAGED_UPDATE_NO_NEW_SOURCE" in result.stdout
     assert (root/"CURRENT").read_text()==current+"\n"
 print("MANAGED_MENU_UPDATE_NOOP_REGRESSION=PASS")
+
+with tempfile.TemporaryDirectory() as tmp:
+    import os
+    root = Path(tmp)
+    stable = "a" * 40
+    pinned = "b" * 40
+    tip = "c" * 40
+    channel = "fix/production-readiness-20261216"
+    ledger = root / "CURRENT"
+    configured = root / "MENU_CHANNEL"
+    calls = root / "calls"
+    ledger.write_text(stable + "\n")
+    (root / "tick").write_text("WIREGUARD_TOOL")
+    (root / "menu").write_text("--update-readiness)")
+    fixture = managed.replace("/opt/surena-releases/", str(root) + "/")
+    fixture = fixture.replace("/root/surena-menu-update.", str(root / "work."))
+    fixture = fixture.replace("/usr/local/bin/irangate-pg-usage-tick.py", str(root / "tick"))
+    fixture = fixture.replace("/usr/local/bin/ovp-panel", str(root / "menu"))
+    fixture = fixture.replace("/etc/irangate/", str(root) + "/")
+    fixture = fixture.replace('== 0:600', '== "$(id -u):600"').replace('== 0 ]]', '== "$(id -u)" ]]')
+    stubs = r'''
+git() {
+    [[ "${!#}" == "refs/heads/$TEST_BRANCH" ]] || return 1
+    printf '%s\t%s\n' "$TEST_TIP" "${!#}"
+}
+curl() {
+    while (( $# )); do
+        case "$1" in
+            */compare/*)
+                local range="${1##*/}"
+                printf 'compare %s\n' "$range" >> "$TEST_CALLS"
+                local base="${range%%...*}"
+                if [[ "$base" == "$TEST_REFUSED_BASE" ]]; then
+                    printf '{"status":"diverged"}\n'
+                else
+                    printf '{"status":"ahead","behind_by":0,"base_commit":{"sha":"%s"},"merge_base_commit":{"sha":"%s"}}\n' "$base" "$base"
+                fi
+                return
+                ;;
+            */scripts/upgrade-surena-master-safe.sh)
+                printf 'updater %s\n' "$1" >> "$TEST_CALLS"
+                [[ "$2" == -o ]] || return 1
+                cat > "$3" <<'UPDATER'
+set -eu
+[[ "$1" == --apply && "$SURENA_EXPECTED_CURRENT" == "$(cat "$TEST_LEDGER")" ]]
+[[ "$TEST_APPLY_FAIL" == 0 ]] || exit 7
+printf '%s\n' "$2" > "$TEST_LEDGER"
+UPDATER
+                return
+                ;;
+        esac
+        shift
+    done
+    return 1
+}
+'''
+
+    def run_menu(*args, answer="", refused="", fail=False, branch=channel, remote=tip):
+        calls.write_text("")
+        env = dict(os.environ, TEST_TIP=remote, TEST_BRANCH=branch, TEST_CALLS=str(calls),
+                   TEST_LEDGER=str(ledger), TEST_REFUSED_BASE=refused, TEST_APPLY_FAIL=str(int(fail)))
+        return subprocess.run(["bash", "-c", stubs + fixture + '\nmanaged_update_panel "$@"', "menu", *args],
+                              text=True, input=answer, env=env, capture_output=True, timeout=10)
+
+    assert run_menu("enroll", "not-a-sha").returncode == 2
+    assert run_menu("enroll", pinned, refused=pinned).returncode != 0
+    assert run_menu("enroll", pinned, refused=stable).returncode != 0
+    assert "cancelled" in run_menu("enroll", pinned, answer="n\n").stdout
+    assert "updater" not in calls.read_text()
+    assert run_menu("enroll", pinned, answer="y\n", fail=True).returncode == 7
+    assert not configured.exists() and ledger.read_text() == stable + "\n"
+    applied = run_menu("enroll", pinned, answer="y\n")
+    assert applied.returncode == 0, applied.stderr
+    assert "MANAGED_READINESS_CHANNEL_ENABLED" in applied.stdout
+    assert f"compare {pinned}...{tip}" in calls.read_text()
+    assert f"compare {stable}...{pinned}" in calls.read_text()
+    assert f"/{pinned}/scripts/upgrade-surena-master-safe.sh" in calls.read_text()
+    assert ledger.read_text() == pinned + "\n"
+    assert configured.read_text() == channel + "\n" and configured.stat().st_mode & 0o777 == 0o600
+
+    checked = run_menu("check")
+    assert checked.returncode == 0 and f"Latest source: {tip}" in checked.stdout
+    assert "updater" not in calls.read_text() and ledger.read_text() == pinned + "\n"
+    updated = run_menu("apply", answer="y\n")
+    assert updated.returncode == 0 and ledger.read_text() == tip + "\n", updated.stderr
+    configured.unlink()
+    assert run_menu("enroll", tip, answer="y\n").returncode == 0
+    assert configured.read_text() == channel + "\n" and "updater" not in calls.read_text()
+
+    configured.chmod(0o644)
+    assert run_menu("check").returncode != 0
+    configured.unlink()
+    assert run_menu("check", branch="perf/pg-accounting-scale").returncode == 0
+print("MANAGED_MENU_READINESS_CHANNEL=PASS")
 
 assert 'SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest"' in managed
 assert s.index('flock -n 9 || die "Concurrent upgrade detected"') < s.index('Installed release changed since menu confirmation') < s.index('CHANGED=1\nif')

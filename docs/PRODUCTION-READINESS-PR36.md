@@ -83,6 +83,12 @@ The same isolated strongSwan userspace topology measured a one-second sampler fo
 
 Use the `quota` and `quota-kernel` modes of `scripts/ikev2-final-lab/run-tests.sh` to repeat both experiments. The kernel result applies to accepted ingress on one tunnel. Shared enforcement needs an allocation and reconciliation mechanism spanning both directions, all protocol devices and all nodes, with protection against reuse of a lease after failures. The 10 MB distributed regression remains **NOT TESTED** on this candidate.
 
+## Stage 9 — managed menu opt-in
+
+- On a managed Master, `ovp-panel --update-readiness COMMIT_SHA` verifies that the exact commit belongs to the readiness branch and is eligible for a fast-forward from the installed reference. The same confirmation, encrypted backup, health and rollback path runs before the release ledger is updated.
+- The menu writes the root-owned branch selection only after the installed menu and release ledger reflect the chosen commit. Option 13 then follows the candidate branch on that Master. Without an opt-in record, the menu follows the stable channel.
+- The isolated menu regression covers the default channel, candidate pinning, a moved branch head, cancellation, failed apply, subsequent option 13 updates, repeated enrollment and invalid configuration. A live Master installation was **NOT TESTED**. See [existing-server operations](EXISTING-SERVER-OPERATIONS.md) for the bootstrap command.
+
 ## Release gates still open
 
 - A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.
