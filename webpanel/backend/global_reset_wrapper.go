@@ -413,6 +413,18 @@ type resetNode struct {
 	IsLocal  bool   `json:"is_local"`
 }
 
+// Node control requests use a direct connection to the configured endpoint.
+var resetNodeHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+		ForceAttemptHTTP2: true,
+	},
+	Timeout: 4 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func loadResetNodes() []resetNode {
 	b, err := os.ReadFile("/opt/irangate/webpanel/nodes.json")
 	if err != nil {
@@ -468,17 +480,7 @@ func callResetNode(node resetNode, path string, name string) bool {
 		return false
 	}
 	req.Header.Set("Authorization", "Bearer "+node.Token)
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport: transport,
-		Timeout: 4 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := resetNodeHTTPClient.Do(req)
 	if err != nil {
 		log.Printf("node enforcement call failed %s %s: %v", node.ID, path, err)
 		return false
