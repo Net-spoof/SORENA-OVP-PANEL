@@ -43,10 +43,10 @@ def run(argv,stage,env=None,cwd=None,allow_initial_warning=False):
         raise RuntimeError(diagnose(stage,proc.stdout,proc.returncode))
     return proc.stdout
 
-def compatible_config(text,script):
+def compatible_config(text,script,remove_serial=False):
     # Inspect installed implementation rather than guessing a version cutoff.
     supports=any(re.search(r"\bEASYRSA_REQ_SERIAL\b",line) for line in script.splitlines() if not line.lstrip().startswith("#"))
-    if supports: return text
+    if supports and not remove_serial: return text
     lines=text.splitlines(keepends=True)
     bad_sections=set()
     section=""
@@ -116,6 +116,22 @@ def probe(base,config,script):
             raise RuntimeError("PKI runtime did not generate its SafeSSL configuration")
         return None,None
 
+def probe_candidate(base, candidate, script):
+    try:
+        safe_text, probe_pki = probe(base, candidate, script)
+    except RuntimeError as exc:
+        # Some EasyRSA builds reference the serial variable while omitting it
+        # for particular invocations. Only a disposable issuance failure for
+        # this exact variable permits removal of the imported field.
+        diagnostics = str(exc)
+        fallback = compatible_config(candidate, script, remove_serial=True)
+        if (fallback == candidate or "OPENSSL_UNDEFINED_VARIABLE" not in diagnostics
+                or "EASYRSA_REQ_SERIAL" not in diagnostics):
+            raise
+        candidate = fallback
+        safe_text, probe_pki = probe(base, candidate, script)
+    return candidate, safe_text, probe_pki
+
 def atomic(path,data):
     fd,tmp=tempfile.mkstemp(prefix=".surena-cnf-",dir=path.parent)
     try:
@@ -161,7 +177,7 @@ def prepare(base,pki,validate_only=False,force=False,safety=SAFETY):
             private_pub=run(["openssl","pkey","-in",server_key,"-passin","pass:","-pubout"],"existing-server-key")
             if not server_pub.strip() or server_pub.strip()!=private_pub.strip(): raise RuntimeError("PKI existing server certificate/key mismatch")
             run(["openssl","verify","-no_check_time","-CAfile",ca,server],"existing-server-verify")
-    safe_text,probe_pki=probe(base,candidate,script)
+    candidate,safe_text,probe_pki=probe_candidate(base,candidate,script)
     updates={}
     if not conf.is_file() or conf.read_text()!=candidate: updates[conf]=candidate.encode()
     if safe_text is not None:

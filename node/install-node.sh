@@ -351,7 +351,16 @@ PY_PROFILE
     return
   fi
 
-  local pending
+  local pending ca cert key tls_crypt
+  ca=$(cat /etc/openvpn/server/ca.crt)
+  cert=$(awk '/BEGIN CERTIFICATE/{flag=1} flag {print}' "$PKI_DIR/issued/$SAFE_NAME.crt")
+  key=$(cat "$PKI_DIR/private/$SAFE_NAME.key")
+  tls_crypt=$(cat /etc/openvpn/server/ta.key)
+  [[ "$ca" == *'-----BEGIN CERTIFICATE-----'* && "$cert" == *'-----BEGIN CERTIFICATE-----'* &&
+     "$key" == *'PRIVATE KEY-----'* && "$tls_crypt" == *'-----BEGIN OpenVPN Static key V1-----'* ]] || {
+    echo "Incomplete node profile material" >&2
+    return 1
+  }
   pending="$(mktemp "$OUT_DIR/.profile-XXXXXX")"
   cat >"$pending" <<OVPN
 client
@@ -368,16 +377,16 @@ data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
 auth SHA256
 verb 3
 <ca>
-$(cat /etc/openvpn/server/ca.crt)
+$ca
 </ca>
 <cert>
-$(awk '/BEGIN CERTIFICATE/{flag=1} flag {print}' "$PKI_DIR/issued/$SAFE_NAME.crt")
+$cert
 </cert>
 <key>
-$(cat "$PKI_DIR/private/$SAFE_NAME.key")
+$key
 </key>
 <tls-crypt>
-$(cat /etc/openvpn/server/ta.key)
+$tls_crypt
 </tls-crypt>
 OVPN
   chmod 0600 "$pending"
@@ -1383,6 +1392,19 @@ def safe_name(name):
     value=str(name or "")
     return value if re.fullmatch(r"[A-Za-z0-9_.@+\-]{1,128}",value) and value not in (".","..","ca","server") else ""
 
+def profile_for_node_endpoint(profile, host, port):
+    if not host:
+        return profile
+    if (not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", host)
+            or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535):
+        raise ValueError("Invalid node endpoint")
+    remote = re.compile(r"^([ \t]*remote[ \t]+)(\S+)(?:[ \t]+[0-9]+)?([ \t]+[^\r\n]*)?$", re.MULTILINE)
+    matches = list(remote.finditer(profile))
+    if len(matches) != 1:
+        return profile
+    match = matches[0]
+    return profile[:match.start()] + match[1] + f"{host} {port}" + (match[3] or "") + profile[match.end():]
+
 def send_json(h, code, payload):
     body = json.dumps(payload, ensure_ascii=False).encode()
     h.send_response(code)
@@ -1778,6 +1800,8 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0") or 0)
         if n <= 0:
             return {}
+        if n > 8192:
+            raise ValueError("request body too large")
         return json.loads(self.rfile.read(n).decode() or "{}")
 
     def do_GET(self):
@@ -1820,7 +1844,11 @@ class Handler(BaseHTTPRequestHandler):
             f = CLIENT_DIR / f"{name}.ovpn"
             if not name or not f.exists():
                 return send_json(self, 404, {"success": False, "message": "Client config not found"})
-            return send_file(self, 200, f.read_text(), f"{name}-{NODE_LOCATION}.ovpn")
+            try:
+                profile = profile_for_node_endpoint(f.read_text(), NODE_PUBLIC_HOST, NODE_OVPN_PORT)
+            except (OSError, ValueError):
+                return send_json(self, 503, {"success": False, "message": "Client profile unavailable"})
+            return send_file(self, 200, profile, f"{name}-{NODE_LOCATION}.ovpn")
 
         return send_json(self, 404, {"success": False, "message": "Not found"})
 
@@ -1834,7 +1862,12 @@ class Handler(BaseHTTPRequestHandler):
             return send_json(self, 401, {"success": False, "message": "Unauthorized"})
 
         if path in ("/clients", "/clients/rework"):
-            data = self.read_json()
+            try:
+                data = self.read_json()
+            except ValueError:
+                return send_json(self, 400, {"success": False, "message": "Invalid JSON request"})
+            if not isinstance(data, dict):
+                return send_json(self, 400, {"success": False, "message": "Invalid client request"})
             name = safe_name(data.get("name"))
             if not name:
                 return send_json(self, 400, {"success": False, "message": "Invalid client name"})

@@ -435,19 +435,23 @@ func clientReworkNodeRequest(
 	if node.Token != "" {
 		request.Header.Set("Authorization", "Bearer "+node.Token)
 	}
-	response, err := (&http.Client{Timeout: timeout}).Do(request)
+	client := *resetNodeHTTPClient
+	client.Timeout = timeout
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(response.Body, 8192))
+	body, err := io.ReadAll(io.LimitReader(response.Body, 8193))
+	if err != nil || len(body) > 8192 {
+		return nil, fmt.Errorf("node %s returned an unreadable response", node.ID)
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return body, fmt.Errorf(
-			"node %s request %s failed: HTTP %d %s",
+		return nil, fmt.Errorf(
+			"node %s request %s failed: HTTP %d",
 			node.ID,
 			path,
 			response.StatusCode,
-			strings.TrimSpace(string(body)),
 		)
 	}
 	return body, nil
@@ -492,11 +496,8 @@ func clientReworkNode(node NodeConfig, name string) error {
 	if err != nil {
 		return err
 	}
-	var parsed map[string]interface{}
-	if json.Unmarshal(body, &parsed) == nil {
-		if success, ok := parsed["success"].(bool); ok && !success {
-			return fmt.Errorf("node %s rework failed: %v", node.ID, parsed["message"])
-		}
+	if err := validateNodeProfileAcknowledgement(body, name); err != nil {
+		return fmt.Errorf("node %s rework: %w", node.ID, err)
 	}
 	return nil
 }

@@ -44,3 +44,10 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - PostgreSQL exercised one crossing and a replay with no second crossing. The Go suite checks that cumulative delegated usage saturates at the integer limit and that a credit top-up which would overflow is rejected atomically.
 - Initial delegated ownership publishes only after the administrator and accounting baseline are saved. A repeated stamp preserves the baseline. Read-only refreshes save only when usage, its baseline or suspension changes.
 - This change removes the wait for the next enforcement cycle after a charged threshold crossing. It does not impose a kernel or per-node traffic budget. The historical 13,766,612-byte observation is still the available measured overshoot and distributed near-limit throughput remains **NOT TESTED**.
+
+## Stage 5 — node provisioning and PKI
+
+- The panel requires a structured node acknowledgement for profile creation and rework. Node management calls use a direct transport and refuse redirects. An error response body is not exposed as application diagnostics.
+- EasyRSA probes imported configuration against a disposable CA. An undefined serial variable permits a narrow fallback only when the isolated probe names that variable. Existing CA, keys and index remained unchanged in the restore test.
+- The node prepares all required certificate, key and TLS material before publishing a profile. Downloads of managed single-remote profiles use the current node host and port without rewriting stored credentials. Existing multi-remote profiles retain their directives.
+- The Go suite and a real isolated EasyRSA 3.1/OpenSSL 3/OpenVPN 2.6 rehearsal passed. It exercised an endpoint change, recovery of a partial CSR, failure with missing TLS material, and encrypted node archive restore. The GitHub workflow also runs on PRs touching these files. Replacing a separately deployed node and checking its live Master UUID association remains **NOT TESTED**.

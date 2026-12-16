@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Real installed EasyRSA/OpenSSL, temporary CA only, never live node paths."""
 import hashlib
+import ast
 import importlib.util
 import os
 import shutil
 import subprocess
 import tempfile
+import re
 from pathlib import Path
+from unittest.mock import patch
 
 root=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("compat",root/"easyrsa-compat.py")
@@ -14,6 +17,10 @@ compat=importlib.util.module_from_spec(spec);spec.loader.exec_module(compat)
 upgrade_spec=importlib.util.spec_from_file_location("upgrade",root/"upgrade-pki-safe.py")
 upgrade=importlib.util.module_from_spec(upgrade_spec);upgrade_spec.loader.exec_module(upgrade)
 payloads=upgrade.payloads()
+serial_fixture="[ org ]\nserialNumber = Device serial\nserialNumber_default = $ENV::EASYRSA_REQ_SERIAL\n"
+with patch.object(compat,"probe",side_effect=[RuntimeError("OPENSSL_UNDEFINED_VARIABLE,EASYRSA_REQ_SERIAL"),(None,None)]) as probe:
+    fixed,_,_=compat.probe_candidate(root,serial_fixture,"EASYRSA_REQ_SERIAL dependency")
+    assert "serialNumber" not in fixed and probe.call_count==2
 def run(argv,env=None,cwd=None):
     subprocess.run([str(x) for x in argv],env=env,cwd=cwd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=90)
 def snapshot(pki):
@@ -43,7 +50,7 @@ with tempfile.TemporaryDirectory() as d:
     assert conf.read_text()==original and not safe.exists()
     compat.prepare(base,pki,force=True,safety=safety)
     assert snapshot(pki)==before,"existing CA, certificate, keys or index changed"
-    if supports: assert conf.read_text()==original,"supported serial configuration was deleted"
+    if supports: assert conf.read_text() in (original,compat.compatible_config(original,"",True))
     else: assert "EASYRSA_REQ_SERIAL" not in conf.read_text()
     saved=conf.read_bytes();safe_saved=safe.read_bytes() if safe.exists() else None
     assert not compat.prepare(base,pki,safety=safety)
@@ -69,6 +76,11 @@ with tempfile.TemporaryDirectory() as d:
     # Run the real generated client tool against the restored CA, with only
     # filesystem paths redirected. No production service or test CA is used.
     source=(root/"install-node.sh").read_text()
+    agent_code=source.split("<<'AGENT_PY_EOF'\n",1)[1].split("\nAGENT_PY_EOF\n",1)[0]
+    functions=[item for item in ast.parse(agent_code).body if isinstance(item,ast.FunctionDef)
+               and item.name=="profile_for_node_endpoint"]
+    agent_api={"re":re}
+    exec(compile(ast.Module(body=functions,type_ignores=[]),"<node-agent>","exec"),agent_api)
     work=Path(d)
     root_path=base
     tool=source.split("<<'CLIENT_TOOL_EOF'\n",1)[1].split("\nCLIENT_TOOL_EOF\n",1)[0]
@@ -95,8 +107,21 @@ with tempfile.TemporaryDirectory() as d:
     assert (pki/"private/existing.key").read_text().strip() in existing
     profile=create("new-client")
     assert "<ca>" in profile and "<tls-crypt>" in profile and "<cert>" in profile and "<key>" in profile
+    endpoint=agent_api["profile_for_node_endpoint"]
+    assert endpoint(profile,"replacement.example","2443")==profile.replace(
+        "remote new-node.example 443", "remote replacement.example 2443")
+    multi=profile+"remote alternate.example 1194\n"
+    assert endpoint(multi,"replacement.example","2443")==multi
+    assert (agent/"clients/new-client.ovpn").read_text()==profile
     subprocess.run(["openssl","verify","-CAfile",str(pki/"ca.crt"),str(pki/"issued/new-client.crt")],check=True)
     assert create("new-client")==profile
+    tls_key=server/"ta.key"
+    tls_key.rename(server/"ta.key.saved")
+    try:
+        failed=subprocess.run(["bash",str(tool_path),"create","new-client"],capture_output=True,text=True)
+        assert failed.returncode!=0 and (agent/"clients/new-client.ovpn").read_text()==profile
+    finally:
+        (server/"ta.key.saved").rename(tls_key)
     # A partial request can be resumed without replacing its private key.
     env["EASYRSA_REQ_CN"]="partial"
     run(command+["gen-req","partial","nopass"],env,base)
@@ -109,7 +134,6 @@ with tempfile.TemporaryDirectory() as d:
     scope={"__name__":"restore_test"};exec(compile(restore_code,"restore","exec"),scope)
     staged=work/"staged";conf=staged/"payload/etc/openvpn/server/server.conf";conf.parent.mkdir(parents=True)
     conf.write_text("port 1194\nproto udp\n")
-    from unittest.mock import patch
     with patch.dict(os.environ,{"NODE_OPENVPN_LISTEN_PORT":"2443"}):
         scope["align_destination_listener"](staged)
     assert conf.read_text()=="port 2443\nproto udp\n"

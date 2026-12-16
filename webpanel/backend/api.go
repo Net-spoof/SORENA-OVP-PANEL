@@ -2012,23 +2012,34 @@ func createClientOnNode(node NodeConfig, clientName string) error {
 		req.Header.Set("Authorization", "Bearer "+node.Token)
 	}
 
-	client := &http.Client{Timeout: 25 * time.Second}
+	client := *resetNodeHTTPClient
+	client.Timeout = 25 * time.Second
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("node %s create failed: HTTP %d %s", node.ID, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil || len(respBody) > 8192 {
+		return fmt.Errorf("node %s returned an unreadable client acknowledgement", node.ID)
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("node %s create failed: HTTP %d", node.ID, resp.StatusCode)
+	}
+	if err := validateNodeProfileAcknowledgement(respBody, clientName); err != nil {
+		return fmt.Errorf("node %s create: %w", node.ID, err)
+	}
+	return nil
+}
 
-	var parsed map[string]interface{}
-	if err := json.Unmarshal(respBody, &parsed); err == nil {
-		if ok, exists := parsed["success"].(bool); exists && !ok {
-			return fmt.Errorf("node %s create failed: %v", node.ID, parsed["message"])
-		}
+func validateNodeProfileAcknowledgement(body []byte, name string) error {
+	var ack struct {
+		Success bool   `json:"success"`
+		Name    string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &ack); err != nil || !ack.Success || (ack.Name != "" && ack.Name != name) {
+		return fmt.Errorf("missing or mismatched profile acknowledgement")
 	}
 
 	return nil

@@ -227,12 +227,8 @@ func setRemoteNodeAccess(
 		)
 	}
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := *resetNodeHTTPClient
+	client.Timeout = 10 * time.Second
 
 	response, err := client.Do(
 		request,
@@ -257,12 +253,9 @@ func setRemoteNodeAccess(
 		response.StatusCode >= 300 {
 
 		return fmt.Errorf(
-			"node %s ACL HTTP %d: %s",
+			"node %s ACL HTTP %d",
 			node.ID,
 			response.StatusCode,
-			strings.TrimSpace(
-				string(body),
-			),
 		)
 	}
 
