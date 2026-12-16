@@ -104,8 +104,7 @@ if MOCK_SA_REMAINS=1 "$MANAGER" del beta >/dev/null 2>&1; then
   echo "FAILED: deletion reported success while SA remains"
   exit 1
 fi
-if grep -q 
-^beta\t' "$TSV"; then
+if grep -q $'^beta\t' "$TSV"; then
   echo "FAILED: deleted credentials restored after termination failure"
   exit 1
 fi
