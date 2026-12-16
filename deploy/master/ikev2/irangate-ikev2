@@ -304,8 +304,6 @@ delete_user() {
   [ -n "$user" ] || die "usage: irangate-ikev2 del USER"
   valid_user "$user" || die "invalid username"
 
-  terminate_user "$user" >/dev/null 2>&1 || true
-
   awk -F'\t' -v u="$user" '$1 != u' "$USERS_DB" > "$USERS_DB.tmp" || die "unable to update IKEv2 users"
   chmod 600 "$USERS_DB.tmp"
   mv -f "$USERS_DB.tmp" "$USERS_DB" || die "unable to commit IKEv2 users"
@@ -313,6 +311,9 @@ delete_user() {
   render_users_conf || die "IKEv2 credential rendering failed"
   reload_swanctl || die "IKEv2 credential reload failed"
 
+  # Keep credential removal committed even if the residual SA cannot be killed.
+  CRED_TX_COMMITTED=1
+  terminate_and_verify_user "$user" || return 1
   echo "IKEv2 user deleted ✅ $user"
 }
 
