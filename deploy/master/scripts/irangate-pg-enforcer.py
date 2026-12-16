@@ -45,12 +45,15 @@ def load_json(path, default):
         return default
 
 def get_nodes():
-    data = load_json(NODES_FILE, [])
-    if isinstance(data, list):
-        return data
+    try:
+        data = json.loads(NODES_FILE.read_text())
+    except FileNotFoundError:
+        return []
     if isinstance(data, dict):
-        return data.get("nodes", [])
-    return []
+        data = data.get("nodes")
+    if not isinstance(data, list) or not all(isinstance(node, dict) for node in data):
+        raise ValueError("Invalid node inventory")
+    return data
 
 def node_url(node, path, name):
     agent = node.get("agent_url", "")
@@ -324,6 +327,10 @@ def node_kick_exact(source_id,name,remote,vip):
 
 def ikev2_cmd(*args):
     cmd = ["/usr/local/sbin/irangate-ikev2"] + list(args)
+    if len(args) == 2 and not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", args[1]):
+        return True, "not an IKEv2 account identity"
+    if not Path(cmd[0]).exists() and not Path("/opt/irangate/ikev2/users.tsv").exists():
+        return True, "not installed"
 
     try:
         r = subprocess.run(
@@ -510,6 +517,104 @@ def block_everywhere(name):
     results["nodes"] = remote_actions(name, "/block-client")
 
     return results
+
+def configured_access_reason(client, enabled, current_reason, quota_reason, used, now):
+    current_reason = current_reason or None
+    if not enabled:
+        return current_reason or "disabled"
+    if client.get("access_retirement_pending") is True:
+        return "retirement_pending"
+    if current_reason not in (None, "manual", "admin_suspended", "expired", "traffic_limit"):
+        return current_reason
+    if client.get("admin_suspended") is True:
+        return "admin_suspended"
+    if client.get("wireguard_manual_disabled") is True:
+        return "manual"
+    expires = safe_date(client.get("expires_at"))
+    limit = safe_int(client.get("traffic_limit_bytes", 0))
+    if expires == "invalid" or limit is None or limit < 0:
+        raise ValueError("Invalid canonical client policy")
+    if expires is not None and expires <= now:
+        return "expired"
+    if limit and used >= limit:
+        return "traffic_limit"
+    return quota_reason
+
+
+def access_acknowledged(results):
+    return (results["local"] is True and results["wireguard"].get("ok") is True
+            and results["ikev2"].get("ok") is True
+            and all(node.get("ok") is True for node in results["nodes"]))
+
+
+def reconcile_client_access(name):
+    if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name) or name in (".", ".."):
+        raise ValueError("Invalid client name")
+    clients = Path(os.environ.get("IRANGATE_DATA_DIR", "/opt/irangate")) / "database/clients"
+    client = json.loads((clients / (name + ".json")).read_text())
+    if client.get("access_reconcile_pending") is not True:
+        return 1
+    denied = (client.get("wireguard_manual_disabled") is True
+              or client.get("admin_suspended") is True
+              or client.get("access_retirement_pending") is True)
+    try:
+        import psycopg2
+        db = psycopg2.connect(load_env()["IRANGATE_DB_DSN"], connect_timeout=3)
+    except (ImportError, OSError, KeyError) as exc:
+        print("CLIENT_ACCESS_DATABASE_UNAVAILABLE", type(exc).__name__)
+        if denied:
+            block_everywhere(name)
+        return 1
+    except psycopg2.Error as exc:
+        print("CLIENT_ACCESS_DATABASE_UNAVAILABLE", type(exc).__name__)
+        if denied:
+            block_everywhere(name)
+        return 1
+    try:
+        with db, db.cursor() as cur:
+            cur.execute("""
+                SELECT c.is_enabled, c.is_blocked, c.block_reason, COALESCE(t.total_bytes, 0), now(),
+                       CASE WHEN c.expire_at <= now() THEN 'expired'
+                            WHEN c.traffic_limit_bytes > 0 AND
+                                 COALESCE(t.total_bytes, 0) >= c.traffic_limit_bytes
+                            THEN 'traffic_limit' END
+                FROM clients c LEFT JOIN traffic_totals t USING (client_name)
+                WHERE c.client_name = %s
+                FOR UPDATE OF c
+            """, (name,))
+            row = cur.fetchone()
+            if row is None:
+                if denied:
+                    block_everywhere(name)
+                return 1
+            enabled, is_blocked, current_reason, used, now, quota_reason = row
+            # A request queued before deletion must never restore access.
+            if current_reason == "deleted":
+                return 1
+            if is_blocked and not current_reason:
+                current_reason = "unclassified_block"
+            reason = configured_access_reason(client, enabled, current_reason, quota_reason, used, now)
+            results = block_everywhere(name) if reason else unblock_everywhere(name)
+            acknowledged = access_acknowledged(results)
+            if reason or acknowledged:
+                cur.execute("""
+                    UPDATE clients SET is_blocked = %s, block_reason = %s, updated_at = now()
+                    WHERE client_name = %s
+                """, (bool(reason), reason, name))
+                cur.execute("""
+                    INSERT INTO quota_blocks (client_name, blocked, reason, details, updated_at)
+                    VALUES (%s, %s, %s, %s::jsonb, now())
+                    ON CONFLICT (client_name) DO UPDATE SET blocked=EXCLUDED.blocked,
+                        reason=EXCLUDED.reason, details=EXCLUDED.details, updated_at=now()
+                """, (name, bool(reason), reason, json.dumps({
+                    "block_results" if reason else "unblock_results": results,
+                })))
+            if not acknowledged:
+                return 1
+            return 10 if reason else 0
+    finally:
+        db.close()
+
 
 def backend_retry_targets(prior_results, nodes, action=None):
     """Pure plan: redo only failed backends; successful ones are untouched."""
@@ -829,6 +934,20 @@ def guard_quota_block(name, limit_bytes, expiry, reason, panel_clients, director
 
 def guard_enforcer_self_test():
     now = datetime.now(timezone.utc)
+    reason = configured_access_reason
+    assert reason({"wireguard_manual_disabled": True}, True, None, None, 0, now) == "manual"
+    assert reason({"admin_suspended": True}, True, "manual", None, 0, now) == "admin_suspended"
+    assert reason({}, False, "deleted", None, 0, now) == "deleted"
+    assert reason({"traffic_limit_bytes": 10}, True, "manual", None, 10, now) == "traffic_limit"
+    assert reason({}, True, "manual", "expired", 0, now) == "expired"
+    assert reason({"traffic_limit_bytes": 10}, True, "manual", None, 9, now) is None
+    assert reason({}, True, "external_hold", None, 0, now) == "external_hold"
+    assert reason({"wireguard_manual_disabled": True}, True, "", None, 0, now) == "manual"
+    acks = {"local": True, "wireguard": {"ok": True}, "ikev2": {"ok": True}, "nodes": []}
+    assert access_acknowledged(acks)
+    assert not access_acknowledged(dict(acks, nodes=[{"ok": True}, {"ok": False}]))
+    print("CLIENT_ACCESS_POLICY_AND_ACK_SELF_TEST=PASS")
+    now = datetime.now(timezone.utc)
     live = {"a": {"traffic_limit_bytes": 100, "expires_at": now.isoformat()}}
     calls = []
     lazy = LazyPanelClients(lambda: (calls.append(True), live)[1])
@@ -1029,10 +1148,19 @@ ap.add_argument("--apply", action="store_true")
 ap.add_argument("--guarded-apply", action="store_true")
 ap.add_argument("--guarded-dry-run", action="store_true")
 ap.add_argument("--self-test", action="store_true")
+ap.add_argument("--reconcile-client-access")
 args = ap.parse_args()
 if args.self_test:
     guard_enforcer_self_test()
     raise SystemExit(0)
+if args.reconcile_client_access:
+    if args.apply or args.guarded_apply or args.guarded_dry_run:
+        raise SystemExit("Choose only one mode")
+    try:
+        raise SystemExit(reconcile_client_access(args.reconcile_client_access))
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        print("CLIENT_ACCESS_RECONCILIATION_PENDING", type(exc).__name__)
+        raise SystemExit(1)
 import psycopg2  # production-only dependency; regression tests need no DB
 if int(bool(args.apply)) + int(bool(args.guarded_apply)) + int(bool(args.guarded_dry_run)) > 1:
     raise SystemExit("Choose only one mode")

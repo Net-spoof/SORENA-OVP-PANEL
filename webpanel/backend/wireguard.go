@@ -329,7 +329,7 @@ func masterWireGuardSettingsHandler(w http.ResponseWriter, r *http.Request) {
 // Serialize panel-side client and delegated-admin mutations with the
 // existing-account opt-in. Administrative CLI operations must still be
 // excluded while making panel edits.
-var clientWriteGate sync.Mutex
+var clientWriteGate sync.RWMutex
 
 func serializeClientWrites(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

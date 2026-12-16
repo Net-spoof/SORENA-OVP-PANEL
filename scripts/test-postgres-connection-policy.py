@@ -3,11 +3,15 @@
 
 import ast
 import itertools
+import json
 import os
+import re
 import secrets
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 import psycopg2
 from psycopg2 import sql
@@ -47,7 +51,65 @@ def selected_sessions(cur, limit, batch=100):
     return [(row[0], row[2]) for row in cur.fetchall()]
 
 
-schema = sql.Identifier("surena_connection_qa_" + secrets.token_hex(8))
+def test_access_reconciliation(connection, schema_name):
+    helpers = {"safe_int", "safe_date", "configured_access_reason", "access_acknowledged",
+               "reconcile_client_access"}
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helpers]
+    calls = []
+    failures = {"block": True, "unblock": True}
+
+    def report(action, name):
+        calls.append((action, name))
+        return {"local": True, "wireguard": {"ok": True}, "ikev2": {"ok": True},
+                "nodes": [{"node": "test-node", "ok": not failures[action]}]}
+
+    dsn = psycopg2.extensions.make_dsn(DSN, options="-c search_path=" + schema_name)
+    namespace = dict(Path=Path, os=os, re=re, json=json, datetime=datetime, timezone=timezone,
+                     load_env=lambda: {"IRANGATE_DB_DSN": dsn},
+                     block_everywhere=lambda name: report("block", name),
+                     unblock_everywhere=lambda name: report("unblock", name))
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "<client-access>", "exec"), namespace)
+    reconcile = namespace["reconcile_client_access"]
+
+    def policy_state():
+        with connection.cursor() as cur:
+            cur.execute("SELECT is_blocked, block_reason FROM clients WHERE client_name='qa'")
+            return cur.fetchone()
+
+    with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, IRANGATE_DATA_DIR=directory):
+        clients = Path(directory) / "database/clients"
+        clients.mkdir(parents=True)
+        account = clients / "qa.json"
+
+        def intent(disabled, **policy):
+            account.write_text(json.dumps({"wireguard_manual_disabled": disabled,
+                                          "access_reconcile_pending": True, **policy}))
+
+        intent(True)
+        assert reconcile("qa") == 1 and policy_state() == (True, "manual")
+        failures["block"] = False
+        assert reconcile("qa") == 10 and policy_state() == (True, "manual")
+        intent(False)
+        assert reconcile("qa") == 1 and policy_state() == (True, "manual")
+        failures["unblock"] = False
+        assert reconcile("qa") == 0 and policy_state() == (False, None)
+        intent(False, traffic_limit_bytes=1)
+        with connection.cursor() as cur:
+            cur.execute("INSERT INTO traffic_totals VALUES ('qa',1)")
+        connection.commit()
+        assert reconcile("qa") == 10 and policy_state() == (True, "traffic_limit")
+        assert calls == [("block", "qa"), ("block", "qa"), ("unblock", "qa"),
+                         ("unblock", "qa"), ("block", "qa")]
+        with connection.cursor() as cur:
+            cur.execute("UPDATE clients SET is_enabled=false, block_reason='deleted'")
+        connection.commit()
+        assert reconcile("qa") == 1 and policy_state() == (True, "deleted")
+        assert len(calls) == 5
+    print("CLIENT_ACCESS_POSTGRES_FAILED_ACK_RETRY_AND_RETIREMENT=PASS")
+
+
+schema_name = "surena_connection_qa_" + secrets.token_hex(8)
+schema = sql.Identifier(schema_name)
 with psycopg2.connect(DSN, connect_timeout=5) as admin:
     with admin.cursor() as cur:
         cur.execute("SELECT to_regclass('public.clients') IS NULL")
@@ -58,11 +120,14 @@ with psycopg2.connect(DSN, connect_timeout=5) as admin:
         cur.execute("""
             CREATE TABLE clients(client_name text PRIMARY KEY, is_enabled boolean,
                 is_blocked boolean, block_reason text, traffic_limit_bytes bigint,
-                expire_at timestamptz, max_connections integer);
+                expire_at timestamptz, max_connections integer, updated_at timestamptz);
             CREATE TABLE active_sessions(source_id text, client_name text,
                 session_fingerprint text, real_address text, virtual_ip text,
                 connected_since timestamptz, last_seen timestamptz);
-            INSERT INTO clients VALUES ('qa', true, false, NULL, 0, NULL, 1);
+            CREATE TABLE traffic_totals(client_name text PRIMARY KEY, total_bytes bigint);
+            CREATE TABLE quota_blocks(client_name text PRIMARY KEY, blocked boolean,
+                reason text, details jsonb, updated_at timestamptz);
+            INSERT INTO clients VALUES ('qa', true, false, NULL, 0, NULL, 1, now());
         """)
     admin.commit()
     try:
@@ -101,6 +166,7 @@ with psycopg2.connect(DSN, connect_timeout=5) as admin:
                     assert lock_account(other, "qa", max_conn=1)
                     assert not lock_account(other, "qa", max_conn=2)
             print("CONNECTION_POLICY_SQL_CONCURRENT_LOCK=PASS")
+        test_access_reconciliation(admin, schema_name)
     finally:
         admin.rollback()
         with admin.cursor() as cur:

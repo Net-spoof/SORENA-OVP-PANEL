@@ -32,7 +32,7 @@ func updateClientWithGlobalResetHandler(w http.ResponseWriter, r *http.Request) 
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	rec := httptest.NewRecorder()
-	updateClientHandler(rec, r)
+	updateClientHandler(rec, r, resetRequested)
 
 	code := rec.Code
 	if code == 0 {
@@ -74,6 +74,20 @@ func updateClientWithGlobalResetHandler(w http.ResponseWriter, r *http.Request) 
 				"global reset done for %s",
 				clientName,
 			)
+			var requested struct {
+				Active *bool `json:"active"`
+			}
+			if json.Unmarshal(body, &requested) == nil && requested.Active != nil && *requested.Active {
+				rec = httptest.NewRecorder()
+				if err := ActivateClient(clientName); err != nil {
+					sendClientAccessError(rec, err)
+				} else if data, err := readDelegatedClientData(clientName); err != nil {
+					sendClientAccessError(rec, err)
+				} else {
+					sendSuccess(rec, "Client updated successfully", data)
+				}
+				code = rec.Code
+			}
 		}
 
 		// updateClientHandler invalidates before the PostgreSQL reset. A GET

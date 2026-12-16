@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -90,35 +89,6 @@ func validNodeACLClientName(
 	return true
 }
 
-func killLocalNodeClient(
-	name string,
-) {
-	if err :=
-		killOpenVPNClientEverywhere(
-			name,
-		); err == nil {
-
-		return
-	}
-
-	// Legacy fallback.
-	cmd := exec.Command(
-		"nc",
-		"-w",
-		"2",
-		"127.0.0.1",
-		"7505",
-	)
-
-	cmd.Stdin = strings.NewReader(
-		"kill " +
-			name +
-			"\nquit\n",
-	)
-
-	_ = cmd.Run()
-}
-
 func setLocalNodeAccess(
 	name string,
 	allowed bool,
@@ -160,9 +130,7 @@ func setLocalNodeAccess(
 		return err
 	}
 
-	killLocalNodeClient(name)
-
-	return nil
+	return killOpenVPNClientEverywhere(name)
 }
 
 func nodeControlEndpoint(

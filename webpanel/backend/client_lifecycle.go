@@ -138,71 +138,11 @@ func RevokeClientCertificate(clientName string, reason string) error {
 }
 
 func DeactivateClient(clientName string) error {
-	dataDir := os.Getenv("IRANGATE_DATA_DIR")
-	if dataDir == "" {
-		dataDir = "/opt/irangate"
-	}
-
-	clientPath := filepath.Join(dataDir, "database", "clients", clientName+".json")
-
-	data, err := os.ReadFile(clientPath)
-	if err != nil {
-		return fmt.Errorf("failed to read client data: %v", err)
-	}
-
-	var clientData map[string]interface{}
-	if err := json.Unmarshal(data, &clientData); err != nil {
-		return fmt.Errorf("failed to parse client data: %v", err)
-	}
-
-	clientData["wireguard_manual_disabled"] = true
-	clientData["active"] = false
-	clientData["status"] = "Inactive"
-
-	newData, err := json.MarshalIndent(clientData, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal client data: %v", err)
-	}
-
-	if err := os.WriteFile(clientPath, newData, 0644); err != nil {
-		return fmt.Errorf("failed to save client data: %v", err)
-	}
-
-	return nil
+	return setManualClientAccess(clientName, false)
 }
 
 func ActivateClient(clientName string) error {
-	dataDir := os.Getenv("IRANGATE_DATA_DIR")
-	if dataDir == "" {
-		dataDir = "/opt/irangate"
-	}
-
-	clientPath := filepath.Join(dataDir, "database", "clients", clientName+".json")
-
-	data, err := os.ReadFile(clientPath)
-	if err != nil {
-		return fmt.Errorf("failed to read client data: %v", err)
-	}
-
-	var clientData map[string]interface{}
-	if err := json.Unmarshal(data, &clientData); err != nil {
-		return fmt.Errorf("failed to parse client data: %v", err)
-	}
-
-	clientData["wireguard_manual_disabled"] = false
-	clientData["active"] = true
-	clientData["status"] = "Active"
-
-	newData, err := json.MarshalIndent(clientData, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal client data: %v", err)
-	}
-
-	if err := os.WriteFile(clientPath, newData, 0644); err != nil {
-		return fmt.Errorf("failed to save client data: %v", err)
-	}
-
-	return nil
+	return setManualClientAccess(clientName, true)
 }
 
 type localOpenVPNSession struct {
@@ -898,7 +838,7 @@ func syncBlockedIKEv2Clients(blockedNames []string) {
 		status := strings.TrimSpace(parts[3])
 
 		if name != "" && strings.EqualFold(status, "active") {
-			active[strings.ToLower(name)] = true
+			active[name] = true
 		}
 	}
 
@@ -909,11 +849,17 @@ func syncBlockedIKEv2Clients(blockedNames []string) {
 
 	for _, blockedName := range blockedNames {
 		blockedName = strings.TrimSpace(blockedName)
-		if blockedName == "" || !active[strings.ToLower(blockedName)] {
+		if blockedName == "" || !active[blockedName] {
 			continue
 		}
 
+		clientWriteGate.RLock()
+		if _, err := os.Stat(filepath.Join("/etc/openvpn/blocked-clients", blockedName)); err != nil {
+			clientWriteGate.RUnlock()
+			continue
+		}
 		out, err := ikev2Run("block", blockedName)
+		clientWriteGate.RUnlock()
 		if err != nil {
 			log.Printf(
 				"IKEv2 blocked-client sync failed for %s: %v (%s)",
@@ -1026,6 +972,8 @@ func StartBlockedClientRemoteSync(
 					}()
 
 					// The initial directory listing may be stale after a renewal.
+					clientWriteGate.RLock()
+					defer clientWriteGate.RUnlock()
 					if _, err := os.Stat(filepath.Join("/etc/openvpn/blocked-clients", name)); err != nil {
 						return
 					}
@@ -1113,6 +1061,11 @@ func CheckExpiredClients() error {
 			data,
 			&clientData,
 		) != nil {
+			continue
+		}
+
+		if clientData[clientAccessPendingKey] == true {
+			queueClientAccessRetry(strings.TrimSuffix(entry.Name(), ".json"))
 			continue
 		}
 

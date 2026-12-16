@@ -22,3 +22,10 @@ Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-
 - Panel edits coalesce metadata synchronization and request a shared enforcement cycle after the sync succeeds. Traffic reset completes before that request. A stopped enforcer timer retains its stop state.
 - The PostgreSQL fixture exercised all nine older/newer protocol pairings, limits 1, 2, 3, 5, 6 and 8, sorted multi-node sessions, stale-node exclusion, tie-breaking, blocked-account exclusion and two simultaneous transactions competing for the account lock.
 - Local Go suite, Python enforcer self-test, and PostgreSQL selection tests passed. The nine scenarios verify database selection. Actual session eviction across all nine live pairs remains **NOT TESTED**.
+
+## Stage 2 — manual access and retirement
+
+- Manual deactivation preserves OpenVPN profiles and credentials. Its durable intent asks the common enforcer to confirm the OpenVPN, WireGuard, IKEv2 and remote-node actions. The panel reports a pending result after a missing acknowledgement and retries the stored intent from its existing client scan.
+- Manual activation still checks expiry, traffic, suspension and retirement under the PostgreSQL account lock. A traffic reset is committed before combined activation. A failed runtime unblock leaves the account blocked in PostgreSQL.
+- Deletion records a deny intent before runtime actions and requires confirmation of local OpenVPN disconnect and IKEv2 credential deletion. WireGuard final-counter checkpoint precedes credential removal. An interrupted deletion cannot be reactivated through the panel.
+- Go, the enforcer self-test and a disposable PostgreSQL fixture exercised persisted block state, failed acknowledgements, retry, quota precedence and deletion fencing. Master and remote enforcement across all three live protocols remains **NOT TESTED** for this stage.

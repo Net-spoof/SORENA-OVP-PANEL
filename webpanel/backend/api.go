@@ -1048,12 +1048,31 @@ func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Canonical client inventory unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if client, err := readDelegatedClientData(name); err == nil {
+		client[clientRetirementPendingKey] = true
+		setManualAccessIntent(client, false)
+		if err := writeDelegatedClientData(name, client); err != nil {
+			sendClientAccessError(w, err)
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		sendClientAccessError(w, err)
+		return
+	}
 	if err := syncClientNodeACL(name, nil); err != nil {
 		sendError(w, "Deletion paused: unable to deny access on every node; retry when nodes are reachable", http.StatusServiceUnavailable)
 		return
 	}
 	if err := prepareWireGuardClientDelete(name); err != nil {
 		sendError(w, "WireGuard cleanup failed; client not deleted", http.StatusInternalServerError)
+		return
+	}
+	if _, err := runMasterWireGuardOptional("delete", name); err != nil {
+		sendError(w, "WireGuard credential deletion pending", http.StatusServiceUnavailable)
+		return
+	}
+	if err := deleteIKEv2Access(name); err != nil {
+		sendError(w, "IKEv2 credential deletion or session termination pending", http.StatusServiceUnavailable)
 		return
 	}
 	clientPath := filepath.Join(DataBaseDir, "database", "clients", name+".json")
@@ -1064,25 +1083,6 @@ func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
 			sendError(w, "Failed to remove client: "+string(output), http.StatusInternalServerError)
 			return
 		}
-	}
-
-	if _, err := runMasterWireGuardOptional("delete", name); err != nil {
-		log.Printf("WireGuard credential cleanup failed for %s; peer remains detached", name)
-	}
-	if output, err := exec.Command("/usr/local/sbin/irangate-ikev2", "del", name).CombinedOutput(); err != nil {
-		log.Printf("IKEv2 delete failed for %s: %v output=%s", name, err, string(output))
-	}
-
-	if err :=
-		killOpenVPNClientEverywhere(
-			name,
-		); err != nil {
-
-		log.Printf(
-			"deleted client local session cleanup failed for %s: %v",
-			name,
-			err,
-		)
 	}
 
 	invalidateClientsCache()
@@ -1293,70 +1293,6 @@ func resetClientTrafficDisplay(
 	return nil
 }
 
-func adsFinalInt64(v interface{}) int64 {
-	switch t := v.(type) {
-	case int:
-		return int64(t)
-	case int64:
-		return t
-	case int32:
-		return int64(t)
-	case float64:
-		return int64(t)
-	case float32:
-		return int64(t)
-	case json.Number:
-		n, _ := t.Int64()
-		return n
-	case string:
-		n, _ := strconv.ParseInt(t, 10, 64)
-		return n
-	default:
-		return 0
-	}
-}
-
-func adsFinalExpiresInFuture(clientData map[string]interface{}) bool {
-	expiresRaw, ok := clientData["expires_at"]
-	if !ok {
-		return true
-	}
-
-	expiresStr := fmt.Sprintf("%v", expiresRaw)
-	if expiresStr == "" || expiresStr == "<nil>" {
-		return true
-	}
-
-	t, err := time.Parse(time.RFC3339, expiresStr)
-	if err != nil {
-		return true
-	}
-
-	return time.Now().UTC().Before(t)
-}
-
-func adsFinalReactivateAfterEdit(clientData map[string]interface{}, requestedActive *bool) {
-	if requestedActive == nil || !*requestedActive {
-		return
-	}
-
-	limit := adsFinalInt64(clientData["traffic_limit_bytes"])
-	used := adsFinalInt64(clientData["traffic_used_bytes"])
-
-	if used <= 0 {
-		used = adsFinalInt64(clientData["upload"]) + adsFinalInt64(clientData["download"])
-	}
-	if used <= 0 {
-		used = adsFinalInt64(clientData["bytes_sent"]) + adsFinalInt64(clientData["bytes_received"])
-	}
-
-	if (limit <= 0 || used < limit) && adsFinalExpiresInFuture(clientData) {
-		clientData["active"] = true
-		clientData["status"] = "active"
-		delete(clientData, "traffic_exceeded_at")
-	}
-}
-
 // sameClientSelection compares already-normalized, de-duplicated client
 // location IDs without treating order changes as access changes.
 func sameClientSelection(existing, requested []string) bool {
@@ -1375,11 +1311,11 @@ func sameClientSelection(existing, requested []string) bool {
 	return true
 }
 
-func updateClientHandler(w http.ResponseWriter, r *http.Request) {
+func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested bool) {
 	vars := mux.Vars(r)
 	name := strings.TrimSpace(vars["name"])
-	if name == "" {
-		sendError(w, "Client name is required", http.StatusBadRequest)
+	if !validClientAccessName(name) {
+		sendError(w, "Invalid client name", http.StatusBadRequest)
 		return
 	}
 
@@ -1571,30 +1507,18 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if req.Active != nil {
-		clientData["wireguard_manual_disabled"] = !*req.Active
-		clientData["active"] = *req.Active
-		if *req.Active {
-			clientData["status"] = "active"
-			if req.ResetTraffic {
-				delete(clientData, "traffic_exceeded_at")
-			}
-		} else {
-			clientData["status"] = "inactive"
-		}
+	applyAccess := req.Active != nil && (!*req.Active || !resetRequested)
+	if req.Active != nil && *req.Active && clientData[clientRetirementPendingKey] == true {
+		sendClientAccessError(w, errClientAccessBlocked)
+		return
 	}
-
-	adsFinalReactivateAfterEdit(clientData, req.Active)
+	if applyAccess {
+		setManualAccessIntent(clientData, *req.Active)
+	}
 
 	clientData["last_update"] = time.Now().UTC().Format(time.RFC3339)
 
-	out, err := json.MarshalIndent(clientData, "", "  ")
-	if err != nil {
-		sendError(w, "Failed to encode client data", http.StatusInternalServerError)
-		return
-	}
-
-	if err := os.WriteFile(clientPath, out, 0644); err != nil {
+	if err := writeQuotaJSONAtomic(clientPath, clientData, 0644); err != nil {
 		sendError(w, "Failed to save client data", http.StatusInternalServerError)
 		return
 	}
@@ -1657,10 +1581,17 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request) {
 	// IRANGATE_PORT_LOCATION_CLIENT_RUNTIME_STAGE5C
 	invalidateClientsCache()
 
-	if !req.ResetTraffic {
+	if !resetRequested {
 		requestClientPolicySync()
 	}
+	if applyAccess {
+		if err := reconcileClientAccess(name, clientData); err != nil {
+			sendClientAccessError(w, err)
+			return
+		}
+	}
 
+	delete(clientData, clientAccessPendingKey)
 	sendSuccess(w, "Client updated successfully", clientData)
 }
 
@@ -1669,7 +1600,7 @@ func activateClientHandler(w http.ResponseWriter, r *http.Request) {
 	name := vars["name"]
 
 	if err := ActivateClient(name); err != nil {
-		sendError(w, fmt.Sprintf("Failed to activate client: %v", err), http.StatusInternalServerError)
+		sendClientAccessError(w, err)
 		return
 	}
 
@@ -1681,12 +1612,8 @@ func deactivateClientHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	name := vars["name"]
 
-	if err := RevokeClientCertificate(name, "manual_deactivation"); err != nil {
-		log.Printf("Warning: Failed to revoke certificate for %s: %v", name, err)
-	}
-
 	if err := DeactivateClient(name); err != nil {
-		sendError(w, fmt.Sprintf("Failed to deactivate client: %v", err), http.StatusInternalServerError)
+		sendClientAccessError(w, err)
 		return
 	}
 
@@ -4689,6 +4616,7 @@ func main() {
 	}()
 	// Legacy destructive data-limit scanner disabled.
 	go runClientPolicySync()
+	go runClientAccessRetries()
 	go StartClientLifecycleMonitor(20)
 	go StartBlockedClientRemoteSync(60)
 	go StartDelegatedAdminMonitor(15)
