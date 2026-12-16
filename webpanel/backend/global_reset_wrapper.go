@@ -400,34 +400,9 @@ func unblockLocalClient(name string) {
 }
 
 func killLocalOpenVPNClient(name string) {
-	if err :=
-		killOpenVPNClientEverywhere(
-			name,
-		); err == nil {
-
-		return
+	if err := killOpenVPNClientEverywhere(name); err != nil {
+		log.Printf("local OpenVPN disconnect incomplete for %s: %v", name, err)
 	}
-
-	// Fallback for installations that only have
-	// the original management endpoint.
-	conn, err := net.DialTimeout(
-		"tcp",
-		"127.0.0.1:7505",
-		2*time.Second,
-	)
-	if err != nil {
-		return
-	}
-
-	defer conn.Close()
-
-	_, _ = conn.Write(
-		[]byte(
-			"kill " +
-				name +
-				"\nquit\n",
-		),
-	)
 }
 
 type resetNode struct {
@@ -493,7 +468,11 @@ func callResetNode(node resetNode, path string, name string) bool {
 		return false
 	}
 	req.Header.Set("Authorization", "Bearer "+node.Token)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
+		Transport: transport,
 		Timeout: 4 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
