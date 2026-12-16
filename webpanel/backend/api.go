@@ -1293,17 +1293,6 @@ func resetClientTrafficDisplay(
 	return nil
 }
 
-func enforceClientAfterEdit(name string, resetTraffic bool) {
-	if resetTraffic {
-		// PostgreSQL reset checkpoints all protocols without killing sessions.
-		return
-	}
-
-	go func() {
-		_ = exec.Command("/usr/local/bin/irangate-connection-guard", "--once", name).Run()
-	}()
-}
-
 func adsFinalInt64(v interface{}) int64 {
 	switch t := v.(type) {
 	case int:
@@ -1668,22 +1657,9 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request) {
 	// IRANGATE_PORT_LOCATION_CLIENT_RUNTIME_STAGE5C
 	invalidateClientsCache()
 
-	go func() {
-		if err := exec.Command(
-			"systemctl",
-			"start",
-			"irangate-pg-sync-clients.service",
-		).Run(); err != nil {
-
-			log.Printf(
-				"client node PostgreSQL sync trigger failed for %s: %v",
-				name,
-				err,
-			)
-		}
-	}()
-
-	enforceClientAfterEdit(name, req.ResetTraffic)
+	if !req.ResetTraffic {
+		requestClientPolicySync()
+	}
 
 	sendSuccess(w, "Client updated successfully", clientData)
 }
@@ -4712,6 +4688,7 @@ func main() {
 		parser.StartTrafficCollection(collectionInterval)
 	}()
 	// Legacy destructive data-limit scanner disabled.
+	go runClientPolicySync()
 	go StartClientLifecycleMonitor(20)
 	go StartBlockedClientRemoteSync(60)
 	go StartDelegatedAdminMonitor(15)

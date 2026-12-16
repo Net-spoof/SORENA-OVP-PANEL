@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -18,6 +19,37 @@ import (
 )
 
 var lifecycleMutex sync.Mutex
+
+var clientPolicySyncRequests = make(chan struct{}, 1)
+
+func requestClientPolicySync() {
+	select {
+	case clientPolicySyncRequests <- struct{}{}:
+	default:
+	}
+}
+
+func postgresClientPolicyConfigured() bool {
+	_, err := os.Stat("/etc/irangate-db.env")
+	return !os.IsNotExist(err)
+}
+
+func runClientPolicySync() {
+	for range clientPolicySyncRequests {
+		if !postgresClientPolicyConfigured() {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-sync-clients.service").Run(); err != nil {
+			log.Printf("PostgreSQL client policy sync pending: %v", err)
+		} else if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "irangate-pg-enforcer.timer").Run() == nil {
+			if err := exec.CommandContext(ctx, "systemctl", "start", "--no-block", "irangate-pg-enforcer.service").Run(); err != nil {
+				log.Printf("PostgreSQL client enforcement trigger pending: %v", err)
+			}
+		}
+		cancel()
+	}
+}
 
 type RevocationLog struct {
 	ClientName string    `json:"client_name"`
@@ -695,6 +727,11 @@ func connectionLimitExcessSessions(
 }
 
 func CheckConnectionLimits() error {
+	// PostgreSQL owns the shared session inventory when accounting is configured.
+	if postgresClientPolicyConfigured() {
+		return nil
+	}
+
 	sessions, err := fastEnforceLoadLocalSessions()
 	if err != nil {
 		return fmt.Errorf(

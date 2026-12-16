@@ -31,6 +31,7 @@ on:
       - 'webpanel/frontend/js/api.js'
       - 'webpanel/backend/client_lifecycle.go'
       - 'scripts/test-pg-accounting-scale.py'
+      - 'scripts/test-postgres-connection-policy.py'
       - 'scripts/test-openvpn-final-accounting.py'
       - 'scripts/test-wireguard-backup-roundtrip.py'
       - 'scripts/enable-openvpn-final-accounting.py'
@@ -108,6 +109,7 @@ on:
       - 'webpanel/frontend/js/api.js'
       - 'webpanel/backend/client_lifecycle.go'
       - 'scripts/test-pg-accounting-scale.py'
+      - 'scripts/test-postgres-connection-policy.py'
       - 'scripts/test-openvpn-final-accounting.py'
       - 'scripts/test-wireguard-backup-roundtrip.py'
       - 'scripts/enable-openvpn-final-accounting.py'
@@ -276,7 +278,9 @@ jobs:
           SURENA_SCALE_USERS: '10000'
           SURENA_SOAK_CYCLES: '6'
           SURENA_BACKUP_ROUNDTRIP: '1'
-        run: python3 -u scripts/test-pg-accounting-scale.py
+        run: |
+          python3 -u scripts/test-postgres-connection-policy.py
+          python3 -u scripts/test-pg-accounting-scale.py
 
   hosted-real-vpn-runtime:
     runs-on: ubuntu-24.04

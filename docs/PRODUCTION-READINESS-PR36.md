@@ -1,0 +1,24 @@
+# PR 36 production readiness
+
+Release status **NO-GO**. Candidate work starts at `cbf14ea` on `fix/production-readiness-20261216`.
+
+## Baseline evidence
+
+- The IKEv2 regression script syntax and Node HTTP transport panic were fixed in `6414c2b` and `cbf14ea`. The PR checks passed on that head.
+- The existing isolated PostgreSQL 16 rehearsal passed with 10,000 accounts, 20,000 node sessions, six accounting cycles and full and compact restore. The hosted OpenVPN and WireGuard runtime job passed.
+- The Cloud strongSwan lab verified credential deletion, removal of an established IKE SA and denial of reauthentication. IKEv2 data traffic was **NOT TESTED**. The kernel rejected installation of the IPsec CHILD_SA.
+- Physical master and remote node traffic, full backup continuity, full upgrade and rollback, and the reported 10 MB overshoot remain release gates. The earlier observed 13,766,612 bytes is historical evidence.
+
+## Findings in the baseline
+
+- Manual deactivation revoked the OpenVPN certificate. Manual activation only edited client metadata, so it could neither restore the same profile nor confirm runtime access on all backends.
+- The panel launched a local-only connection worker alongside the shared PostgreSQL worker. The workers used different session inventories. An edit also launched a connection guard executable that the repository did not install.
+- The IKEv2 collector skipped simultaneous CHILD_SAs during rekey, and a session that lived entirely between snapshots never reached accounting.
+- The repository already has a narrow systemd logrotate exception for the OpenVPN logs, a UUID-aware restore path, an EasyRSA compatibility helper and a WireGuard accounting-suspension recovery path. These need candidate-specific verification.
+
+## Stage 1 — shared connection decisions
+
+- PostgreSQL-backed deployments now have one connection-limit worker. The panel retains the local worker for legacy deployments without PostgreSQL accounting.
+- Panel edits coalesce metadata synchronization and request a shared enforcement cycle after the sync succeeds. Traffic reset completes before that request. A stopped enforcer timer retains its stop state.
+- The PostgreSQL fixture exercised all nine older/newer protocol pairings, limits 1, 2, 3, 5, 6 and 8, sorted multi-node sessions, stale-node exclusion, tie-breaking, blocked-account exclusion and two simultaneous transactions competing for the account lock.
+- Local Go suite, Python enforcer self-test, and PostgreSQL selection tests passed. The nine scenarios verify database selection. Actual session eviction across all nine live pairs remains **NOT TESTED**.

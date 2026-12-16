@@ -420,7 +420,7 @@ OLDEST_EXCESS_SESSIONS_SQL = """
     SELECT source_id,client_name,session_fingerprint,real_address,virtual_ip,connected_since,last_seen
     FROM (
         SELECT s.*, row_number() OVER (
-            ORDER BY s.connected_since ASC NULLS FIRST,s.source_id,s.session_fingerprint
+            ORDER BY s.connected_since ASC NULLS FIRST,s.last_seen,s.source_id,s.session_fingerprint
         ) AS age_rank, count(*) OVER () AS live_count
         FROM active_sessions s JOIN clients c USING(client_name)
         WHERE s.client_name=%s AND s.last_seen>now()-interval '45 seconds'
@@ -1382,7 +1382,7 @@ with conn.cursor() as cur:
           AND s.last_seen > now()-interval '45 seconds'
         GROUP BY c.client_name, c.max_connections
         HAVING count(s.*) > c.max_connections
-        ORDER BY active_connections DESC
+        ORDER BY active_connections DESC, c.client_name
     """)
 
     conn_rows = cur.fetchall()
@@ -1392,7 +1392,7 @@ with conn.cursor() as cur:
 
     for name, max_conn, active_conn, sessions in conn_rows:
         extra = int(active_conn) - int(max_conn)
-        print(f"WOULD_KILL_OLD_SESSIONS name={name} active={active_conn} limit={max_conn} extra={extra} sessions={sessions}")
+        print(f"WOULD_KILL_OLD_SESSIONS name={name} active={active_conn} limit={max_conn} extra={extra}")
 
         if guarded:
             if applied_connection_actions >= max_guarded_actions:
