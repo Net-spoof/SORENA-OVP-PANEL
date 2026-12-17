@@ -16,7 +16,7 @@ TIMER="irangate-pg-usage-tick.timer"
 NAMES=("irangate-pg-usage-tick.py","irangate-node-usage-sync.py",
        "irangate-backup-v2-export.py","irangate-backup-v2-import.py","irangate-node-migrate-restore")
 os.umask(0o077)
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 lab=Path("/etc/surena-isolated-test")
 assert stat.S_ISREG(lab.lstat().st_mode) and lab.stat().st_uid==0 and stat.S_IMODE(lab.stat().st_mode)==0o600
 machine=Path("/etc/machine-id").read_text().strip()
@@ -61,7 +61,7 @@ def transport_check():
     matches=[n for n in nodes if n["id"]=="sweden-qa"]
     assert len(matches)==1
     n=matches[0]
-    assert n["agent_url"]=="http://127.0.0.1:8091" and n["public_ip"]=="13.61.148.112" and n["token"] and n["enabled"] and not n["is_local"]
+    assert n["agent_url"]=="http://127.0.0.1:8091" and n["public_ip"]==Path("/etc/surena-lab-node-ip").read_text().strip() and n["token"] and n["enabled"] and not n["is_local"]
     req=urllib.request.Request("http://127.0.0.1:5024/accounting/main-lab-receipt?event_id="+os.urandom(16).hex(),
         headers={"Authorization":"Bearer "+n["token"]})
     try:

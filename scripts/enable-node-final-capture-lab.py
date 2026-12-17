@@ -18,7 +18,11 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--apply",action="store_true")
     args=parser.parse_args()
-    assert os.geteuid()==0 and os.uname().nodename=="ip-172-31-18-89"
+    client_marker = Path("/etc/surena-isolated-client")
+    assert client_marker.is_file() and not client_marker.is_symlink()
+    assert client_marker.stat().st_uid == 0 and client_marker.stat().st_mode & 0o777 == 0o600
+    assert client_marker.read_bytes() == Path("/etc/machine-id").read_bytes()
+    assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
     assert "172.31.18.89/" in run("ip","-4","addr","show","dev","ens5",capture_output=True).stdout
     assert not Path("/etc/irangate-db.env").exists() and not Path("/etc/surena-isolated-test").exists()
     assert Path("/etc/irangate-node-agent.env").is_file()

@@ -5,7 +5,7 @@ This script must not be used to charge a retired test account.
 import importlib.util,json,os,re,sys,urllib.request
 from pathlib import Path
 import psycopg2
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
 assert Path("/opt/surena-releases/CURRENT").read_text().strip()=="cb28a45d83355ab2695eec942a2f67b2b0120c80"
 name=sys.argv[1]
@@ -19,7 +19,7 @@ nodes=json.loads(Path("/opt/irangate/webpanel/nodes.json").read_text())["nodes"]
 selected=[n for n in nodes if n["id"]=="sweden-qa"]
 assert len(selected)==1
 node=selected[0]
-assert node["agent_url"]=="http://127.0.0.1:8091" and node["public_ip"]=="13.61.148.112" and node["token"]
+assert node["agent_url"]=="http://127.0.0.1:8091" and node["public_ip"]==Path("/etc/surena-lab-node-ip").read_text().strip() and node["token"]
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def fetch():
     req=urllib.request.Request("http://127.0.0.1:5024/accounting/finals?limit=128",

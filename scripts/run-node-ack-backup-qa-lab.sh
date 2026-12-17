@@ -2,7 +2,8 @@
 # Combined actual lab ACK and isolated backup roundtrip. No production restore.
 set -Eeuo pipefail
 umask 077
-[[ "$(hostname)" == jsjss ]]
+[[ -f /etc/surena-lab-hostname && ! -L /etc/surena-lab-hostname && "$(stat -c '%u:%a' /etc/surena-lab-hostname)" == 0:600 ]]
+[[ "$(hostname)" == "$(cat /etc/surena-lab-hostname)" ]]
 [[ "$(id -u)" == 0 ]]
 [[ -f /etc/surena-isolated-test && ! -L /etc/surena-isolated-test ]]
 cmp -s /etc/surena-isolated-test /etc/machine-id

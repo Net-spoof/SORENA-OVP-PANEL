@@ -18,11 +18,11 @@ import subprocess
 import tempfile
 import time
 
-NODE="13.61.148.112"
+NODE=str(ipaddress.IPv4Address(Path("/etc/surena-lab-node-ip").read_text().strip()))
 RELEASE="cb28a45d83355ab2695eec942a2f67b2b0120c80"
 TARGET="1.1.1.1"
 assert os.geteuid()==0
-assert os.uname().nodename=="jsjss", "Wrong master lab"
+assert os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip(), "Wrong master lab"
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
 os.umask(0o077)
 
@@ -40,7 +40,7 @@ def safe_error(kind,exc,tb):
           " sqlstate="+str(getattr(exc,"pgcode",None)),file=sys.stderr)
 sys.excepthook=safe_error
 action,name,rev=sys.argv[1:]
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 marker=Path("/etc/surena-isolated-test")
 assert not marker.is_symlink() and marker.stat().st_uid==0
 assert marker.read_bytes()==Path("/etc/machine-id").read_bytes()
@@ -89,7 +89,7 @@ if action=="preflight":
     matches=[n for n in nodes if n["id"]=="sweden-qa"]
     assert len(matches)==1
     n=matches[0]
-    assert n["enabled"] and not n["is_local"] and n["public_ip"]=="13.61.148.112"
+    assert n["enabled"] and not n["is_local"] and n["public_ip"]==Path("/etc/surena-lab-node-ip").read_text().strip()
     assert n["agent_url"]=="http://127.0.0.1:8091" and n["token"]
     for url in ("http://127.0.0.1:8091/status","http://127.0.0.1:5024/health"):
         req=urllib.request.Request(url,headers={"Authorization":"Bearer "+n["token"]})

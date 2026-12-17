@@ -50,9 +50,14 @@ CREDENTIAL_LOCK_HELD=0
 log() { printf '[SURENA UPGRADE] %s\n' "$*"; }
 die() { log "STOP: $*" >&2; exit 1; }
 [[ "$EUID" -eq 0 ]] || die "Must run as root"
+isolated_lab_hostname_matches() {
+    local hostname_file=/etc/surena-lab-hostname
+    [[ -f "$hostname_file" && ! -L "$hostname_file" && "$(stat -c '%u:%a' "$hostname_file")" == 0:600 &&
+       "$(cat "$hostname_file")" == "$(hostname)" ]]
+}
 UUID_ACTIVE=0
 if [[ -e /etc/surena-node-uuid-persistent-lab.json || -L /etc/surena-node-uuid-persistent-lab.json ]]; then
-    [[ "$(hostname)" == jsjss && -f /etc/surena-isolated-test && ! -L /etc/surena-isolated-test && "$(stat -c '%u:%a' /etc/surena-isolated-test)" == 0:600 ]] &&
+    isolated_lab_hostname_matches && [[ -f /etc/surena-isolated-test && ! -L /etc/surena-isolated-test && "$(stat -c '%u:%a' /etc/surena-isolated-test)" == 0:600 ]] &&
         cmp -s /etc/surena-isolated-test /etc/machine-id || die "Persistent UUID upgrade is isolated-lab only"
     UUID_ACTIVE=1
 fi
@@ -398,8 +403,8 @@ fi
 # fault flag on any other modern server must stop before making changes.
 if (( ! LEGACY )) && [[ "${SURENA_STAGING_FAIL_AFTER_CODE:-0}" == 1 ]]; then
     marker=/etc/surena-isolated-test
-    [[ "$MODE" == --apply && "${SURENA_STAGING_ROLLBACK_REHEARSAL:-0}" == 1 && "$(hostname)" == jsjss && -z "$PANEL_DOMAIN" && "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || die "Modern rollback fault injection requires explicit isolated local lab apply"
-    [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u:%a' "$marker")" == 0:600 ]] && cmp -s "$marker" /etc/machine-id || die "Modern rollback fault injection requires machine-bound root-owned lab marker"
+    [[ "$MODE" == --apply && "${SURENA_STAGING_ROLLBACK_REHEARSAL:-0}" == 1 && -z "$PANEL_DOMAIN" && "${SURENA_CONFIRM_LOCAL_ONLY:-}" == 1 ]] || die "Modern rollback fault injection requires explicit isolated local lab apply"
+    isolated_lab_hostname_matches && [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u:%a' "$marker")" == 0:600 ]] && cmp -s "$marker" /etc/machine-id || die "Modern rollback fault injection requires machine-bound root-owned lab marker"
     STAGING_FAULT=1
 fi
 run_wg_probe preflight || die "WireGuard runtime or configured/required external probe failed; inspect the preceding health result"

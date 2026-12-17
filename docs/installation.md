@@ -1,112 +1,55 @@
-# SURENA — Installation / نصب سورنا
+# SURENA online installation · نصب آنلاین سورنا
 
-<p align="center"><img src="../webpanel/frontend/logo/surena.webp" width="104" alt="SURENA"></p>
+[فارسی](#فارسی) · [English](#english) · [نصب آفلاین / Offline](OFFLINE-RELEASE.md) · [Existing servers](EXISTING-SERVER-OPERATIONS.md)
 
-<div dir="rtl" align="right">
+## فارسی
 
-## فارسی — نصب آنلاین
+### پیش‌نیازها
 
-روش مستقیم برای نصب **پنل مرکزی (Master)** روی VPS تازه Ubuntu 22.04/24.04 amd64:
-
-<div dir="ltr" align="left">
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git ca-certificates
-git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
-cd SORENA-OVP-PANEL
-sudo bash install.sh
-```
-
-</div>
-
-نصاب IP/دامنه، پورت OpenVPN، پورت پنل (8080 پیش‌فرض)، پورت سابسکریپشن (8090 پیش‌فرض) و اطلاعات ادمین را می‌پرسد. **رمز قوی و غیرپیش‌فرض انتخاب کنید.** این روش برای نصب تازه است، نه ارتقای مستر فعال.
-
-نصب **Node** روی سرور جداگانه:
-
-<div dir="ltr" align="left">
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git ca-certificates
-git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
-cd SORENA-OVP-PANEL
-sudo bash node/install-node.sh
-```
-
-</div>
-
-پس از نصب نود، `sudo Serena-node` را برای مدیریت اجرا کنید. Agent URL و توکن ایجادشده را در **Master → Nodes → Add Node** وارد کنید. فقط IP مستر باید به Agent و Control دسترسی داشته باشد.
+- برای مستر و هر نود یک سرور تازهٔ جدا با Ubuntu 22.04 یا 24.04 روی AMD64، دسترسی `sudo`، `systemd`، دستگاه `/dev/net/tun` و اینترنت فراهم کنید.
+- برای مستر، رکورد DNS یک دامنه مانند `panel.example.com` را به IP عمومی خودتان متصل کنید. برای صدور گواهی و دسترسی HTTPS پورت‌های TCP 80 و 443 را طبق تنظیمات نصب باز کنید.
+- پورت انتخابی OpenVPN، پورت UDP انتخابی WireGuard و UDP 500/4500 برای IKEv2 را بر اساس سرویس فعال در فایروال سرور و ارائه‌دهنده باز کنید. پورت داخلی API وب مستر روی loopback است.
 
 <a id="readiness-fresh-install"></a>
 
-### نصب تازهٔ نسخهٔ کاندید PR #36
+### دریافت نسخهٔ دقیق
 
-برای نصب یک نسخهٔ یکسان روی Master و Node، شناسهٔ کامل همان کامیت را مشخص کنید. این فرمان‌ها روی دو سرور تازه و جداگانه اجرا می‌شوند. روی هر دو سرور ابتدا Git و گواهی‌های CA را نصب کنید.
-
-<div dir="ltr" align="left">
+از [Releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) یک نسخهٔ `readiness-*` را انتخاب کنید و مقدار کامل ۴۰ کاراکتری `Source commit` را به‌جای `COMMIT_SHA` بگذارید. روی هر سرور از همان شناسه استفاده کنید. این شاخه کاندید PR #36 است و آمادگی Production آن در [گزارش انتشار](PRODUCTION-READINESS-PR36.md) ثبت می‌شود.
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y git ca-certificates
+sudo apt-get update && sudo apt-get install -y git ca-certificates
 git clone --branch fix/production-readiness-20261216 --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
 cd SORENA-OVP-PANEL
 rev=COMMIT_SHA
 git checkout --detach "$rev"
 ```
 
-روی Master اجرا کن.
+### مستر
 
 ```bash
 sudo bash install.sh --readiness "$rev"
+sudo cat /opt/surena-releases/CURRENT
+sudo surena-panel
 ```
 
-روی Node اجرا کن.
+دامنهٔ HTTPS و اطلاعات مدیر را طبق پرسش‌های نصاب تنظیم کنید. نشانی HTTPS گزارش‌شده در پایان نصب را باز کنید. بعد از ثبت نسخه، گزینهٔ ۱۳ در مستر همین شاخه را برای نسخه‌های بعدی بررسی می‌کند.
+
+### نود
 
 ```bash
 sudo bash node/install-node.sh --readiness "$rev"
+sudo cat /opt/irangate-node-agent/INSTALL_REVISION
+sudo surena-node
 ```
 
-</div>
+در مستر به **Nodes → Add Node** بروید. نشانی Agent، توکن مشترک، IP عمومی و پورت و پروتکل VPN گزارش‌شده توسط نصاب را وارد کنید. پورت‌های مدیریتی Agent و Control به‌ترتیب معمولاً TCP 8091 و TCP 5024 هستند. دسترسی را به مستر محدود کنید و از شبکهٔ خصوصی یا تونل امن استفاده کنید. برای جزئیات و عیب‌یابی به [راهنمای نود](../node/README.md) مراجعه کنید.
 
-بعد از موفقیت Master، گزینهٔ ۱۳ همان شاخهٔ اصلاحات را دنبال می‌کند. نسخهٔ نصب‌شدهٔ Master در `/opt/surena-releases/CURRENT` و نسخهٔ نصب کامل Node در `/opt/irangate-node-agent/INSTALL_REVISION` ثبت می‌شود. نصب‌کننده ابتدا تطابق سورس و وضعیت تازه بودن سرور را می‌سنجد و نسخه را بعد از بررسی سرویس‌ها ثبت می‌کند. این کاندید برای نصب آزمایشی است و وضعیت انتشار در [گزارش PR #36](PRODUCTION-READINESS-PR36.md) ثبت شده است.
+## English
 
-- [راهنمای کامل نصب و اتصال نود](../node/README.md)
-- [نصب آفلاین مستر (جایگزین اختیاری)](OFFLINE-RELEASE.md)
-- [ارتقا و مدیریت امن سرورهای موجود](EXISTING-SERVER-OPERATIONS.md)
+Use a separate fresh Ubuntu 22.04 or 24.04 AMD64 host for each role, with internet access, `systemd`, `/dev/net/tun` and `sudo`. Point your own panel domain at the Master and allow TCP 80/443 for HTTPS setup. Open only your chosen VPN listener ports. Restrict Node Agent and Control traffic to the Master over a private network or secure tunnel. Their defaults are TCP 8091 and 5024.
 
-</div>
+1. Copy the full **Source commit** from one `readiness-*` [pre-release](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases). On each host, run the [checkout commands](#readiness-fresh-install) with that commit.
+2. On the Master, run `sudo bash install.sh --readiness "$rev"`. Open the HTTPS address reported by the installer. Compare `/opt/surena-releases/CURRENT` with the source commit. Menu option 13 follows the enrolled branch.
+3. On each Node, run `sudo bash node/install-node.sh --readiness "$rev"`. Compare `/opt/irangate-node-agent/INSTALL_REVISION` with the source commit. Enter the Agent URL, shared token and public VPN endpoint in **Nodes → Add Node** on the Master.
 
-## English — Online Installation
-
-Install the **Master** on a fresh Ubuntu 22.04/24.04 amd64 VPS:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git ca-certificates
-git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
-cd SORENA-OVP-PANEL
-sudo bash install.sh
-```
-
-The installer asks for the IP/domain, OpenVPN settings, panel port (8080 default), subscription port (8090 default), and admin credentials. **Choose a strong, non-default password.** This is a fresh install, not a production upgrade.
-
-Install a **Node** on a separate server:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git ca-certificates
-git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
-cd SORENA-OVP-PANEL
-sudo bash node/install-node.sh
-```
-
-Manage it with `sudo Serena-node`. Register the output Agent URL and secret token under **Master → Nodes → Add Node**. Restrict administrative Node ports to the Master IP.
-
-For PR #36 candidate installs, use the same clean, pinned checkout of `fix/production-readiness-20261216` on both fresh servers. Pass `--readiness COMMIT_SHA` to `install.sh` on the Master and to `node/install-node.sh` on the Node. After the Master's health checks pass, option 13 follows the readiness channel. See the [candidate install commands](#readiness-fresh-install).
-
-- [Detailed Node setup and pairing](../node/README.md)
-- [Optional offline Master installer](OFFLINE-RELEASE.md)
-- [Safe operations on existing servers](EXISTING-SERVER-OPERATIONS.md)
-
-**Support / پشتیبانی:** [@NET_SPOOF](https://t.me/NET_SPOOF)
+The `l2tp-dev` online channel is available separately. Its installers are `install.sh` for Master and `node/install-node.sh` for Node. [Node administration](../node/README.md) · [Offline bundles](OFFLINE-RELEASE.md) · [Upgrade and recovery](EXISTING-SERVER-OPERATIONS.md)

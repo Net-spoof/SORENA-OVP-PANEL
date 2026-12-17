@@ -182,7 +182,7 @@ print("LEGACY_SUPPLEMENTAL_VOLATILE_EXCLUSION_REGRESSION=PASS")
 assert s.index('mv -T "$BACK/.pending.dump.enc" "$BACK/postgresql.dump.enc"') < s.index('python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply')
 assert s.index('python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply') < s.index('ISOLATED_TEST_INJECTED_FAILURE_AFTER_CODE')
 gate=s.split('# Explicit fault injection on the dedicated modern lab only.',1)[1].split('run_wg_probe preflight',1)[0]
-for guard_text in ('SURENA_STAGING_ROLLBACK_REHEARSAL','$(hostname)" == jsjss','-z "$PANEL_DOMAIN"','SURENA_CONFIRM_LOCAL_ONLY','cmp -s "$marker" /etc/machine-id','0:600','STAGING_FAULT=1'):
+for guard_text in ('SURENA_STAGING_ROLLBACK_REHEARSAL','isolated_lab_hostname_matches','-z "$PANEL_DOMAIN"','SURENA_CONFIRM_LOCAL_ONLY','cmp -s "$marker" /etc/machine-id','0:600','STAGING_FAULT=1'):
     assert guard_text in gate
 print("HOURLY_MIGRATION_UPGRADE_ORDER_AND_LAB_ROLLBACK_GATE=PASS")
 

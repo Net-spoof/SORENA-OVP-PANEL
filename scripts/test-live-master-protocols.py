@@ -25,7 +25,7 @@ import psycopg2
 REV=os.environ.get("SURENA_QA_REV","9f6291bf042cafe51b60f95fa39239351402d8ba")
 assert re.fullmatch(r"[0-9a-f]{40}",REV)
 assert os.geteuid()==0
-assert os.uname().nodename=="jsjss"
+assert os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
 assert Path("/opt/surena-releases/CURRENT").read_text().strip()==REV
 os.umask(0o077)

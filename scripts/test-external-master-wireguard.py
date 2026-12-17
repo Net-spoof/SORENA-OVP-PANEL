@@ -7,6 +7,7 @@ destination is routed into the tunnel. Existing local VPN services are untouched
 import configparser
 import json
 import os
+import ipaddress
 from pathlib import Path
 import re
 import secrets
@@ -15,11 +16,15 @@ import subprocess
 import tempfile
 import time
 
-MASTER="5.222.102.209"
 RELEASE="9f6291bf042cafe51b60f95fa39239351402d8ba"
 TARGET="1.1.1.1"
 assert os.geteuid()==0
-assert os.uname().nodename=="ip-172-31-18-89", "Wrong external lab"
+client_marker = Path("/etc/surena-isolated-client")
+assert client_marker.is_file() and not client_marker.is_symlink()
+assert client_marker.stat().st_uid == 0 and client_marker.stat().st_mode & 0o777 == 0o600
+assert client_marker.read_bytes() == Path("/etc/machine-id").read_bytes()
+assert os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip(), "Wrong external lab"
+MASTER=str(ipaddress.IPv4Address(Path("/etc/surena-lab-master-ip").read_text().strip()))
 os.umask(0o077)
 
 REMOTE=r'''
@@ -36,7 +41,7 @@ def safe_error(kind,exc,tb):
           " sqlstate="+str(getattr(exc,"pgcode",None)),file=sys.stderr)
 sys.excepthook=safe_error
 action,name,rev=sys.argv[1:]
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 marker=Path("/etc/surena-isolated-test")
 assert not marker.is_symlink() and marker.stat().st_uid==0
 assert marker.read_bytes()==Path("/etc/machine-id").read_bytes()

@@ -25,16 +25,18 @@ Node سرور جداگانه‌ای است که با پنل مرکزی **SURENA 
 
 ### نصب آنلاین Node
 
-روی **سرور خارجی Node**:
+روی **سرور تازهٔ Node**، کامیت کامل همان انتشار `readiness-*` را که برای Master انتخاب کرده‌اید وارد کنید. [نسخه‌ها](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) · [نصب آفلاین](../docs/OFFLINE-RELEASE.md)
 
 <div dir="ltr" align="left">
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y git ca-certificates
-git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
+git clone --branch fix/production-readiness-20261216 --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
 cd SORENA-OVP-PANEL
-sudo bash node/install-node.sh
+rev=COMMIT_SHA
+git checkout --detach "$rev"
+sudo bash node/install-node.sh --readiness "$rev"
 ```
 
 </div>
@@ -134,14 +136,16 @@ A **SURENA Node** is a separate server managed through the central **SURENA Mast
 
 ### Online Node Installation
 
-Run on the **Node server**:
+On the fresh **Node server**, use the full source commit of the same `readiness-*` release as the Master. [Releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) · [Offline installation](../docs/OFFLINE-RELEASE.md#english)
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y git ca-certificates
-git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
+git clone --branch fix/production-readiness-20261216 --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
 cd SORENA-OVP-PANEL
-sudo bash node/install-node.sh
+rev=COMMIT_SHA
+git checkout --detach "$rev"
+sudo bash node/install-node.sh --readiness "$rev"
 ```
 
 Clone the **complete repository**. The Node installer requires helper files under `scripts/`. Do not run a fresh installation over existing VPN certificates, user profiles, or a production OpenVPN server without a migration and backup plan.

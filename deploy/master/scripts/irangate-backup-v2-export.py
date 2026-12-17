@@ -118,6 +118,19 @@ def systemctl_is_active(unit: str) -> bool:
     return result.returncode == 0
 
 
+def isolated_lab_identity(name):
+    import stat
+
+    path = Path("/etc/surena-lab-" + name)
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
+        raise RuntimeError("Invalid root-only lab identity file")
+    value = path.read_text().strip()
+    if not value:
+        raise RuntimeError("Empty lab identity file")
+    return value
+
+
 def capture_uuid_lab_checkpoint(stage,cur):
     """Save both DB activation and node evidence in the same backup boundary."""
     marker=Path("/etc/surena-node-uuid-persistent-lab.json")
@@ -133,7 +146,7 @@ def capture_uuid_lab_checkpoint(stage,cur):
         raise RuntimeError("Invalid UUID backup mode")
     node_id,epoch,machine=modes[0]
     mode=dict(node_id=node_id,not_before=epoch,machine_id=machine)
-    if (node_id!="sweden-qa" or socket.gethostname()!="jsjss" or
+    if (node_id!="sweden-qa" or socket.gethostname()!=isolated_lab_identity("hostname") or
             Path("/etc/surena-isolated-test").read_text().strip()!=machine or
             Path("/etc/machine-id").read_text().strip()!=machine or
             json.loads(marker.read_text())!=mode):
@@ -142,7 +155,7 @@ def capture_uuid_lab_checkpoint(stage,cur):
     matches=[n for n in nodes if n.get("id")==node_id]
     if len(matches)!=1:raise RuntimeError("Missing UUID node")
     n=matches[0]
-    if (n.get("agent_url")!="http://127.0.0.1:8091" or n.get("public_ip")!="13.61.148.112"
+    if (n.get("agent_url")!="http://127.0.0.1:8091" or n.get("public_ip")!=isolated_lab_identity("node-ip")
             or not n.get("enabled") or n.get("is_local") or not n.get("token")):
         raise RuntimeError("UUID node identity changed")
     req=urllib.request.Request("http://127.0.0.1:5024/accounting/lab-journal-checkpoint",

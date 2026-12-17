@@ -9,7 +9,7 @@ ROOT=Path(__file__).resolve().parents[1]
 SCRIPTS=ROOT/"deploy/master/scripts"
 MARK=Path("/etc/surena-node-uuid-persistent-lab.json")
 os.umask(0o077)
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
 assert stat.S_ISREG(MARK.lstat().st_mode) and MARK.stat().st_uid==0 and MARK.stat().st_mode&0o077==0
 mode=json.loads(MARK.read_text())

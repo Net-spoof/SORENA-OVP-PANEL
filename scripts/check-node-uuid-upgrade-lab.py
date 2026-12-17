@@ -12,10 +12,10 @@ BIN=Path("/usr/local/bin")
 REVIEWED={
     # Keep exact old writers for rollback. The candidate changes IKE counter
     # watermarks, quota wakes and IKE final journals while retaining UUID identities and receipt fences.
-    "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094","bad9d295e83bec3237563956c3424a398b4efd68","b003cc09fe8b5d0d5c516bb8eb1af7e1676a6ebd","90907dc967499b599aceffb498f41f2dbe5b20f6"),
+    "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094","bad9d295e83bec3237563956c3424a398b4efd68","b003cc09fe8b5d0d5c516bb8eb1af7e1676a6ebd","90907dc967499b599aceffb498f41f2dbe5b20f6","466219f2fa1a1d73f6ea97a94fe9730e4b07066d"),
     "irangate-node-usage-sync.py":("9d3de4ac25fb85eb18fe669871f0aa7656be6159",),
     # Preserve the UUID backup format. The candidate adds a separate IKE journal checkpoint.
-    "irangate-backup-v2-export.py":("fe4ee1c822af0d2fc8dae6db0cfaa31e0aa77165","ce2cb28e296bdf0c1aa388b1a4bb4a012c8c51e3","e4511637eeaf406bbdd44d47d3ac3f6e21aba3d0"),
+    "irangate-backup-v2-export.py":("fe4ee1c822af0d2fc8dae6db0cfaa31e0aa77165","ce2cb28e296bdf0c1aa388b1a4bb4a012c8c51e3","e4511637eeaf406bbdd44d47d3ac3f6e21aba3d0","60b1dca636feb1df076073e299858299b9ccca8c"),
     "irangate-backup-v2-import.py":("54572ccc88f80bfeb592fd76e29bbb231bc33cf0","d40253b7c18c249214c44cb84e80ae2ec1dc11dd","32a2290e4c72c4f2f6b30f90180ff0ec2e904b4f"),
     "irangate-node-migrate-restore":("edff9343e692c655cfb0b897a4bf8cd55f0e4758","2b2c02a11857906ab532ebc680b12a470947e715"),
 }
@@ -52,7 +52,7 @@ def get_node():
     matches=[n for n in nodes if n.get("id")=="sweden-qa"]
     if len(matches)!=1:raise RuntimeError("UUID node not unique")
     n=matches[0]
-    if (n.get("agent_url")!="http://127.0.0.1:8091" or n.get("public_ip")!="13.61.148.112"
+    if (n.get("agent_url")!="http://127.0.0.1:8091" or n.get("public_ip")!=root_file(Path("/etc/surena-lab-node-ip"))
             or not n.get("enabled") or n.get("is_local") or not n.get("token")):
         raise RuntimeError("UUID node identity changed")
     return n
@@ -76,7 +76,7 @@ def capture():
         if not rows and not os.path.lexists(MARK):return None
         if len(rows)!=1 or not os.path.lexists(MARK):
             raise RuntimeError("UUID DB/marker mismatch")
-        if os.geteuid()!=0 or os.uname().nodename!="jsjss":
+        if os.geteuid()!=0 or os.uname().nodename!=root_file(Path("/etc/surena-lab-hostname")):
             raise RuntimeError("active UUID upgrade is isolated-lab only")
         machine=Path("/etc/machine-id").read_text().strip()
         if root_file(Path("/etc/surena-isolated-test"))!=machine:

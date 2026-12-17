@@ -145,7 +145,7 @@ def self_test():
 
 def main():
     import psycopg2
-    assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+    assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
     marker=Path("/etc/surena-isolated-test")
     assert not marker.is_symlink() and marker.stat().st_uid==0
     assert marker.read_bytes()==Path("/etc/machine-id").read_bytes()
@@ -154,7 +154,7 @@ def main():
     matches=[n for n in nodes if n["id"]==NODE]
     assert len(matches)==1
     n=matches[0]
-    assert n["agent_url"]=="http://127.0.0.1:8091" and n["public_ip"]=="13.61.148.112" and n["token"] and n["enabled"] and not n["is_local"]
+    assert n["agent_url"]=="http://127.0.0.1:8091" and n["public_ip"]==Path("/etc/surena-lab-node-ip").read_text().strip() and n["token"] and n["enabled"] and not n["is_local"]
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def fetch(port,path):
         req=urllib.request.Request("http://127.0.0.1:"+str(port)+path,

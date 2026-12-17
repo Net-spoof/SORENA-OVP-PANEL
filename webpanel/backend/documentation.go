@@ -79,16 +79,16 @@ func getDocumentation(name string) (*DocumentationEntry, error) {
 					"request_id":     "806df9",
 					"permanent_link": "https://check-host.net/check-ping/806df9",
 					"nodes": map[string][]string{
-						"us1.node.check-host.net": {"us", "USA", "Los Angeles", "5.253.30.82", "AS18978"},
-						"ch1.node.check-host.net": {"ch", "Switzerland", "Zurich", "179.43.148.195", "AS50837"},
-						"pt1.node.check-host.net": {"pt", "Portugal", "Viana", "185.83.213.25", "AS44222"},
+						"us1.node.check-host.net": {"us", "USA", "Los Angeles", "192.0.2.82", "AS18978"},
+						"ch1.node.check-host.net": {"ch", "Switzerland", "Zurich", "198.51.100.195", "AS50837"},
+						"pt1.node.check-host.net": {"pt", "Portugal", "Viana", "203.0.113.25", "AS44222"},
 					},
 				},
 				"ping_results_example": `curl -H "Accept: application/json" \
   https://check-host.net/check-result/[request_id]`,
 				"ping_results_response": map[string]interface{}{
 					"us1.node.check-host.net": [][]interface{}{
-						{"OK", 0.044, "94.242.206.94"},
+						{"OK", 0.044, "203.0.113.94"},
 						{"TIMEOUT", 3.005},
 						{"MALFORMED", 0.045},
 						{"OK", 0.0433},

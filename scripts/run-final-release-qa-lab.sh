@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Run remaining release checks after the live three-protocol QA passed.
-# Never run on production. This suite is for the isolated jsjss lab only.
+# Never run on production. This suite is for a dedicated isolated lab only.
 set -Eeuo pipefail
 umask 077
-[[ "$(hostname)" == "jsjss" && "$(id -u)" == 0 ]]
+[[ -f /etc/surena-lab-hostname && ! -L /etc/surena-lab-hostname && "$(stat -c '%u:%a' /etc/surena-lab-hostname)" == 0:600 ]]
+[[ "$(hostname)" == "$(cat /etc/surena-lab-hostname)" && "$(id -u)" == 0 ]]
 [[ -f /etc/surena-isolated-test && ! -L /etc/surena-isolated-test ]]
 [[ "$(stat -c '%u:%a' /etc/surena-isolated-test)" == 0:600 ]]
 cmp -s /etc/surena-isolated-test /etc/machine-id

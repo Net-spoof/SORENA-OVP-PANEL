@@ -120,6 +120,19 @@ def parse_lab_node_uuid_snapshot(data,expected_source="uuid-qa"):
     return source,[row for _,row in merged.values()]
 
 
+def isolated_lab_identity(name):
+    import stat
+
+    path = Path("/etc/surena-lab-" + name)
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
+        raise RuntimeError("Invalid root-only lab identity file")
+    value = path.read_text().strip()
+    if not value:
+        raise RuntimeError("Empty lab identity file")
+    return value
+
+
 def runtime_lab_config():
     """Machine-bound, one fresh QA client only; never production activation."""
     import re,stat
@@ -129,7 +142,7 @@ def runtime_lab_config():
         st=p.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
             raise RuntimeError("invalid root-only lab marker")
-    if (os.geteuid()!=0 or os.uname().nodename!="jsjss" or
+    if (os.geteuid()!=0 or os.uname().nodename!=isolated_lab_identity("hostname") or
             marker.read_bytes()!=Path("/etc/machine-id").read_bytes() or
             Path("/opt/surena-releases/CURRENT").read_text().strip()!="cb28a45d83355ab2695eec942a2f67b2b0120c80"):
         raise RuntimeError("wrong runtime lab host/release")
@@ -193,7 +206,7 @@ def persistent_lab_config(db):
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
             raise RuntimeError("invalid persistent lab marker")
     machine=Path("/etc/machine-id").read_text().strip()
-    if os.geteuid()!=0 or os.uname().nodename!="jsjss" or host_marker.read_text().strip()!=machine:
+    if os.geteuid()!=0 or os.uname().nodename!=isolated_lab_identity("hostname") or host_marker.read_text().strip()!=machine:
         raise RuntimeError("persistent UUID mode is lab-only")
     sid,epoch,mid=rows[0]
     expected=dict(node_id="sweden-qa",not_before=epoch,machine_id=machine)
@@ -211,7 +224,7 @@ def fetch_runtime_lab_snapshot(config):
     if len(matches)!=1:
         raise ValueError("node inventory changed")
     n=matches[0]
-    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!="13.61.148.112"
+    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!=isolated_lab_identity("node-ip")
             or not n["token"] or not n["enabled"] or n["is_local"]):
         raise ValueError("node transport changed")
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -290,7 +303,7 @@ def acknowledge_runtime_finals(dsn,config,rows):
     matches=[n for n in nodes if n["id"]=="sweden-qa"]
     if len(matches)!=1:raise ValueError("node inventory changed")
     n=matches[0]
-    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!="13.61.148.112"
+    if (n["agent_url"]!="http://127.0.0.1:8091" or n["public_ip"]!=isolated_lab_identity("node-ip")
             or not n["token"] or not n["enabled"] or n["is_local"]):
         raise ValueError("node transport changed")
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))

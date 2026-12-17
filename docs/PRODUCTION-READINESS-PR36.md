@@ -112,6 +112,14 @@ Use the `quota` and `quota-kernel` modes of `scripts/ikev2-final-lab/run-tests.s
 - A candidate offline build embeds its update channel alongside the commit and checksums. The Master and Node install paths require matching bundle metadata when given a readiness pin. Offline resume retains the original commit. Candidate packages can be built as Actions artifacts without publishing the public Release.
 - The isolated tests exercise both real installer entry functions with mocked service operations, revision mismatches, dirty source, health failure, and protection against rerunning over an installed candidate. Full fresh installs on separate VPS instances remain a separate runtime check.
 
+## Stage 14 — public installation guide and offline candidates
+
+The Master and Node guides use one candidate revision. The offline workflow builds and verifies the Ubuntu 22.04, 24.04 and 26.04 AMD64 installers and matching checksums on an exact `readiness-<short SHA>` tag. All three builds must pass before publishing the candidate. Each bundle is assembled from tracked files of the tagged commit. Stable releases retain their separate channel.
+
+The tracked source excludes old instance exports, generated executables and fixed lab endpoints. Configure isolated test hosts with root-owned `0600` files under `/etc`: `surena-lab-hostname` contains the host's exact hostname, `surena-lab-node-ip` contains the isolated Node's IPv4 for Node tests, and `surena-lab-master-ip` contains the isolated Master's IPv4 for external probes. Existing Master lab tests keep `/etc/surena-isolated-test` bound to `/etc/machine-id`. External probe and Node capture test hosts use the separate `/etc/surena-isolated-client` file bound to their own machine ID. Provision these only in disposable test environments. Lab tests expecting earlier installed revisions still require their matching test state.
+
+See the [installation guide](installation.md), [offline guide](OFFLINE-RELEASE.md) and [GitHub Releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) for built assets and their revisions. Offline dependency checks do not include a live test of a fresh installation on all target distributions.
+
 ## Release gates still open
 
 - A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.

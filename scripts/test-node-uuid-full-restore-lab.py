@@ -11,7 +11,7 @@ ROOT=Path(__file__).resolve().parents[1]
 SCRIPTS=ROOT/"deploy/master/scripts"
 MARK=Path("/etc/surena-node-uuid-persistent-lab.json")
 os.umask(0o077)
-assert os.geteuid()==0 and os.uname().nodename=="jsjss"
+assert os.geteuid()==0 and os.uname().nodename==Path("/etc/surena-lab-hostname").read_text().strip()
 assert Path("/etc/surena-isolated-test").read_bytes()==Path("/etc/machine-id").read_bytes()
 assert stat.S_ISREG(MARK.lstat().st_mode) and MARK.stat().st_uid==0 and MARK.stat().st_mode&0o077==0
 mode=json.loads(MARK.read_text())
@@ -55,7 +55,7 @@ def node_config(path):
     matches=[n for n in nodes if n["id"]=="sweden-qa"]
     assert len(matches)==1
     n=matches[0]
-    assert n["agent_url"]=="http://127.0.0.1:8091" and n["public_ip"]=="13.61.148.112" and n["token"] and n["enabled"] and not n["is_local"]
+    assert n["agent_url"]=="http://127.0.0.1:8091" and n["public_ip"]==Path("/etc/surena-lab-node-ip").read_text().strip() and n["token"] and n["enabled"] and not n["is_local"]
     return n
 def node_get(node,path,port=5024):
     req=urllib.request.Request("http://127.0.0.1:"+str(port)+path,
