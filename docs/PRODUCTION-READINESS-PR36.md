@@ -101,6 +101,11 @@ Use the `quota` and `quota-kernel` modes of `scripts/ikev2-final-lab/run-tests.s
 - The new authenticated node API verifies the instance and checks the issued certificate, profile and live session before writing a marker. A confirmed absence issues no kill or write. The Master records the current node instance with each acknowledgement and rechecks an absence after client inventory changes. A different boot or restored ACL directory invalidates previous acknowledgements even if the configured address is unchanged.
 - Disconnected, upgraded and replacement nodes need the [existing node control upgrade](MASTER-WIREGUARD.md#existing-remote-openvpn-nodes) to provide verified responses. Existing legacy nodes on the same recorded endpoint retain their original contract. A detected replacement stays pending if it cannot verify presence. Delivery during a network partition and packet-level quota overshoot remain open release gates.
 
+## Stage 12 — repeat upgrade on an enrolled Master
+
+- The default-channel regression used temporary release and adoption records but read the host's actual `MENU_CHANNEL`. On an enrolled Master that selected the readiness branch while the fixture advertised the stable branch, stopping preflight before code installation.
+- Both menu fixtures now use an isolated release directory and temporary runtime paths. With a readiness channel mounted at the production path in a disposable, offline container, the original test reproduced the failure and the corrected suite passed. No change to the Master or node runtime code is required for this fix.
+
 ## Release gates still open
 
 - A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.

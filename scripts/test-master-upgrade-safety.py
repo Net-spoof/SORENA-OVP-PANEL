@@ -362,6 +362,19 @@ assert 'export SURENA_ALLOW_LOCAL_WG_RECOVERY=1' in managed
 assert 'Configured WireGuard external-client probe is unsafe or not executable' in managed
 assert 'managed_update_panel apply\n        return $?' in menu
 assert '--check-update)' in menu
+
+
+def managed_menu_fixture(root):
+    # Redirect the entire ledger directory so a real MENU_CHANNEL cannot
+    # change the default-channel test during a subsequent Master upgrade.
+    fixture = managed.replace("/opt/surena-releases/", str(root) + "/")
+    fixture = fixture.replace("/root/surena-menu-update.", str(root / "work."))
+    fixture = fixture.replace("/usr/local/bin/irangate-pg-usage-tick.py", str(root / "tick"))
+    fixture = fixture.replace("/usr/local/bin/ovp-panel", str(root / "menu"))
+    fixture = fixture.replace("/etc/irangate/", str(root) + "/")
+    return fixture.replace('== 0:600', '== "$(id -u):600"').replace('== 0 ]]', '== "$(id -u)" ]]')
+
+
 with tempfile.TemporaryDirectory() as tmp:
     import subprocess
     root=Path(tmp)
@@ -370,10 +383,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (root/"CURRENT").write_text(current+"\n")
     (root/"MENU_BASELINE").write_text(current+" "+adopted+"\n")
     (root/"MENU_BASELINE").chmod(0o600)
-    fixture=managed.replace("/opt/surena-releases/CURRENT",str(root/"CURRENT")).replace("/opt/surena-releases/MENU_BASELINE",str(root/"MENU_BASELINE"))
-    fixture=fixture.replace('== 0:600','== "$(id -u):600"').replace('== 0 ]]','== "$(id -u)" ]]')
     stub="git() { printf '%s\\t%s\\n' '"+adopted+"' refs/heads/perf/pg-accounting-scale; }\n"
-    result=subprocess.run(["bash","-c",stub+fixture+"\nmanaged_update_panel apply"],check=True,capture_output=True,text=True)
+    result=subprocess.run(["bash","-c",stub+managed_menu_fixture(root)+"\nmanaged_update_panel apply"],capture_output=True,text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
     assert "MANAGED_UPDATE_NO_NEW_SOURCE" in result.stdout
     assert (root/"CURRENT").read_text()==current+"\n"
 print("MANAGED_MENU_UPDATE_NOOP_REGRESSION=PASS")
@@ -391,12 +403,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ledger.write_text(stable + "\n")
     (root / "tick").write_text("WIREGUARD_TOOL")
     (root / "menu").write_text("--update-readiness)")
-    fixture = managed.replace("/opt/surena-releases/", str(root) + "/")
-    fixture = fixture.replace("/root/surena-menu-update.", str(root / "work."))
-    fixture = fixture.replace("/usr/local/bin/irangate-pg-usage-tick.py", str(root / "tick"))
-    fixture = fixture.replace("/usr/local/bin/ovp-panel", str(root / "menu"))
-    fixture = fixture.replace("/etc/irangate/", str(root) + "/")
-    fixture = fixture.replace('== 0:600', '== "$(id -u):600"').replace('== 0 ]]', '== "$(id -u)" ]]')
+    fixture = managed_menu_fixture(root)
     stubs = r'''
 git() {
     [[ "${!#}" == "refs/heads/$TEST_BRANCH" ]] || return 1
