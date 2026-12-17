@@ -78,27 +78,31 @@ def node_acknowledges(payload, name):
     return (isinstance(payload, dict) and payload.get("success") is True
             and payload.get("name") == name)
 
-def call_node(node, path, name):
+def node_control_payload(node, path, name, instance=None, timeout=5):
     url = node_url(node, path, name)
     if not url:
-        return False, "empty_url"
-
+        raise ValueError("empty_url")
     token = node.get("token", "")
     if not token:
-        return False, "missing_token"
+        raise ValueError("missing_token")
+    if instance is not None:
+        url += "&" + urllib.parse.urlencode({"node_instance": instance})
     req = urllib.request.Request(url, headers={
         "Authorization": "Bearer " + token,
     })
+    opener = urllib.request.build_opener(NoNodeRedirect(), urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as response:
+        raw = response.read(8193)
+    if len(raw) > 8192:
+        raise RuntimeError("oversized node acknowledgement")
+    return json.loads(raw)
 
+
+def call_node(node, path, name):
     node_name = node.get("id") or node.get("name") or "node"
 
     try:
-        opener = urllib.request.build_opener(NoNodeRedirect(), urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=5) as r:
-            raw = r.read(8193)
-            if len(raw) > 8192:
-                raise RuntimeError("oversized node acknowledgement")
-            payload = json.loads(raw)
+        payload = node_control_payload(node, path, name)
         if not node_acknowledges(payload, name):
             raise RuntimeError("node did not acknowledge exact client action")
         print(f"NODE OK {node_name}: {path} {name}")
@@ -164,16 +168,20 @@ def management_response(port, command):
 
 
 def local_block(name):
-    if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name):
+    if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name):
         raise ValueError("Invalid client name")
     BLOCK_DIR.mkdir(parents=True, exist_ok=True)
     (BLOCK_DIR / name).write_text("blocked\n")
     ok = True
     for port in local_management_ports():
         try:
-            success, output = management_response(port,"kill "+name)
-            accepted = "SUCCESS:" in output or "not found" in output.lower() or "no matching" in output.lower()
-            ok = ok and success and accepted
+            management_response(port, "kill " + name)
+            complete, output = management_response(port, "status 3")
+            rows = list(csv.reader(output.splitlines(), delimiter="\t"))
+            header = any(row[:3] == ["HEADER", "CLIENT_LIST", "Common Name"] for row in rows)
+            absent = all(len(row) >= 3 and row[1] and row[1] != name
+                         for row in rows if row[:1] == ["CLIENT_LIST"])
+            ok = ok and complete and header and absent
         except (OSError,subprocess.SubprocessError):
             ok = False
     print(f"LOCAL BLOCK {name}")
@@ -415,9 +423,66 @@ def node_transport_identity(node):
     return hashlib.sha256(node_url(node, "/block-client", "").encode()).hexdigest()
 
 
-def remote_actions(name, action):
-    nodes = [n for n in get_nodes() if is_remote_node(n)]
+def valid_node_block_identity(payload):
+    return all(isinstance(payload.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", payload[key])
+               for key in ("node_instance", "client_inventory"))
+
+
+def get_block_nodes():
+    def probe(node):
+        runtime = None
+        try:
+            payload = node_control_payload(node, "/health", "", timeout=2)
+            if isinstance(payload, dict) and payload.get("success") is True and payload.get("status") == "ok":
+                if payload.get("block_client_api") == 2 and valid_node_block_identity(payload):
+                    runtime = payload
+                elif "block_client_api" not in payload:
+                    runtime = False  # Authenticated legacy reply, distinct from an unavailable node.
+        except (OSError, RuntimeError, ValueError, TypeError):
+            pass
+        return dict(node, block_runtime=runtime)
+
+    nodes = [node for node in get_nodes() if is_remote_node(node)]
+    if not nodes:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+        return list(pool.map(probe, nodes))
+
+
+def block_node_client(node, name, previous=None):
+    transport = node_transport_identity(node)
+    runtime = node.get("block_runtime", False)
+    receipt = {"node": node.get("id") or node.get("name"), "transport": transport, "ok": False}
+    protected_retry = previous is not None and (
+        not previous or previous.get("requires_verified_block") is True
+        or previous.get("transport") != transport)
+    if isinstance(runtime, dict):
+        receipt["requires_verified_block"] = True
+        instance = runtime["node_instance"]
+        try:
+            payload = node_control_payload(node, "/block-client-if-present", name, instance)
+            if (not node_acknowledges(payload, name) or payload.get("block_client_api") != 2
+                    or not valid_node_block_identity(payload) or payload["node_instance"] != instance
+                    or payload.get("block_state") not in ("blocked", "absent")):
+                raise RuntimeError("Node did not verify the block or account absence")
+            return dict(receipt, ok=True, message=payload["block_state"], block_state=payload["block_state"],
+                        node_instance=instance, client_inventory=payload["client_inventory"])
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            return dict(receipt, message=f"verified_block_pending: {type(exc).__name__}")
+    if runtime is False and not protected_retry:
+        ok, message = call_node(node, "/block-client", name)
+        return dict(receipt, ok=ok, message=message)
+    return dict(receipt, requires_verified_block=protected_retry, message="verified_node_control_unavailable")
+
+
+def remote_actions(name, action, nodes=None):
+    if nodes is None:
+        nodes = get_block_nodes() if action == "/block-client" else get_nodes()
+    nodes = [node for node in nodes if is_remote_node(node)]
+
     def invoke(node):
+        if action == "/block-client":
+            return block_node_client(node, name)
         ok,msg = call_node(node, action, name)
         return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg,
                 "transport":node_transport_identity(node)}
@@ -508,7 +573,7 @@ def unblock_everywhere(name):
 
     return results
 
-def block_everywhere(name):
+def block_everywhere(name, nodes=None):
     results = {"local": None, "ikev2": None, "wireguard": None, "nodes": []}
 
     try:
@@ -527,7 +592,7 @@ def block_everywhere(name):
     ok, msg = wireguard_cmd("block", name)
     results["wireguard"] = {"ok": ok, "message": msg}
 
-    results["nodes"] = remote_actions(name, "/block-client")
+    results["nodes"] = remote_actions(name, "/block-client", nodes)
 
     return results
 
@@ -654,12 +719,15 @@ def backend_retry_targets(prior_results, nodes, action=None):
         old = old_nodes.get(name)
         if old is not None and old.get("ok") is False:
             targets.append(("node", node))
-        elif action == "block" and name and (
-                old is None or (old.get("transport") and
-                old["transport"] != node_transport_identity(node))):
-            # A newly configured/replaced node must not escape an existing
-            # block. Never infer permission to unblock an unknown node.
-            targets.append(("node", node))
+        elif action == "block" and name:
+            runtime = node.get("block_runtime")
+            if (old is None or (old.get("transport") and old["transport"] != node_transport_identity(node))
+                    or (runtime is False and old.get("node_instance"))
+                    or (isinstance(runtime, dict) and (
+                        old.get("node_instance") != runtime["node_instance"]
+                        or (old.get("block_state") == "absent"
+                            and old.get("client_inventory") != runtime["client_inventory"])))):
+                targets.append(("node", node))
     return targets
 
 
@@ -691,20 +759,22 @@ def redo_failed_backends(name, action, prior, nodes):
             updated["ikev2"] = {"ok": bool(ok), "message": str(msg)[:500]}
         else:
             node_name = str(node.get("id") or node.get("name") or "")
-            endpoint = "/block-client" if action == "block" else "/unblock-client"
-            ok, msg = call_node(node, endpoint, name)
-            item_update = {"node": node_name, "ok": bool(ok),
-                           "message": str(msg)[:500], "transport": node_transport_identity(node)}
             entries = updated.get("nodes")
             if not isinstance(entries, list):
                 entries = []
                 updated["nodes"] = entries
-            for item in entries:
-                if isinstance(item, dict) and str(item.get("node") or "") == node_name:
-                    item.update(item_update)
-                    break
+            index = next((i for i, item in enumerate(entries)
+                          if isinstance(item, dict) and str(item.get("node") or "") == node_name), None)
+            if action == "block":
+                item_update = block_node_client(node, name, entries[index] if index is not None else {})
             else:
+                ok, msg = call_node(node, "/unblock-client", name)
+                item_update = {"node": node_name, "ok": bool(ok),
+                               "message": str(msg)[:500], "transport": node_transport_identity(node)}
+            if index is None:
                 entries.append(item_update)
+            else:
+                entries[index] = item_update
     return updated, len(targets)
 
 
@@ -945,6 +1015,31 @@ def guard_quota_block(name, limit_bytes, expiry, reason, panel_clients, director
     return False, "ORPHAN_INVENTORY_UNVERIFIED"
 
 
+def guard_block_retry(name, limit_bytes, expiry, block_reason, recorded_reason, quota_reason, panel_clients):
+    access_flags = {
+        "manual": "wireguard_manual_disabled",
+        "admin_suspended": "admin_suspended",
+        "retirement_pending": "access_retirement_pending",
+    }
+    if block_reason in access_flags and block_reason == recorded_reason:
+        if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name):
+            return False, "INVALID_CLIENT"
+        directory = Path(os.environ.get("IRANGATE_DATA_DIR", "/opt/irangate")) / "database/clients"
+        try:
+            data = json.loads((directory / f"{name}.json").read_text())
+            if data.get(access_flags[block_reason]) is True:
+                return True, "CANONICAL_ACCESS_BLOCK_PRESENT"
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return False, "CANONICAL_ACCESS_BLOCK_UNVERIFIED"
+    if quota_reason not in ("traffic_limit", "expired"):
+        return False, "NOT_OVER_LIMIT_NOW"
+    allowed, why = guard_quota_unblock(block_reason, recorded_reason)
+    if not allowed:
+        return False, why
+    return guard_quota_block(name, limit_bytes, expiry, quota_reason, panel_clients)
+
+
 def guard_enforcer_self_test():
     now = datetime.now(timezone.utc)
     reason = configured_access_reason
@@ -1025,9 +1120,28 @@ def guard_enforcer_self_test():
     assert safe_int(9007199254740993) == 9007199254740993
     assert safe_int(None) is None and safe_int("1.5") is None
     from unittest.mock import patch
-    with patch(__name__ + ".call_node", return_value=(True, "ok")):
-        repaired, attempts = redo_failed_backends("Alice", "block", old_ack, [replacement, added])
-        assert attempts == 2 and backend_retry_targets(repaired, [replacement, added], "block") == []
+    with patch(__name__ + ".call_node", return_value=(True, "ok")) as legacy:
+        pending, attempts = redo_failed_backends("Alice", "block", old_ack, [replacement, added])
+        assert attempts == 2 and len(backend_retry_targets(pending, [replacement, added], "block")) == 2
+        legacy.assert_not_called()
+    runtime = {"node_instance": "a" * 64, "client_inventory": "b" * 64}
+    upgraded = dict(old_node, block_runtime=runtime)
+    with patch(__name__ + ".node_control_payload", return_value={
+            "success": True, "name": "Alice", "block_client_api": 2, "block_state": "absent", **runtime,
+            }) as request:
+        repaired, attempts = redo_failed_backends("Alice", "block", old_ack, [upgraded])
+        assert attempts == 1 and backend_retry_targets(repaired, [upgraded], "block") == []
+        request.assert_called_once_with(upgraded, "/block-client-if-present", "Alice", runtime["node_instance"])
+    changed = dict(upgraded, block_runtime=dict(runtime, client_inventory="c" * 64))
+    rebooted = dict(upgraded, block_runtime=dict(runtime, node_instance="d" * 64))
+    assert backend_retry_targets(repaired, [changed], "block") == [("node", changed)]
+    assert backend_retry_targets(repaired, [rebooted], "block") == [("node", rebooted)]
+    assert backend_retry_targets(repaired, [rebooted], "unblock") == []
+    with patch(__name__ + ".node_control_payload", return_value={
+            "success": True, "name": "Alice", "block_client_api": 2, "block_state": "blocked", **runtime,
+            }):
+        mismatched, attempts = redo_failed_backends("Alice", "block", repaired, [rebooted])
+        assert attempts == 1 and backend_retry_targets(mismatched, [rebooted], "block")
     print("NODE_BLOCK_REPLACEMENT_RETRY=PASS")
     assert backend_retry_targets({"wireguard": {"ok": False}}, catalog) == [("wireguard", None)]
     from tempfile import TemporaryDirectory
@@ -1208,7 +1322,7 @@ events_now = 0
 with conn.cursor() as cur:
     # A recorded block can still be pending on a node. Reserve part of the
     # existing action budget for those retries before processing new actions.
-    configured_nodes = get_nodes()
+    configured_nodes = get_block_nodes()
     cur.execute("""
         SELECT c.client_name, c.traffic_limit_bytes, c.expire_at,
                c.block_reason, qb.reason, qb.details, e.reason
@@ -1224,16 +1338,13 @@ with conn.cursor() as cur:
         details = load_db_details(details_raw)
         if not backend_retry_targets(details.get("block_results"), configured_nodes, "block"):
             continue
-        if current_reason is None:
-            print("RETRY_BLOCK_SKIP", name, "NOT_OVER_LIMIT_NOW")
-            continue
         if guarded:
-            ok, why = guard_quota_unblock(block_reason, qb_reason)
-            if ok:
-                ok, why = guard_quota_block(name, limitb, expiry, current_reason, panel_clients)
+            ok, why = guard_block_retry(name, limitb, expiry, block_reason, qb_reason, current_reason, panel_clients)
             if not ok:
                 print("RETRY_BLOCK_SKIP", name, why)
                 continue
+        elif current_reason is None:
+            continue
         pending_block_retries.append((name, limitb, expiry, details))
     reserved_block_retries = min(len(pending_block_retries), max_guarded_actions // 3)
     new_action_limit = max_guarded_actions - reserved_block_retries
@@ -1296,7 +1407,7 @@ with conn.cursor() as cur:
                 "guard": why if guarded else "unguarded",
             }
 
-            results = block_everywhere(name)
+            results = block_everywhere(name, configured_nodes)
             details["block_results"] = results
 
             cur.execute("""
@@ -1437,21 +1548,20 @@ with conn.cursor() as cur:
             if not lock_current_account(cur,name,limitb,expiry):
                 conn.rollback()
                 continue
-            current_reason = current_quota_reason(cur,name)
-            if current_reason not in ("traffic_limit", "expired") or not guard_quota_block(
-                    name, limitb, expiry, current_reason, panel_clients)[0]:
-                conn.rollback()
-                continue
             cur.execute("""
                 SELECT c.block_reason, qb.reason, qb.details
                 FROM clients c JOIN quota_blocks qb USING(client_name)
                 WHERE c.client_name=%s AND c.is_blocked AND qb.blocked
             """, (name,))
             current = cur.fetchone()
-            if not current or not guard_quota_unblock(current[0], current[1])[0]:
+            if not current:
                 conn.rollback()
                 continue
-            _, qb_reason, current_details = current
+            current_block, qb_reason, current_details = current
+            current_reason = current_quota_reason(cur, name)
+            if not guard_block_retry(name, limitb, expiry, current_block, qb_reason, current_reason, panel_clients)[0]:
+                conn.rollback()
+                continue
             details = load_db_details(current_details)
             prior = details.get("block_results")
             if not backend_retry_targets(prior, configured_nodes, "block"):

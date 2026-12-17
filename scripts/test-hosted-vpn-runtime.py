@@ -7,11 +7,13 @@ database initialization, host firewall scripts or production credentials.
 """
 import ast
 import csv
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -19,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -59,17 +62,22 @@ def select_defs(source, functions, classes, namespace):
 
 source = (repo / "node/install-node.sh").read_text()
 control = source.split("<<'CONTROL_PY_EOF'\n", 1)[1].split("\nCONTROL_PY_EOF\n", 1)[0]
-node = dict(csv=csv, ipaddress=ipaddress, re=re, socket=socket, time=time,
+node = dict(csv=csv, hashlib=hashlib, ipaddress=ipaddress, os=os, re=re, socket=socket, stat=stat, time=time,
             json=json, urlparse=urlparse, parse_qs=parse_qs,
             TOKEN="isolated-ci-token", BaseHTTPRequestHandler=BaseHTTPRequestHandler,
             MANAGEMENT_LOCK=threading.Lock())
 select_defs(control, {"send_json", "auth_ok", "clean_name", "management_command",
-                      "kill_exact_session"}, {"H"}, node)
-master = dict(urllib=urllib, json=json, ipaddress=ipaddress,
+                      "kill_exact_session", "client_is_connected", "disconnect_client",
+                      "node_block_runtime", "node_has_client_files", "store_client_block",
+                      "block_client_and_verify"}, {"H"}, node)
+master = dict(urllib=urllib, json=json, ipaddress=ipaddress, hashlib=hashlib, re=re,
+              ThreadPoolExecutor=ThreadPoolExecutor,
               get_nodes=lambda: [{"id": "ci-node", "agent_url": "http://127.0.0.1:8091",
                                   "token": "isolated-ci-token"}])
 select_defs((repo / "deploy/master/scripts/irangate-pg-enforcer.py").read_text(),
-            {"node_url", "find_node_for_source", "valid_remote_endpoint", "node_kick_exact"},
+            {"node_url", "find_node_for_source", "valid_remote_endpoint", "node_kick_exact",
+             "node_control_payload", "node_acknowledges", "valid_node_block_identity", "get_block_nodes",
+             "is_remote_node", "node_transport_identity", "block_node_client", "backend_retry_targets"},
             {"NoNodeRedirect"}, master)
 
 def status():
@@ -136,10 +144,23 @@ with tempfile.TemporaryDirectory(prefix="surena-hosted-vpn-") as tmp:
             return ["--ca", ca, "--cert", crt, "--key", key]
         server_cert = cert("ci-server", "serverAuth")
         client_cert = cert("ci-shared", "clientAuth")
+        for folder in ("blocked", "denied", "issued", "profiles"):
+            (work / folder).mkdir()
+        (work / "issued/ci-shared.crt").write_bytes((work / "ci-shared.crt").read_bytes())
+        boot = work / "boot-id"
+        boot.write_text("3b7349b3-8764-431f-9f2d-cd9043d47fe3")
+        node.update(BLOCK_DIR=work / "blocked", BOOT_ID=boot, QUOTA_CERT_DIR=work / "issued",
+                    QUOTA_PROFILE_DIR=work / "profiles")
+        guard = work / "client-connect"
+        guard_source = source.split("<<'CONNECT_GUARD_EOF'\n", 1)[1].split("\nCONNECT_GUARD_EOF\n", 1)[0]
+        guard.write_text(guard_source.replace("/etc/openvpn/blocked-clients", str(work / "blocked"))
+                                     .replace("/etc/openvpn/node-denied-clients", str(work / "denied")) + "\n")
+        guard.chmod(0o700)
         server = start("server", ["openvpn", "--dev", "qa-server", "--dev-type", "tun",
                        "--proto", "udp4", "--port", "1194", "--topology", "subnet",
                        "--server", "10.222.0.0", "255.255.255.0",
                        "--duplicate-cn", "--dh", "none", "--management", "127.0.0.1", "7505",
+                       "--script-security", "2", "--client-connect", str(guard),
                        "--keepalive", "2", "12", "--verb", "3"] + server_cert)
         def ready():
             if server.poll() is not None:
@@ -212,6 +233,31 @@ with tempfile.TemporaryDirectory(prefix="surena-hosted-vpn-") as tmp:
         assert not kick("ci-node", "ci-shared", old_row[2], old_row[3])[0]
         assert ping("qa-new", "10.222.0.1", "qa-tun")
         print("REAL_NODE_KICK_NEWEST_SESSION_AND_WG_CONTINUITY=PASS", flush=True)
+
+        old_node = master["get_block_nodes"]()[0]
+        absent = master["block_node_client"](old_node, "ci-unknown")
+        assert absent["ok"] and absent["block_state"] == "absent", absent
+        assert not (work / "blocked/ci-unknown").exists()
+        assert ping("qa-new", "10.222.0.1", "qa-tun")
+
+        boot.write_text("8f74fdb4-3c28-4bd0-9d6f-4fa9aa1f55f1")
+        replacement = master["get_block_nodes"]()[0]
+        assert master["backend_retry_targets"]({"nodes": [absent]}, [replacement], "block")
+        verified_absence = master["block_node_client"](replacement, "ci-unknown", absent)
+        assert verified_absence["ok"] and verified_absence["block_state"] == "absent", verified_absence
+        assert not (work / "blocked/ci-unknown").exists()
+        print("REAL_NODE_REPLACEMENT_ABSENT_CLIENT_UNTOUCHED=PASS", flush=True)
+
+        blocked = master["block_node_client"](replacement, "ci-shared")
+        assert blocked["ok"] and blocked["block_state"] == "blocked", blocked
+        assert (work / "blocked/ci-shared").is_file() and not status()
+        assert ping("qa-new", "10.223.0.1", "qa-wg")
+        if new.poll() is None:
+            new.terminate()
+            new.wait(timeout=5)
+        client("qa-new", 2)
+        wait("REAL_NODE_BLOCK_REJECTS_RECONNECT", lambda:
+             "AUTH_FAILED" in (work / "qa-new.log").read_text() and not status())
     except Exception:
         for log in sorted(work.glob("*.log")):
             print("=== " + log.name + " ===", flush=True)

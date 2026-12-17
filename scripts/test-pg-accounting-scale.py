@@ -669,7 +669,9 @@ def load_live_panel_clients():
     return json.loads((ENV.parent/"api.json").read_text())
 def get_nodes():
     return [{"id":"qa-node","agent_url":"http://192.0.2.1:8091"}]
-def block_everywhere(name):
+get_block_nodes = get_nodes
+def block_everywhere(name, configured_nodes):
+    assert configured_nodes == get_nodes()
     assert name in ("qa-orphan-expired","qa-orphan-over"), name
     print("FIXTURE_BLOCK",name)
     return {"local":True,"ikev2":{"ok":True},"wireguard":{"ok":True},

@@ -1934,6 +1934,9 @@ TOKEN = os.environ.get("NODE_TOKEN", "").strip()
 PORT = int(os.environ.get("NODE_CONTROL_PORT", "5024"))
 BLOCK_DIR = Path("/etc/openvpn/blocked-clients")
 BLOCK_DIR.mkdir(parents=True, exist_ok=True)
+QUOTA_CERT_DIR = Path("/etc/openvpn/easy-rsa/pki/issued")
+QUOTA_PROFILE_DIR = Path("/opt/irangate-node-agent/clients")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 DENY_DIR = Path("/etc/openvpn/node-denied-clients")
 DENY_DIR.mkdir(parents=True, exist_ok=True)
@@ -1996,21 +1999,109 @@ def management_command(sock, command, deadline):
         pass
     return False,""
 
+def client_is_connected(sock, name, deadline):
+    ok, output = management_command(sock, "status 3", deadline)
+    if not ok:
+        raise RuntimeError("OpenVPN status response incomplete")
+    rows = list(csv.reader(output.splitlines(), delimiter="\t"))
+    if not any(row[:3] == ["HEADER", "CLIENT_LIST", "Common Name"] for row in rows):
+        raise RuntimeError("OpenVPN client header missing")
+    clients = [row for row in rows if row[:1] == ["CLIENT_LIST"]]
+    if any(len(row) < 3 or not row[1] for row in clients):
+        raise RuntimeError("OpenVPN client status invalid")
+    return any(row[1] == name for row in clients)
+
+
+def disconnect_client(sock, name, deadline):
+    management_command(sock, "kill " + name, deadline)
+    if client_is_connected(sock, name, deadline):
+        raise RuntimeError("OpenVPN still reports the client connected")
+
+
 def kill_client(name):
-    if not clean_name(name):
-        return False
-    if not MANAGEMENT_LOCK.acquire(timeout=1):
+    if not clean_name(name) or not MANAGEMENT_LOCK.acquire(timeout=1):
         return False
     try:
-        deadline=time.monotonic()+3.5
-        with socket.create_connection(("127.0.0.1",7505),timeout=2) as sock:
-            ok,reply=management_command(sock,"kill "+name,deadline)
-            # Blocking an already disconnected account is valid, but an
-            # absent/partial management reply is never an acknowledgement.
-            return ok or (reply.startswith("ERROR:") and
-                          ("not found" in reply.lower() or "no matching" in reply.lower()))
-    except OSError:
+        deadline = time.monotonic() + 3.5
+        with socket.create_connection(("127.0.0.1", 7505), timeout=2) as sock:
+            if client_is_connected(sock, name, deadline):
+                disconnect_client(sock, name, deadline)
+        return True
+    except (OSError, RuntimeError):
         return False
+    finally:
+        MANAGEMENT_LOCK.release()
+
+
+def node_block_runtime():
+    # An IP or logical node ID can survive a replacement. A fresh kernel
+    # boot or atomically restored ACL directory invalidates old receipts.
+    boot = BOOT_ID.read_text().strip()
+    if not re.fullmatch(r"[a-f0-9-]{36}", boot):
+        raise RuntimeError("Node boot identity unavailable")
+    acl, issued, profiles = (path.lstat() for path in (BLOCK_DIR, QUOTA_CERT_DIR, QUOTA_PROFILE_DIR))
+    if not all(stat.S_ISDIR(info.st_mode) for info in (acl, issued, profiles)):
+        raise RuntimeError("Node inventory is not a directory")
+    instance = hashlib.sha256(f"{boot}:{acl.st_dev}:{acl.st_ino}".encode()).hexdigest()
+    inventory = hashlib.sha256(":".join(
+        f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+        for info in (issued, profiles)).encode()).hexdigest()
+    return {"node_instance": instance, "client_inventory": inventory}
+
+
+def node_has_client_files(name):
+    known = False
+    for path in (QUOTA_CERT_DIR / (name + ".crt"), QUOTA_PROFILE_DIR / (name + ".ovpn")):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Unexpected client inventory entry")
+        known = True
+    return known
+
+
+def store_client_block(name):
+    marker = BLOCK_DIR / name
+    try:
+        with marker.open("x") as handle:
+            handle.write("blocked\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except FileExistsError:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            raise RuntimeError("Invalid block marker")
+    directory = os.open(BLOCK_DIR, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def block_client_and_verify(name, expected_instance=None):
+    if not MANAGEMENT_LOCK.acquire(timeout=1):
+        raise TimeoutError("OpenVPN management busy")
+    try:
+        runtime = node_block_runtime() if expected_instance is not None else {}
+        if runtime and runtime["node_instance"] != expected_instance:
+            raise RuntimeError("Node instance changed")
+        # An existing certificate or profile lets us deny new connections
+        # immediately, even when management is temporarily unavailable.
+        known = expected_instance is None or node_has_client_files(name)
+        if known:
+            store_client_block(name)
+        deadline = time.monotonic() + 3.5
+        with socket.create_connection(("127.0.0.1", 7505), timeout=2) as sock:
+            connected = client_is_connected(sock, name, deadline)
+            if connected:
+                if not known:
+                    store_client_block(name)
+                disconnect_client(sock, name, deadline)
+        state = "blocked" if known or connected else "absent"
+        if state == "absent" and runtime != node_block_runtime():
+            raise RuntimeError("Node inventory changed during absence check")
+        return {"success": True, "name": name, "block_state": state, **runtime}
     finally:
         MANAGEMENT_LOCK.release()
 
@@ -2397,7 +2488,14 @@ class H(BaseHTTPRequestHandler):
         name = clean_name((q.get("name") or [""])[0])
 
         if u.path == "/health":
-            return send_json(self, 200, {"success": True, "status": "ok", "kick_session_api": 2})
+            health = {"success": True, "status": "ok", "kick_session_api": 2}
+            if TOKEN:
+                health["block_client_api"] = 2
+                try:
+                    health.update(node_block_runtime())
+                except (OSError, RuntimeError):
+                    pass
+            return send_json(self, 200, health)
 
         if u.path == "/accounting/lab-journal-checkpoint":
             if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
@@ -2516,17 +2614,33 @@ class H(BaseHTTPRequestHandler):
                 },
             )
 
-        if u.path == "/block-client":
-            (BLOCK_DIR / name).write_text("blocked\n")
-            if not kill_client(name):
-                return send_json(self, 503, {"success": False, "message": "Block marker stored; management acknowledgement pending"})
-            return send_json(self, 200, {"success": True, "message": "blocked", "name": name})
+        if u.path in ("/block-client", "/block-client-if-present"):
+            expected_instance = None
+            if u.path == "/block-client-if-present":
+                if not TOKEN:
+                    return send_json(self, 403, {"success": False, "message": "Token required"})
+                expected_instance = (q.get("node_instance") or [""])[0]
+                if not re.fullmatch(r"[a-f0-9]{64}", expected_instance):
+                    return send_json(self, 400, {"success": False, "message": "Invalid node instance"})
+            try:
+                result = block_client_and_verify(name, expected_instance)
+            except (OSError, RuntimeError):
+                return send_json(self, 503, {"success": False, "message": "Client block confirmation pending"})
+            if expected_instance is None:
+                result["message"] = "blocked"
+            else:
+                result["block_client_api"] = 2
+            return send_json(self, 200, result)
 
         if u.path == "/unblock-client":
+            if not MANAGEMENT_LOCK.acquire(timeout=1):
+                return send_json(self, 503, {"success": False, "message": "Client unblock pending"})
             try:
-                (BLOCK_DIR / name).unlink()
-            except FileNotFoundError:
-                pass
+                (BLOCK_DIR / name).unlink(missing_ok=True)
+            except OSError:
+                return send_json(self, 503, {"success": False, "message": "Client unblock pending"})
+            finally:
+                MANAGEMENT_LOCK.release()
             return send_json(self, 200, {"success": True, "message": "unblocked", "name": name})
 
         return send_json(self, 404, {"success": False, "message": "Not found"})

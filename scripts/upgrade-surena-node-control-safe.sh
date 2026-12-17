@@ -23,8 +23,9 @@ import sys
 root=Path(sys.argv[1])
 source=(root/"install.sh").read_text()
 code=source.split("<<'CONTROL_PY_EOF'\n",1)[1].split("\nCONTROL_PY_EOF\n",1)[0]
-if 'def kill_exact_session(' not in code or '"/kick-session"' not in code:
-    raise SystemExit("Target revision lacks exact session control")
+if ('def kill_exact_session(' not in code or '"/kick-session"' not in code
+        or '"/block-client-if-present"' not in code):
+    raise SystemExit("Target revision lacks verified node session control")
 compile(code,"node_control_server.py","exec")
 (root/"node_control_server.py").write_text(code+"\n")
 PY
@@ -46,6 +47,7 @@ if ! systemctl is-active --quiet "$UNIT"; then rollback; exit 1; fi
 if ! python3 - <<'PY'
 from pathlib import Path
 import json
+import re
 import shlex
 import urllib.request
 env={}
@@ -73,7 +75,10 @@ if len(raw)>8192:
     raise SystemExit("Oversized node control health response")
 payload=json.loads(raw)
 if (not isinstance(payload,dict) or payload.get("success") is not True
-        or payload.get("status")!="ok" or payload.get("kick_session_api")!=2):
+        or payload.get("status")!="ok" or payload.get("kick_session_api")!=2
+        or payload.get("block_client_api")!=2
+        or not all(isinstance(payload.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", payload[key])
+                   for key in ("node_instance", "client_inventory"))):
     raise SystemExit("Node control health acknowledgement invalid")
 print("NODE_CONTROL_HEALTH=PASS")
 PY

@@ -135,7 +135,8 @@ def test_quota_block_retry_under_load(connection, schema_name):
                        "transport": namespace["node_transport_identity"](node)} for node in nodes],
         }
 
-    def block_fresh(name):
+    def block_fresh(name, configured_nodes):
+        assert configured_nodes == nodes
         fresh_calls.append(name)
         return acknowledgements()
 
@@ -143,7 +144,7 @@ def test_quota_block_retry_under_load(connection, schema_name):
         node_calls.append((node["id"], endpoint, name))
         return True, "ok"
 
-    namespace.update(load_env=lambda: {"IRANGATE_DB_DSN": dsn}, get_nodes=lambda: nodes,
+    namespace.update(load_env=lambda: {"IRANGATE_DB_DSN": dsn}, get_block_nodes=lambda: nodes,
                      load_live_panel_clients=lambda: inventory, block_everywhere=block_fresh,
                      call_node=call_node)
     schema_source = (ROOT / "deploy/master/postgres/schema.sql").read_text()
@@ -197,6 +198,56 @@ def test_quota_block_retry_under_load(connection, schema_name):
     assert fresh_calls == [f"fresh-{i}" for i in range(5)]
     assert node_calls == [("test-a", "/block-client", "pending")]
     print("QUOTA_BLOCK_RETRY_POSTGRES_PROGRESS_UNDER_LOAD=PASS")
+
+    # A replacement at the same endpoint must invalidate a persisted success.
+    # An absent account is a completed check until the node inventory changes.
+    old_runtime = {"node_instance": "a" * 64, "client_inventory": "b" * 64}
+    new_runtime = {"node_instance": "c" * 64, "client_inventory": "d" * 64}
+    replies = []
+    outcome = "absent"
+
+    def verified_reply(node, path, name, instance):
+        assert node["id"] == "test-a" and path == "/block-client-if-present"
+        assert instance == new_runtime["node_instance"]
+        replies.append((name, outcome))
+        return {"success": True, "name": name, "block_client_api": 2, "block_state": outcome, **new_runtime}
+
+    namespace["node_control_payload"] = verified_reply
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, IRANGATE_DATA_DIR=tmp):
+        clients = Path(tmp) / "database/clients"
+        clients.mkdir(parents=True)
+        canonical = clients / "manual-qa.json"
+        canonical.write_text('{"wireguard_manual_disabled":true}')
+        prior = acknowledgements()
+        prior["nodes"][0].update(old_runtime, block_state="blocked", requires_verified_block=True)
+        with connection.cursor() as cur:
+            cur.execute("TRUNCATE active_sessions, quota_blocks, traffic_totals, clients, enforcement_events")
+            cur.execute("INSERT INTO clients VALUES ('manual-qa',true,true,'manual',0,NULL,1,now())")
+            cur.execute("INSERT INTO quota_blocks VALUES ('manual-qa',true,'manual',%s,now())",
+                        (json.dumps({"block_results": prior}),))
+        connection.commit()
+        nodes[0]["block_runtime"] = new_runtime
+        run_worker("--guarded-apply")
+        assert replies == [("manual-qa", "absent")]
+        run_worker("--guarded-apply")
+        assert replies == [("manual-qa", "absent")]
+
+        outcome = "blocked"
+        new_runtime["client_inventory"] = "e" * 64
+        run_worker("--guarded-apply")
+        assert replies == [("manual-qa", "absent"), ("manual-qa", "blocked")]
+        with connection.cursor() as cur:
+            cur.execute("SELECT details->'block_results'->'nodes' FROM quota_blocks WHERE client_name='manual-qa'")
+            result = cur.fetchone()[0]
+            assert result[0]["node_instance"] == new_runtime["node_instance"] and result[0]["block_state"] == "blocked"
+            assert result[1] == prior["nodes"][1]
+        connection.commit()
+
+        canonical.write_text('{"wireguard_manual_disabled":false}')
+        new_runtime["node_instance"] = "f" * 64
+        run_worker("--guarded-apply")
+        assert replies == [("manual-qa", "absent"), ("manual-qa", "blocked")]
+    print("NODE_REPLACEMENT_POSTGRES_ABSENCE_RESYNC_AND_CANONICAL_POLICY=PASS")
 
 
 schema_name = "surena_connection_qa_" + secrets.token_hex(8)
