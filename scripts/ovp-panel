@@ -3677,12 +3677,14 @@ managed_update_panel() (
     local ledger=/opt/surena-releases/CURRENT
     local adopted=/opt/surena-releases/MENU_BASELINE
     local channel_file=/opt/surena-releases/MENU_CHANNEL
+    local panel_env=/etc/irangate/webpanel.env
     local remote=https://github.com/Net-spoof/SORENA-OVP-PANEL.git
     local api=https://api.github.com/repos/Net-spoof/SORENA-OVP-PANEL
     local branch=perf/pg-accounting-scale
     local readiness_branch=fix/production-readiness-20261216
     local current latest baseline adopted_current adopted_rev extra response probe answer
     local work="" channel_tmp=""
+    local local_only=0 prompt="Apply this exact revision in a maintenance window?"
     local -a fetch=(curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https')
     if [[ "$mode" == enroll ]]; then
         [[ "$pinned" =~ ^[0-9a-f]{40}$ ]] ||
@@ -3775,7 +3777,14 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
             echo "External WireGuard probe not installed; mandatory local health checks remain active. External client traffic will be reported NOT_TESTED."
         fi
     fi
-    read -r -p "Apply this exact revision in a maintenance window? [y/N]: " answer
+    if [[ "$latest" != "$current" && -f "$panel_env" &&
+        -z "$(sed -n 's/^PANEL_DOMAIN=//p' "$panel_env" | tail -1)" &&
+        "$(sed -n 's/^SUBSCRIPTION_PUBLIC_HOST=//p' "$panel_env" | tail -1)" == 127.0.0.1 &&
+        "$(sed -n 's/^SUBSCRIPTION_SCHEME=//p' "$panel_env" | tail -1)" == http ]]; then
+        local_only=1
+        prompt="Apply this exact revision to this SSH-tunnel-only Master in a maintenance window?"
+    fi
+    read -r -p "$prompt [y/N]: " answer
     [[ "$answer" == y || "$answer" == Y ]] || { echo "Update cancelled."; return 0; }
     trap 'if [[ -n "$work" ]]; then rm -rf -- "$work"; fi; if [[ -n "$channel_tmp" ]]; then rm -f -- "$channel_tmp"; fi' EXIT
     if [[ "$latest" != "$current" ]]; then
@@ -3783,6 +3792,7 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
         "${fetch[@]}" "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$latest/scripts/upgrade-surena-master-safe.sh" -o "$work/upgrade.sh"
         bash -n "$work/upgrade.sh"
         unset SURENA_STAGING_FAIL_AFTER_CODE SURENA_LEGACY_REHEARSAL SURENA_STAGING_ROLLBACK_REHEARSAL SURENA_CONFIRM_LOCAL_ONLY
+        if (( local_only )); then export SURENA_CONFIRM_LOCAL_ONLY=1; fi
         SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest" </dev/null
     fi
     [[ "$(cat "$ledger")" == "$latest" ]] || { echo "Release ledger not updated." >&2; return 1; }

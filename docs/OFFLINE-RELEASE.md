@@ -162,6 +162,10 @@ scp SURENA-offline-ubuntu2204-amd64.run \
 
 Replace `ubuntu2204` with `ubuntu2404` or `ubuntu2604` for Ubuntu 24.04 or 26.04, respectively. These assets are published under the [public Releases page](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases); GitHub authentication is not required to browse or download public assets.
 
+### Readiness candidate bundle
+
+A workflow run from `fix/production-readiness-20261216` can produce a candidate Actions artifact for the matching Ubuntu release. Its checksummed payload carries the branch and exact source commit. With the candidate artifact verified against its SHA-256 file, run `sudo bash FILE.run --readiness COMMIT_SHA` on a fresh Master, or `sudo bash FILE.run --node --readiness COMMIT_SHA` on a fresh Node. A partial Master installation can resume using the original bundle with `sudo bash FILE.run --resume`. The candidate build remains an Actions artifact and the Master follows the readiness update channel after verified installation. On an SSH-tunnel-only Master, option 13 asks for explicit confirmation of that access mode and applies the same local listener health checks.
+
 ### Install on the fresh Master
 
 ~~~bash

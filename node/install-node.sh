@@ -2950,13 +2950,29 @@ install_vpn_direct_bypass() {
 }
 
 main() {
+  local readiness_revision="" source_root
   need_root
   NODE_OFFLINE=0
-  case "$*" in
-    "") ;;
-    --offline) NODE_OFFLINE=1 ;;
-    *) echo "Usage: install-node.sh [--offline]" >&2; return 1 ;;
-  esac
+  if [[ "${1:-}" == --offline ]]; then
+    NODE_OFFLINE=1
+    shift
+  fi
+  if (( $# )); then
+    if [[ "$#" != 2 || "$1" != --readiness ]]; then
+      echo "Usage: install-node.sh [--offline] [--readiness COMMIT_SHA]" >&2
+      return 2
+    fi
+    readiness_revision="$2"
+    source_root="$(cd "$IRANGATE_NODE_SCRIPT_DIR/.." && pwd -P)"
+    source "$source_root/scripts/fresh-install-release.sh"
+    if [[ "$NODE_OFFLINE" == 1 ]]; then
+      verify_readiness_bundle_source "$source_root" "$readiness_revision"
+    else
+      verify_readiness_git_source "$source_root" "$readiness_revision"
+    fi
+    check_fresh_install_paths /etc/irangate/webpanel.env /etc/irangate-db.env /etc/openvpn/server.conf \
+      "$AGENT_DIR/INSTALL_REVISION"
+  fi
   [ -f "$IRANGATE_NODE_SCRIPT_DIR/easyrsa-compat.py" ] || { echo "Complete node repository required" >&2; return 1; }
   if [ -e "$ENV_FILE" ] || [ -e "$SERVER_DIR/server.conf" ] || [ -e "$EASYRSA_DIR/pki/ca.crt" ]; then
     echo "Existing node detected; use node/upgrade-pki-safe.py, not a fresh install" >&2; return 1
@@ -2997,6 +3013,11 @@ main() {
   write_menu
   start_services
 
+  if [[ -n "$readiness_revision" ]]; then
+    check_readiness_node_runtime
+    write_install_record "$AGENT_DIR/INSTALL_REVISION" "$readiness_revision"
+    echo "READINESS_NODE_INSTALLED=$readiness_revision"
+  fi
   echo
   echo "DONE"
   echo "Agent URL for panel: http://$PUBLIC_IP:$NODE_AGENT_PORT"

@@ -38,6 +38,39 @@ sudo bash node/install-node.sh
 
 پس از نصب نود، `sudo Serena-node` را برای مدیریت اجرا کنید. Agent URL و توکن ایجادشده را در **Master → Nodes → Add Node** وارد کنید. فقط IP مستر باید به Agent و Control دسترسی داشته باشد.
 
+<a id="readiness-fresh-install"></a>
+
+### نصب تازهٔ نسخهٔ کاندید PR #36
+
+برای نصب یک نسخهٔ یکسان روی Master و Node، شناسهٔ کامل همان کامیت را مشخص کنید. این فرمان‌ها روی دو سرور تازه و جداگانه اجرا می‌شوند. روی هر دو سرور ابتدا Git و گواهی‌های CA را نصب کنید.
+
+<div dir="ltr" align="left">
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git ca-certificates
+git clone --branch fix/production-readiness-20261216 --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
+cd SORENA-OVP-PANEL
+rev=COMMIT_SHA
+git checkout --detach "$rev"
+```
+
+روی Master اجرا کن.
+
+```bash
+sudo bash install.sh --readiness "$rev"
+```
+
+روی Node اجرا کن.
+
+```bash
+sudo bash node/install-node.sh --readiness "$rev"
+```
+
+</div>
+
+بعد از موفقیت Master، گزینهٔ ۱۳ همان شاخهٔ اصلاحات را دنبال می‌کند. نسخهٔ نصب‌شدهٔ Master در `/opt/surena-releases/CURRENT` و نسخهٔ نصب کامل Node در `/opt/irangate-node-agent/INSTALL_REVISION` ثبت می‌شود. نصب‌کننده ابتدا تطابق سورس و وضعیت تازه بودن سرور را می‌سنجد و نسخه را بعد از بررسی سرویس‌ها ثبت می‌کند. این کاندید برای نصب آزمایشی است و وضعیت انتشار در [گزارش PR #36](PRODUCTION-READINESS-PR36.md) ثبت شده است.
+
 - [راهنمای کامل نصب و اتصال نود](../node/README.md)
 - [نصب آفلاین مستر (جایگزین اختیاری)](OFFLINE-RELEASE.md)
 - [ارتقا و مدیریت امن سرورهای موجود](EXISTING-SERVER-OPERATIONS.md)
@@ -69,6 +102,8 @@ sudo bash node/install-node.sh
 ```
 
 Manage it with `sudo Serena-node`. Register the output Agent URL and secret token under **Master → Nodes → Add Node**. Restrict administrative Node ports to the Master IP.
+
+For PR #36 candidate installs, use the same clean, pinned checkout of `fix/production-readiness-20261216` on both fresh servers. Pass `--readiness COMMIT_SHA` to `install.sh` on the Master and to `node/install-node.sh` on the Node. After the Master's health checks pass, option 13 follows the readiness channel. See the [candidate install commands](#readiness-fresh-install).
 
 - [Detailed Node setup and pairing](../node/README.md)
 - [Optional offline Master installer](OFFLINE-RELEASE.md)

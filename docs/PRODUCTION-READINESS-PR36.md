@@ -106,6 +106,12 @@ Use the `quota` and `quota-kernel` modes of `scripts/ikev2-final-lab/run-tests.s
 - The default-channel regression used temporary release and adoption records but read the host's actual `MENU_CHANNEL`. On an enrolled Master that selected the readiness branch while the fixture advertised the stable branch, stopping preflight before code installation.
 - Both menu fixtures now use an isolated release directory and temporary runtime paths. With a readiness channel mounted at the production path in a disposable, offline container, the original test reproduced the failure and the corrected suite passed. No change to the Master or node runtime code is required for this fix.
 
+## Stage 13 — pinned fresh installations
+
+- Both online role installers support `--readiness COMMIT_SHA` on a fresh server. They require a clean checkout of that exact commit from the readiness channel and record the installed revision after local health checks. The Master initializes `CURRENT` and `MENU_CHANNEL` for option 13. The Node records `INSTALL_REVISION` after the authenticated node control health check.
+- A candidate offline build embeds its update channel alongside the commit and checksums. The Master and Node install paths require matching bundle metadata when given a readiness pin. Offline resume retains the original commit. Candidate packages can be built as Actions artifacts without publishing the public Release.
+- The isolated tests exercise both real installer entry functions with mocked service operations, revision mismatches, dirty source, health failure, and protection against rerunning over an installed candidate. Full fresh installs on separate VPS instances remain a separate runtime check.
+
 ## Release gates still open
 
 - A hard quota shared across all tunnels and servers is not implemented. Measure distributed overshoot at multiple quota sizes and throughput rates before release.

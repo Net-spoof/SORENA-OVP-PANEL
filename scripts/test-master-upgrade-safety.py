@@ -429,6 +429,7 @@ curl() {
                 cat > "$3" <<'UPDATER'
 set -eu
 [[ "$1" == --apply && "$SURENA_EXPECTED_CURRENT" == "$(cat "$TEST_LEDGER")" ]]
+[[ "${SURENA_CONFIRM_LOCAL_ONLY:-0}" == "$TEST_LOCAL_ONLY" ]]
 [[ "$TEST_APPLY_FAIL" == 0 ]] || exit 7
 printf '%s\n' "$2" > "$TEST_LEDGER"
 UPDATER
@@ -441,10 +442,11 @@ UPDATER
 }
 '''
 
-    def run_menu(*args, answer="", refused="", fail=False, branch=channel, remote=tip):
+    def run_menu(*args, answer="", refused="", fail=False, branch=channel, remote=tip, local_only=False):
         calls.write_text("")
         env = dict(os.environ, TEST_TIP=remote, TEST_BRANCH=branch, TEST_CALLS=str(calls),
-                   TEST_LEDGER=str(ledger), TEST_REFUSED_BASE=refused, TEST_APPLY_FAIL=str(int(fail)))
+                   TEST_LEDGER=str(ledger), TEST_REFUSED_BASE=refused, TEST_APPLY_FAIL=str(int(fail)),
+                   TEST_LOCAL_ONLY=str(int(local_only)))
         return subprocess.run(["bash", "-c", stubs + fixture + '\nmanaged_update_panel "$@"', "menu", *args],
                               text=True, input=answer, env=env, capture_output=True, timeout=10)
 
@@ -467,7 +469,10 @@ UPDATER
     checked = run_menu("check")
     assert checked.returncode == 0 and f"Latest source: {tip}" in checked.stdout
     assert "updater" not in calls.read_text() and ledger.read_text() == pinned + "\n"
-    updated = run_menu("apply", answer="y\n")
+    (root / "webpanel.env").write_text("PANEL_DOMAIN=\nSUBSCRIPTION_PUBLIC_HOST=127.0.0.1\nSUBSCRIPTION_SCHEME=http\n")
+    assert "cancelled" in run_menu("apply", answer="n\n", local_only=True).stdout
+    assert "updater" not in calls.read_text()
+    updated = run_menu("apply", answer="y\n", local_only=True)
     assert updated.returncode == 0 and ledger.read_text() == tip + "\n", updated.stderr
     configured.unlink()
     assert run_menu("enroll", tip, answer="y\n").returncode == 0

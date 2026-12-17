@@ -16,6 +16,8 @@ on:
       - deploy/master/systemd/**
       - deploy/master/ikev2/**
       - install.sh
+      - scripts/fresh-install-release.sh
+      - scripts/test-fresh-install-release.sh
       - scripts/repair-surena-telegram-backup-branding.sh
       - scripts/upgrade-surena-master-safe.sh
       - scripts/repair/**
@@ -34,6 +36,8 @@ on:
     paths:
       - .github/workflows/irangate-offline-release.yml
       - scripts/offline/**
+      - scripts/fresh-install-release.sh
+      - scripts/test-fresh-install-release.sh
       - scripts/repair/**
       - deploy/master/scripts/**
       - deploy/master/systemd/**
@@ -180,7 +184,11 @@ jobs:
           # Verify this .run actually bundles the exact current commit, not
           # a stale pre-update UI, PKI handler or CLI source.
           test "$(cat "$RUNNER_TEMP/offline-smoke/offline-assets/source-commit")" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF" == refs/heads/fix/production-readiness-20261216 ]]; then
+            test "$(cat "$RUNNER_TEMP/offline-smoke/offline-assets/update-channel")" = "${GITHUB_REF#refs/heads/}"
+          fi
           bash "$RUNNER_TEMP/offline-smoke/scripts/offline/verify-release-content.sh" "$RUNNER_TEMP/offline-smoke"
+          bash scripts/test-fresh-install-release.sh
           for file in \
             webpanel/frontend/clients.html \
             webpanel/frontend/routing.html \
@@ -245,6 +253,7 @@ jobs:
 
       # Direct Release uploads avoid GitHub Actions artifact-storage quota.
       - name: Upload verified offline bundle to draft GitHub Release
+        if: github.ref != 'refs/heads/fix/production-readiness-20261216'
         env:
           GH_TOKEN: ${{ secrets.SURENA_RELEASE_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
@@ -279,7 +288,7 @@ jobs:
     name: Verify offline assets and publish Release
     needs: build
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/fix/production-readiness-20261216'
     steps:
       - name: Verify all three OS packages and publish
         env:

@@ -55,6 +55,8 @@
 
 **فقط نصب تازه روی AMD64**؛ برای ارتقای پنل دارای کاربر یا ARM64 نیست. [آموزش نصب](docs/OFFLINE-RELEASE.md) · [آرشیو نسخه‌ها](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases)
 
+برای نسخهٔ کاندید PR #36 روی Master و Node به [نصب تازه با شناسهٔ دقیق نسخه](docs/installation.md#readiness-fresh-install) مراجعه کنید.
+
 ### 🖥️ نصب آنلاین پنل مرکزی (Master)
 
 **پیش‌نیازها:** سرور تازه با Ubuntu **22.04 یا 24.04**، معماری **amd64**، دسترسی `root` یا `sudo`، اینترنت، `systemd` و دستگاه `TUN` فعال.

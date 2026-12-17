@@ -51,6 +51,7 @@ require_text deploy/master/scripts/irangate-install-maintenance-guards 'irangate
 require_text scripts/apply-panel-extras.sh 'irangate-install-logrotate-access'
 require_text scripts/upgrade-surena-master-safe.sh 'irangate-install-logrotate-access'
 require_file scripts/offline/install-master-from-bundle.sh
+require_file scripts/fresh-install-release.sh
 require_file pkg/cmd/root.go
 require_file webpanel/backend/api.go
 require_file node/install-node.sh
@@ -58,6 +59,7 @@ require_file node/easyrsa-compat.py
 require_text node/install-node.sh 'irangate-node-pki-compat'
 require_file node/upgrade-pki-safe.py
 require_text scripts/offline/install-master-from-bundle.sh 'node/install-node.sh" --offline'
+require_text scripts/offline/install-master-from-bundle.sh 'register_readiness_master "$READINESS_REVISION"'
 
 # Correct Sanaei-inspired responsive layout + no dependence on cached CSS.
 require_text webpanel/frontend/clients.html 'css/clients-panel-v3.css?v=sanaei-20261025-v1'

@@ -11,13 +11,28 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 die() { echo "[SURENA Offline][ERROR] $*" >&2; exit 1; }
 info() { echo "[SURENA Offline] $*"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"; }
-MODE="${2:-}"
-case "$MODE" in
-    ""|--resume|--node) ;;
-    *) die "Unknown option: $MODE (supported: --resume or --node)" ;;
-esac
+shift
+MODE=""
+READINESS_REVISION=""
+while (( $# )); do
+    case "$1" in
+        --resume|--node)
+            [[ -z "$MODE" ]] || die "Choose either --resume or --node"
+            MODE="$1"
+            ;;
+        --readiness)
+            [[ -z "$READINESS_REVISION" && "${2:-}" =~ ^[a-f0-9]{40}$ ]] ||
+                die "Specify one full commit after --readiness"
+            READINESS_REVISION="$2"
+            shift
+            ;;
+        *) die "Unknown option: $1 (supported: --resume, --node, --readiness COMMIT_SHA)" ;;
+    esac
+    shift
+done
 STATE_DIR="/var/lib/irangate-offline"
 STATE_FILE="$STATE_DIR/install.env"
+READINESS_RECORD="$STATE_DIR/readiness-revision"
 CREDENTIALS="/root/irangate-offline-initial-credentials.txt"
 if [[ "$MODE" == "--resume" && ! -s "$STATE_FILE" ]]; then
     die "No resumable offline install on this server"
@@ -69,6 +84,28 @@ else
     die "Payload SHA256SUMS missing"
 fi
 
+if [[ -n "$READINESS_REVISION" || ( "$MODE" != "--node" && ( -e "$READINESS_RECORD" || -L "$READINESS_RECORD" ) ) ]]; then
+    source "$ROOT/scripts/fresh-install-release.sh"
+    if [[ "$MODE" == "--resume" && -z "$READINESS_REVISION" ]]; then
+        [[ -f "$READINESS_RECORD" && ! -L "$READINESS_RECORD" ]] || die "Readiness resume record invalid"
+        READINESS_REVISION="$(cat "$READINESS_RECORD")"
+    fi
+    verify_readiness_bundle_source "$ROOT" "$READINESS_REVISION" || die "Readiness payload verification failed"
+    if [[ "$MODE" == "--resume" ]]; then
+        check_install_record "$READINESS_RECORD" "$READINESS_REVISION" || die "Resume requires the original pinned payload"
+        [[ ! -e "$STATE_DIR/complete" ]] || die "Readiness installation already completed"
+        if [[ -e /opt/surena-releases/CURRENT || -L /opt/surena-releases/CURRENT ]]; then
+            check_install_record /opt/surena-releases/CURRENT "$READINESS_REVISION" ||
+                die "An unrelated Master release has already been installed"
+        fi
+    elif [[ "$MODE" != "--node" ]]; then
+        check_fresh_install_paths /opt/surena-releases/CURRENT /opt/surena-releases/MENU_CHANNEL ||
+            die "Use the existing-server upgrade"
+        install -d -m 0700 "$STATE_DIR"
+        write_install_record "$READINESS_RECORD" "$READINESS_REVISION" || die "Cannot save the pinned install revision"
+    fi
+fi
+
 info "Installing local Ubuntu packages: no external repository access"
 APTROOT="$(mktemp -d /tmp/irangate-offline-apt.XXXXXX)"
 trap 'rm -rf "$APTROOT"' EXIT
@@ -89,7 +126,11 @@ apt-get "${APT_OPTS[@]}" update
 if [[ "$MODE" == "--node" ]]; then
     info "Installing only node dependencies from the verified local bundle"
     apt-get "${APT_OPTS[@]}" install -y --no-install-recommends openvpn easy-rsa curl jq python3 python3-pip iptables netcat-openbsd openssl util-linux iproute2 iputils-ping procps ca-certificates
-    bash "$ROOT/node/install-node.sh" --offline
+    node_args=()
+    if [[ -n "$READINESS_REVISION" ]]; then
+        node_args+=(--readiness "$READINESS_REVISION")
+    fi
+    bash "$ROOT/node/install-node.sh" --offline "${node_args[@]}"
     exit 0
 fi
 mapfile -t REQUIRED < <(grep -vE '^($|#)' "$ROOT/offline-assets/apt-required.txt")
@@ -516,6 +557,11 @@ run_stage extras install_extras_stage
 run_stage panel-manager install_panel_manager
 run_stage openvpn-runtime fix_openvpn_runtime
 run_stage verification check_final_services
+if [[ -n "$READINESS_REVISION" ]]; then
+    check_readiness_master_runtime "$WEBPANEL_PORT" || die "Readiness runtime verification failed"
+    register_readiness_master "$READINESS_REVISION" || die "Unable to register the installed Master release"
+    info "READINESS_MASTER_INSTALLED=$READINESS_REVISION"
+fi
 touch "$STATE_DIR/complete"
 info "OFFLINE MASTER INSTALL COMPLETE"
 if [[ -n "$PANEL_DOMAIN" ]]; then

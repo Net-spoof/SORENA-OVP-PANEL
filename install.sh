@@ -2249,13 +2249,26 @@ apply_panel_extras_if_available() {
 }
 
 main() {
+    local readiness_revision=""
+    check_root
+    if (( $# )); then
+        if [[ "$#" != 2 || "$1" != --readiness ]]; then
+            echo "Usage: install.sh [--readiness COMMIT_SHA]" >&2
+            return 2
+        fi
+        readiness_revision="$2"
+        source "$SCRIPT_DIR/scripts/fresh-install-release.sh"
+        verify_readiness_git_source "$SCRIPT_DIR" "$readiness_revision"
+        check_fresh_install_paths /etc/irangate/webpanel.env /etc/irangate-db.env /etc/irangate-node-agent.env \
+            /etc/openvpn/server.conf /etc/openvpn/server/server.conf /etc/openvpn/easy-rsa/pki/ca.crt \
+            /opt/surena-releases/CURRENT /opt/surena-releases/MENU_CHANNEL
+    fi
     display_banner
     touch "$LOG_FILE"
     chmod 644 "$LOG_FILE"
     log_info "=== IranGate Complete Installation Started ==="
     log_info "Log file: $LOG_FILE"
     echo ""
-    check_root
     if [[ -e /etc/surena-node-uuid-persistent-lab.json || -L /etc/surena-node-uuid-persistent-lab.json ]]; then
         log_error "Active UUID accounting requires the safe code upgrader, not a fresh installation"
         exit 1
@@ -2294,9 +2307,18 @@ main() {
     fix_openvpn_runtime
 
     if ! test_services; then
+        if [[ -n "$readiness_revision" ]]; then
+            log_error "Master runtime did not pass installation checks"
+            return 1
+        fi
         log_warn "Installation completed with service warnings"
     fi
 
+    if [[ -n "$readiness_revision" ]]; then
+        check_readiness_master_runtime "$WEBPANEL_PORT"
+        register_readiness_master "$readiness_revision"
+        log_info "READINESS_MASTER_INSTALLED=$readiness_revision"
+    fi
     show_final_summary
     log_info "=== Installation Completed ==="
 }
