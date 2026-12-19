@@ -18,7 +18,7 @@
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git ca-certificates
-git clone --branch fix/production-readiness-20261216 --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
+git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
 cd SORENA-OVP-PANEL
 rev=COMMIT_SHA
 git checkout --detach "$rev"

@@ -58,9 +58,9 @@ bash "$tmp" --update-readiness "$rev"
 
 </div>
 
-این مسیر کامیت را با شاخهٔ `fix/production-readiness-20261216` و نسخهٔ نصب‌شده مقایسه می‌کند. پس از تأیید اپراتور، ارتقا بررسی سلامت و بکاپ رمزنگاری‌شده را اجرا می‌کند و در صورت شکست پس از تغییر کد، Rollback را آغاز می‌کند. بعد از موفقیت ارتقا، گزینهٔ ۱۳ همان شاخه را برای این نصب دنبال می‌کند. وضعیت آمادگی این کاندید برای Production در گزارش PR ثبت شده است. [گزارش پیشرفت](PRODUCTION-READINESS-PR36.md)
+این مسیر کامیت را با شاخهٔ `l2tp-dev` و نسخهٔ نصب‌شده مقایسه می‌کند. پس از تأیید اپراتور، ارتقا بررسی سلامت و بکاپ رمزنگاری‌شده را اجرا می‌کند و در صورت شکست پس از تغییر کد، Rollback را آغاز می‌کند. بعد از موفقیت ارتقا، گزینهٔ ۱۳ همان شاخه را برای این نصب دنبال می‌کند. وضعیت آمادگی این کاندید برای Production در گزارش PR ثبت شده است. [گزارش پیشرفت](PRODUCTION-READINESS-PR36.md)
 
-### ارتقای Master و Nodeها به کاندید PR #37
+### ارتقای Master و Nodeها به نسخهٔ نهایی
 
 > **بله، همهٔ Nodeها هم باید در همان پنجرهٔ نگهداری ارتقا پیدا کنند.** Master جدید برای عملیات کنترلی Node فقط `POST` می‌فرستد و Node جدید درخواست تغییردهنده با `GET` را رد می‌کند؛ حسابداری نهایی UUID، توکن قوی و allowlist هم روی Node فعال می‌شود. تا وقتی هر دو طرف ارتقا پیدا نکرده‌اند، قطع/مسدودسازی روی Node ممکن است pending بماند. قبل از شروع از پنل بکاپ رمزنگاری‌شده بگیرید و روی هر Node ابتدا preflight بخش Node را اجرا کنید. این کاندید هنوز تست staging زندهٔ Master+Node را نگذرانده است.
 
@@ -71,9 +71,9 @@ bash "$tmp" --update-readiness "$rev"
 ```bash
 sudo bash -c '
 set -euo pipefail
-rev="$(git ls-remote --exit-code https://github.com/Net-spoof/SORENA-OVP-PANEL.git refs/heads/fix/production-blockers-20261218 | awk "{print \$1}")"
+rev="$(git ls-remote --exit-code https://github.com/Net-spoof/SORENA-OVP-PANEL.git refs/heads/l2tp-dev | awk "{print \$1}")"
 [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-echo "PR #37 commit: $rev"
+echo "Final commit: $rev"
 tmp="$(mktemp)"
 trap "rm -f -- \"$tmp\"" EXIT
 curl -fsSL --proto "=https" --proto-redir "=https" --retry 2 --connect-timeout 15 --max-time 120 \
@@ -92,7 +92,7 @@ bash "$tmp" --update-production-blockers "$rev"
 ```bash
 sudo apt-get update && sudo apt-get install -y git ca-certificates python3
 rm -rf /root/SORENA-OVP-PANEL-update
-git clone --branch fix/production-blockers-20261218 --single-branch \
+git clone --branch l2tp-dev --single-branch \
   https://github.com/Net-spoof/SORENA-OVP-PANEL.git /root/SORENA-OVP-PANEL-update
 cd /root/SORENA-OVP-PANEL-update
 sudo python3 node/upgrade-pki-safe.py --master-allowlist <MASTER_IP_OR_CIDR>

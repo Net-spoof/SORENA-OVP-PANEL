@@ -17,13 +17,13 @@
 | ارتقای پنل نصب‌شده و بازیابی | [راهنمای عملیات سرور موجود](docs/EXISTING-SERVER-OPERATIONS.md) |
 | وضعیت تست و آمادگی انتشار | [گزارش PR #36](docs/PRODUCTION-READINESS-PR36.md) |
 
-### نصب سریع نسخهٔ کاندید
+### نصب سریع نسخهٔ نهایی
 
 روی هر سرور تازه یک‌بار مرحلهٔ دریافت سورس را اجرا کنید. شناسهٔ کامل همان نسخهٔ `readiness-*` را از [Releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) بردارید و روی مستر و همهٔ نودها استفاده کنید. نصب آنلاین به اینترنت و Ubuntu 22.04 یا 24.04 روی AMD64 نیاز دارد.
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git ca-certificates
-git clone --branch fix/production-readiness-20261216 --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
+git clone --branch l2tp-dev --single-branch https://github.com/Net-spoof/SORENA-OVP-PANEL.git
 cd SORENA-OVP-PANEL
 rev=COMMIT_SHA
 git checkout --detach "$rev"
@@ -54,6 +54,6 @@ SURENA manages users, quotas, subscriptions, resellers, routes and Backup V2. De
 | Upgrade or recover an existing deployment | [Existing server operations](docs/EXISTING-SERVER-OPERATIONS.md) |
 | Check deployment and release gates | [PR #36 progress](docs/PRODUCTION-READINESS-PR36.md) |
 
-This branch tracks the PR #36 candidate. Use the full source commit from the same `readiness-*` pre-release for all hosts. Each offline installer supports both roles and includes a SHA-256 file. [Candidate downloads](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) · [Stable download channel](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest)
+This is the final release branch. Use the full source commit from the same `readiness-*` pre-release for all hosts. Each offline installer supports both roles and includes a SHA-256 file. [Candidate downloads](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) · [Stable download channel](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest)
 
 [MIT License](MIT-LICENSE) · [Node administration](node/README.md) · [Telegram support](https://t.me/NET_SPOOF)
