@@ -2027,9 +2027,10 @@ def irangate_parse_status_file():
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
-            if not line.startswith("CLIENT_LIST,"):
+            if not line.startswith(("CLIENT_LIST,", "CLIENT_LIST\t")):
                 continue
-            parts = line.split(",")
+            # status-version 3 is tab-separated; version 2 uses commas.
+            parts = line.split("\t") if "\t" in line else line.split(",")
             if len(parts) < 8:
                 continue
             def to_int(x):

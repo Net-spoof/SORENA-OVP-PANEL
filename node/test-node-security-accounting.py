@@ -145,8 +145,8 @@ def main():
         assert len(session_uuid) == 32
         # Agent live usage maps the status row to the same stable UUID.
         status.write_text(
-            "CLIENT_LIST,alice,192.0.2.1:1234,10.88.0.2,,100,200,"
-            f"2026-01-01 00:00:00,{epoch},alice,1,1\n")
+            "CLIENT_LIST\talice\t192.0.2.1:1234\t10.88.0.2\t\t100\t200\t"
+            f"2026-01-01 00:00:00\t{epoch}\talice\t1\t1\n")
         live = agent["irangate_parse_status_file"]()
         assert live[0]["session_uuid"] == session_uuid
         assert agent["security_status"]()["accounting_version"] == 1
