@@ -9,7 +9,7 @@ jobs:
       SURENA_STAGING_CONFIRM: '1'
       SURENA_STAGING_PROBE_DIR: /opt/surena-staging/probes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Require exact deployed candidate and run live probes
         run: |
           test "$(cat /opt/surena-releases/CURRENT)" = "$GITHUB_SHA"

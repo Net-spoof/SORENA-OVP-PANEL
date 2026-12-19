@@ -17,6 +17,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: sudo apt-get update && sudo apt-get install -y wireguard-tools iproute2
       - run: sudo unshare --net python3 scripts/test-legacy-wireguard-network.py

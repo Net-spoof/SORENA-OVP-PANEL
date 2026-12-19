@@ -26,7 +26,7 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: sudo apt-get update && sudo apt-get install -y easy-rsa openssl openvpn
       - run: dpkg-query -W easy-rsa openssl; openssl version
       - run: bash -n node/install-node.sh && python3 -m py_compile node/easyrsa-compat.py node/upgrade-pki-safe.py deploy/master/scripts/irangate-node-migrate-restore
@@ -35,8 +35,8 @@ jobs:
   panel-node-identity:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: webpanel/backend/go.mod
       - working-directory: webpanel/backend
