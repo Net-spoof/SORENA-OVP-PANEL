@@ -3682,19 +3682,26 @@ managed_update_panel() (
     local api=https://api.github.com/repos/Net-spoof/SORENA-OVP-PANEL
     local branch=perf/pg-accounting-scale
     local readiness_branch=fix/production-readiness-20261216
+    local blockers_branch=fix/production-blockers-20261218
+    local enroll_option=--update-readiness
     local current latest baseline adopted_current adopted_rev extra response probe answer
     local work="" channel_tmp=""
     local local_only=0 prompt="Apply this exact revision in a maintenance window?"
     local -a fetch=(curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https')
-    if [[ "$mode" == enroll ]]; then
+    if [[ "$mode" == enroll || "$mode" == enroll-blockers ]]; then
+        if [[ "$mode" == enroll-blockers ]]; then
+            branch="$blockers_branch"
+            enroll_option=--update-production-blockers
+        else
+            branch="$readiness_branch"
+        fi
         [[ "$pinned" =~ ^[0-9a-f]{40}$ ]] ||
-            { echo "Usage: ovp-panel --update-readiness COMMIT_SHA" >&2; return 2; }
-        branch="$readiness_branch"
+            { echo "Usage: ovp-panel $enroll_option COMMIT_SHA" >&2; return 2; }
     elif [[ -e "$channel_file" || -L "$channel_file" ]]; then
         [[ -f "$channel_file" && ! -L "$channel_file" && "$(stat -c '%u:%a' "$channel_file")" == 0:600 ]] ||
             { echo "Invalid managed menu channel file." >&2; return 1; }
         branch="$(cat "$channel_file")"
-        [[ "$branch" == "$readiness_branch" ]] ||
+        [[ "$branch" == "$readiness_branch" || "$branch" == "$blockers_branch" ]] ||
             { echo "Unsupported managed menu channel." >&2; return 1; }
     fi
     [[ -f "$ledger" && ! -L "$ledger" && "$(stat -c %u "$ledger")" == 0 ]] ||
@@ -3724,30 +3731,32 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
     raise SystemExit("Non-fast-forward update refused")
 ' "$1"
     }
-    if [[ "$mode" == enroll && "$pinned" != "$latest" ]]; then
+    if [[ ( "$mode" == enroll || "$mode" == enroll-blockers ) && "$pinned" != "$latest" ]]; then
         require_update_ancestor "$pinned" "$latest" ||
-            { echo "The pinned commit is outside the readiness channel." >&2; return 1; }
+            { echo "The pinned commit is outside the selected update channel." >&2; return 1; }
         latest="$pinned"
     fi
-    if [[ "$mode" == enroll && "$latest" == "$baseline" ]]; then
+    if [[ ( "$mode" == enroll || "$mode" == enroll-blockers ) && "$latest" == "$baseline" ]]; then
         # A component adoption record alone does not install the new menu.
         baseline="$current"
     fi
     echo "Update channel: $branch"
     echo "Full installed release: $current"
     echo "Update reference: $baseline"
-    if [[ "$mode" == enroll ]]; then
+    if [[ "$mode" == enroll || "$mode" == enroll-blockers ]]; then
         echo "Pinned candidate: $latest"
     else
         echo "Latest source: $latest"
     fi
     if [[ "$branch" == "$readiness_branch" ]]; then
         echo "PR #36 candidate channel. Production readiness has not been verified."
+    elif [[ "$branch" == "$blockers_branch" ]]; then
+        echo "PR #37 candidate channel. Production readiness has not been verified; update every Node in the same maintenance window."
     fi
     if [[ "$baseline" != "$current" ]]; then
         echo "Reference includes explicitly adopted component updates; CURRENT is not rewritten."
     fi
-    if [[ "$latest" == "$baseline" && "$mode" != enroll ]]; then
+    if [[ "$latest" == "$baseline" && "$mode" != enroll && "$mode" != enroll-blockers ]]; then
         echo "No newer source commit on the configured channel. No services changed."
         echo "MANAGED_UPDATE_NO_NEW_SOURCE"
         return 0
@@ -3796,13 +3805,17 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
         SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest" </dev/null
     fi
     [[ "$(cat "$ledger")" == "$latest" ]] || { echo "Release ledger not updated." >&2; return 1; }
-    if [[ "$mode" == enroll ]]; then
-        grep -Fq -- '--update-readiness)' /usr/local/bin/ovp-panel ||
-            { echo "Installed menu does not support the readiness channel." >&2; return 1; }
+    if [[ "$mode" == enroll || "$mode" == enroll-blockers ]]; then
+        grep -Fq -- "$enroll_option)" /usr/local/bin/ovp-panel ||
+            { echo "Installed menu does not support the selected update channel." >&2; return 1; }
         channel_tmp="$(mktemp "$channel_file.XXXXXXXX")"
-        printf '%s\n' "$readiness_branch" > "$channel_tmp"
+        printf '%s\n' "$branch" > "$channel_tmp"
         mv -T -- "$channel_tmp" "$channel_file"
-        echo "MANAGED_READINESS_CHANNEL_ENABLED"
+        if [[ "$mode" == enroll-blockers ]]; then
+            echo "MANAGED_PRODUCTION_BLOCKERS_CHANNEL_ENABLED"
+        else
+            echo "MANAGED_READINESS_CHANNEL_ENABLED"
+        fi
     fi
     echo "MANAGED_MENU_UPDATE=PASS"
 )
@@ -4572,6 +4585,11 @@ case "${1:-}" in
         managed_update_panel enroll "$2"
         ;;
 
+    --update-production-blockers)
+        [[ "$#" -eq 2 ]] || { echo "Usage: ovp-panel --update-production-blockers COMMIT_SHA" >&2; exit 2; }
+        managed_update_panel enroll-blockers "$2"
+        ;;
+
     --restore-replaced-node)
         /usr/local/bin/irangate-node-migrate-restore
         ;;
@@ -4593,7 +4611,7 @@ case "${1:-}" in
         ;;
 
     *)
-        echo "Usage: ovp-panel [--check-update|--update-readiness COMMIT_SHA|--rebuild-nginx|--restore-replaced-node]"
+        echo "Usage: ovp-panel [--check-update|--update-readiness COMMIT_SHA|--update-production-blockers COMMIT_SHA|--rebuild-nginx|--restore-replaced-node]"
         exit 2
         ;;
 esac

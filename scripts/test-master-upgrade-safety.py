@@ -402,7 +402,7 @@ with tempfile.TemporaryDirectory() as tmp:
     calls = root / "calls"
     ledger.write_text(stable + "\n")
     (root / "tick").write_text("WIREGUARD_TOOL")
-    (root / "menu").write_text("--update-readiness)")
+    (root / "menu").write_text("--update-readiness) --update-production-blockers)")
     fixture = managed_menu_fixture(root)
     stubs = r'''
 git() {
@@ -482,6 +482,17 @@ UPDATER
     assert run_menu("check").returncode != 0
     configured.unlink()
     assert run_menu("check", branch="perf/pg-accounting-scale").returncode == 0
+    # PR #37 channel: same pinned/fast-forward contract, separate channel file.
+    blockers = "fix/production-blockers-20261218"
+    ledger.write_text(stable + "\n")
+    if configured.exists(): configured.unlink()
+    applied = run_menu("enroll-blockers", pinned, answer="y\n", branch=blockers, local_only=True)
+    assert applied.returncode == 0, applied.stderr
+    assert "MANAGED_PRODUCTION_BLOCKERS_CHANNEL_ENABLED" in applied.stdout
+    assert ledger.read_text() == pinned + "\n"
+    assert configured.read_text() == blockers + "\n"
+    checked = run_menu("check", branch=blockers)
+    assert checked.returncode == 0 and f"Latest source: {tip}" in checked.stdout
 print("MANAGED_MENU_READINESS_CHANNEL=PASS")
 
 assert 'SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest"' in managed

@@ -12,11 +12,11 @@ BIN=Path("/usr/local/bin")
 REVIEWED={
     # Keep exact old writers for rollback. The candidate changes IKE counter
     # watermarks, quota wakes and IKE final journals while retaining UUID identities and receipt fences.
-    "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094","bad9d295e83bec3237563956c3424a398b4efd68","b003cc09fe8b5d0d5c516bb8eb1af7e1676a6ebd","90907dc967499b599aceffb498f41f2dbe5b20f6","466219f2fa1a1d73f6ea97a94fe9730e4b07066d"),
-    "irangate-node-usage-sync.py":("9d3de4ac25fb85eb18fe669871f0aa7656be6159",),
+    "irangate-pg-usage-tick.py":("956c8ef8ba08f30d4937e9d8ded2efefb69a2fab","97b313808ac70f8a1fe853c00aff23b7be687094","bad9d295e83bec3237563956c3424a398b4efd68","b003cc09fe8b5d0d5c516bb8eb1af7e1676a6ebd","90907dc967499b599aceffb498f41f2dbe5b20f6","466219f2fa1a1d73f6ea97a94fe9730e4b07066d","c0507484181ca54af35d4165657a2dffcbfb14db"),
+    "irangate-node-usage-sync.py":("9d3de4ac25fb85eb18fe669871f0aa7656be6159","0864df37b541876c99fafd5461851731edc89af2"),
     # Preserve the UUID backup format. The candidate adds a separate IKE journal checkpoint.
-    "irangate-backup-v2-export.py":("fe4ee1c822af0d2fc8dae6db0cfaa31e0aa77165","ce2cb28e296bdf0c1aa388b1a4bb4a012c8c51e3","e4511637eeaf406bbdd44d47d3ac3f6e21aba3d0","60b1dca636feb1df076073e299858299b9ccca8c"),
-    "irangate-backup-v2-import.py":("54572ccc88f80bfeb592fd76e29bbb231bc33cf0","d40253b7c18c249214c44cb84e80ae2ec1dc11dd","32a2290e4c72c4f2f6b30f90180ff0ec2e904b4f"),
+    "irangate-backup-v2-export.py":("fe4ee1c822af0d2fc8dae6db0cfaa31e0aa77165","ce2cb28e296bdf0c1aa388b1a4bb4a012c8c51e3","e4511637eeaf406bbdd44d47d3ac3f6e21aba3d0","60b1dca636feb1df076073e299858299b9ccca8c","b1e03b72128df4dc04622e1ba074467b5df0a49a"),
+    "irangate-backup-v2-import.py":("54572ccc88f80bfeb592fd76e29bbb231bc33cf0","d40253b7c18c249214c44cb84e80ae2ec1dc11dd","32a2290e4c72c4f2f6b30f90180ff0ec2e904b4f","72866e3e50e92cb85b4a216bfdc10f0475ba772b"),
     "irangate-node-migrate-restore":("edff9343e692c655cfb0b897a4bf8cd55f0e4758","2b2c02a11857906ab532ebc680b12a470947e715"),
 }
 def blob(data):
@@ -29,7 +29,7 @@ def check_code(directory,reviewed=REVIEWED):
         if not path.is_file() or path.is_symlink() or blob(path.read_bytes()) not in accepted:
             raise RuntimeError("unreviewed UUID writer: "+name)
     if reviewed is REVIEWED:
-        new_import=blob((directory/"irangate-backup-v2-import.py").read_bytes())=="d40253b7c18c249214c44cb84e80ae2ec1dc11dd"
+        new_import=blob((directory/"irangate-backup-v2-import.py").read_bytes()) in ("d40253b7c18c249214c44cb84e80ae2ec1dc11dd","72866e3e50e92cb85b4a216bfdc10f0475ba772b")
         new_migrate=blob((directory/"irangate-node-migrate-restore").read_bytes())=="2b2c02a11857906ab532ebc680b12a470947e715"
         if new_import or new_migrate:
             module=directory/"irangate_uuid_maintenance.py"
