@@ -45,6 +45,58 @@ COMPACT_EXCLUDED_TABLE_DATA = (
 )
 
 
+# State copied live outside the DB checkpoint. If any of it changes while
+# the export runs, the archive could mix two panel generations (DB row
+# without cert, token mismatch, node set drift). Fingerprint before the
+# checkpoint and again after all copies; fail loudly so the operator
+# retries instead of receiving a torn "exact clone".
+MUTATION_SENSITIVE_PATHS = (
+    Path("/opt/irangate/database/clients"),
+    Path("/opt/irangate/database/settings.json"),
+    Path("/opt/irangate/webpanel/nodes.json"),
+    Path("/opt/irangate/webpanel/delegated_admins.json"),
+    Path("/opt/irangate/webpanel/admin.json"),
+    Path("/opt/irangate/webpanel/server.json"),
+    Path("/opt/irangate/webpanel/subscriptions.json"),
+    Path("/etc/openvpn/easy-rsa/pki/index.txt"),
+    Path("/etc/openvpn/easy-rsa/pki/serial"),
+    Path("/etc/openvpn/server/crl.pem"),
+    Path("/etc/irangate/webpanel.env"),
+)
+
+
+def mutation_fingerprint(paths=MUTATION_SENSITIVE_PATHS) -> str:
+    digest = hashlib.sha256()
+    for base in paths:
+        digest.update(str(base).encode() + b"\0")
+        if base.is_dir() and not base.is_symlink():
+            entries = sorted(
+                (item for item in base.rglob("*") if item.is_file() and not item.is_symlink()),
+                key=lambda item: item.relative_to(base).as_posix(),
+            )
+        elif base.is_file() and not base.is_symlink():
+            entries = [base]
+        else:
+            digest.update(b"absent\0")
+            continue
+        for item in entries:
+            digest.update(item.relative_to(base).as_posix().encode() if base.is_dir() else b"file")
+            digest.update(b"\0")
+            with item.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def require_no_mutation(before: str, after: str) -> None:
+    if before != after:
+        raise RuntimeError(
+            "panel state changed during backup export (client/admin/node/PKI "
+            "mutation); archive would be torn, retry the backup"
+        )
+
+
 def backup_profile() -> str:
     profile = os.environ.get(
         "IRANGATE_BACKUP_PROFILE", "compact"
@@ -118,55 +170,148 @@ def systemctl_is_active(unit: str) -> bool:
     return result.returncode == 0
 
 
+def isolated_lab_identity(name):
+    import stat
+
+    path = Path("/etc/surena-lab-" + name)
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
+        raise RuntimeError("Invalid root-only lab identity file")
+    value = path.read_text().strip()
+    if not value:
+        raise RuntimeError("Empty lab identity file")
+    return value
+
+
+def capture_uuid_lab_checkpoint(stage,cur):
+    """Save both DB activation and node evidence in the same backup boundary."""
+    marker=Path("/etc/surena-node-uuid-persistent-lab.json")
+    cur.execute("SELECT to_regclass('public.surena_node_uuid_mode')")
+    if cur.fetchone()[0] is None:
+        if os.path.lexists(marker):
+            raise RuntimeError("UUID marker without database mode")
+        return False
+    cur.execute("SELECT node_id,not_before,machine_id FROM public.surena_node_uuid_mode")
+    modes=cur.fetchall()
+    if not modes and not os.path.lexists(marker):return False
+    if len(modes)!=1 or not marker.is_file() or marker.is_symlink() or marker.stat().st_uid!=0 or marker.stat().st_mode & 0o077:
+        raise RuntimeError("Invalid UUID backup mode")
+    node_id,epoch,machine=modes[0]
+    mode=dict(node_id=node_id,not_before=epoch,machine_id=machine)
+    if (node_id!="sweden-qa" or socket.gethostname()!=isolated_lab_identity("hostname") or
+            Path("/etc/surena-isolated-test").read_text().strip()!=machine or
+            Path("/etc/machine-id").read_text().strip()!=machine or
+            json.loads(marker.read_text())!=mode):
+        raise RuntimeError("UUID backup host or mode mismatch")
+    nodes=load_node_records(Path("/opt/irangate/webpanel/nodes.json"))
+    matches=[n for n in nodes if n.get("id")==node_id]
+    if len(matches)!=1:raise RuntimeError("Missing UUID node")
+    n=matches[0]
+    if (n.get("agent_url")!="http://127.0.0.1:8091" or n.get("public_ip")!=isolated_lab_identity("node-ip")
+            or not n.get("enabled") or n.get("is_local") or not n.get("token")):
+        raise RuntimeError("UUID node identity changed")
+    req=urllib.request.Request("http://127.0.0.1:5024/accounting/lab-journal-checkpoint",
+            headers={"Authorization":"Bearer "+n["token"],"Cache-Control":"no-cache"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=5) as response:
+        raw=response.read(12*1024*1024+1)
+    if len(raw)>12*1024*1024:raise RuntimeError("UUID journal response too large")
+    obj=json.loads(raw)
+    if (obj.get("success") is not True or obj.get("capture_only") is not True
+            or obj.get("version")!=1 or obj.get("complete") is not True or not isinstance(obj.get("records"),list)
+            or len(obj["records"])>4096):
+        raise RuntimeError("Invalid UUID journal checkpoint")
+    records=obj["records"]
+    seen=set()
+    # Independently match each main DB ACK in the activated generation
+    # to the exported transaction's committed counter watermark.
+    receipts={}
+    for rec in records:
+        token=rec.get("event_id")
+        if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token) or token in seen:
+            raise RuntimeError("Invalid or duplicate UUID archive record")
+        seen.add(token)
+        for key in ("pending","receipt"):
+            if key not in rec:continue
+            data=rec[key];event=data["event"];start=data["start"];final=data["raw_final"]
+            if (event["event_id"]!=token or start["token"]!=token or final["final_accounting_id"]!=token
+                    or start.get("closed") is not True or final.get("connected") is not False
+                    or final["client_name"]!=event["client_name"]
+                    or (event["bytes_received"],event["bytes_sent"],event["total_bytes"]) !=
+                       (final["current_received"],final["current_sent"],final["current_total"])
+                    or any(type(event[k]) is not int or event[k]<0 for k in ("bytes_received","bytes_sent","total_bytes"))
+                    or event["bytes_received"]+event["bytes_sent"]!=event["total_bytes"]):
+                raise RuntimeError("UUID archive evidence mismatch")
+            if key=="receipt" and data.get("kind")=="main-lab-ack-v1" and event["connected_since_time_t"]>=epoch:
+                identity=[event["client_name"],event["connected_since_time_t"],event["real_address"],event["virtual_ip"]]
+                fp="node-uuid-final:"+hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest()
+                receipts[node_id+"@v7-"+token]=(event["client_name"],fp,event["bytes_received"],event["bytes_sent"],event["total_bytes"],False)
+        if "pending" not in rec and "receipt" not in rec:raise RuntimeError("Empty UUID evidence")
+    if receipts:
+        cur.execute("""SELECT source_id,client_name,session_fingerprint,rx_bytes,tx_bytes,total_bytes,connected
+            FROM public.traffic_sources WHERE source_id=ANY(%s)""",(sorted(receipts),))
+        found={r[0]:r[1:] for r in cur.fetchall()}
+        if found!=receipts:raise RuntimeError("UUID ACK missing from exported database snapshot")
+    target=stage/"config/node-uuid-lab"
+    target.mkdir(parents=True,mode=0o700)
+    for name,value in (("mode.json",mode),("journal.json",obj)):
+        path=target/name;path.write_text(json.dumps(value,separators=(",",":")))
+        path.chmod(0o600)
+    log("UUID_NODE_JOURNAL_CHECKPOINT records="+str(len(records))+" committed_receipts="+str(len(receipts)))
+    return True
+
+
 @contextmanager
-def paused_sync_pipeline():
-    active_timers = [
-        unit
-        for unit in TIMER_UNITS
-        if systemctl_is_active(unit)
-    ]
+def live_accounting_checkpoint(stage,
+        tick_lock_path=Path("/run/lock/irangate-pg-usage-tick.lock"),
+        wg_state=Path("/etc/irangate/wireguard-master.json"),
+        wg_lock_path=Path("/run/lock/irangate-wireguard.lock")):
+    """Export a stable DB view and durable counters without stopping services.
 
-    log("pausing sync/enforcement timers")
-
-    try:
-        for unit in active_timers:
-            subprocess.run(
-                [
-                    "systemctl",
-                    "stop",
-                    unit,
-                ],
-                check=True,
-            )
-
-        for unit in SERVICE_UNITS:
-            subprocess.run(
-                [
-                    "systemctl",
-                    "stop",
-                    unit,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-
-        yield
-
-    finally:
-        log("resuming sync/enforcement timers")
-
-        for unit in active_timers:
-            subprocess.run(
-                [
-                    "systemctl",
-                    "start",
-                    unit,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+    The usage tick's filesystem lock excludes concurrent counter commits
+    only during the small checkpoint. PostgreSQL MVCC keeps the exported
+    snapshot stable while normal ticks/enforcement continue during pg_dump,
+    remote downloads and compression.
+    """
+    import psycopg2
+    db=read_env_file(DB_ENV_FILE)
+    # No systemctl stop/restart: the WG unit BindsTo the accounting timer.
+    if systemctl_is_active("irangate-wireguard.service") or Path("/var/lib/surena-openvpn-accounting/enabled").is_file():
+        subprocess.run(["systemctl","start","irangate-pg-usage-tick.service"],check=True,timeout=60)
+    with psycopg2.connect(db["IRANGATE_DB_DSN"],connect_timeout=5) as conn:
+        conn.set_session(isolation_level="REPEATABLE READ",readonly=True)
+        with tick_lock_path.open("a") as lock:
+            deadline=time.monotonic()+15
+            while True:
+                try:
+                    fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError("Accounting checkpoint busy; retry backup")
+                    time.sleep(.1)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL statement_timeout='5s'")
+                    cur.execute("SELECT pg_export_snapshot()")
+                    snapshot=cur.fetchone()[0]
+                    capture_uuid_lab_checkpoint(stage,cur)
+                if wg_state.is_file():
+                    with wg_lock_path.open("a") as wg_lock:
+                        # Refuse contention rather than holding the tick lock
+                        # while waiting on a long configuration operation.
+                        fcntl.flock(wg_lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        dst=stage/"config/wireguard-master.json"
+                        copy_optional(wg_state,dst)
+                        dst.chmod(0o600)
+                # The final journal is copied before acknowledging any more
+                # events; the snapshot may include an event already committed
+                # but not yet removed. Its stable token makes replay safe.
+                final_present=copy_final_accounting_spool(stage)
+                copy_ikev2_final_spool(stage)
+                traffic_present=copy_traffic_state(stage)
+            finally:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+        yield snapshot,final_present,traffic_present
 
 
 def copy_optional(
@@ -286,6 +431,13 @@ def copy_traffic_state(stage: Path) -> bool:
         "ikev2_current_stats.json": "[]",
         "ikev2_last_seen.json": "{}",
     }
+    # These files describe completed accounting migrations, not live counters.
+    # Preserve only markers that genuinely exist in the source installation.
+    (dst/"accounting-markers-present.json").write_text("{}")
+    for version in range(2,7):
+        name = f"pg_usage_accounting_v{version}.marker"
+        if (src/name).is_file() and not (src/name).is_symlink():
+            shutil.copy2(src/name,dst/name)
 
     copied = False
 
@@ -354,6 +506,77 @@ def write_extras_checksums(root: Path) -> None:
     checksum_file.chmod(0o600)
 
 
+def copy_final_accounting_spool(stage):
+    # Only unacknowledged finals are needed on a restored server. All live
+    # OpenVPN sessions are terminated during restore and get new start IDs.
+    import irangate_local_snapshot as journal
+    source = journal.FINAL_SPOOL
+    if not (source/"enabled").is_file():
+        return False
+    target = stage/"config/openvpn-final-accounting"
+    target.mkdir(parents=True,mode=0o700)
+    for name in ("starts","finals"):
+        (target/name).mkdir(mode=0o700)
+    shutil.copy2(source/"enabled",target/"enabled")
+    shutil.copy2(source/"listener-map.json",target/"listener-map.json")
+    with journal.journal_lock(blocking=False):
+        deadline=time.monotonic()+4
+        pending=sorted((source/"finals").glob("*.json"))
+        if len(pending)>2048:
+            raise RuntimeError("OpenVPN final journal backlog too large for online backup")
+        events=journal.final_events(paths=pending)
+        if len(events)!=len(pending):
+            raise RuntimeError("Pending OpenVPN accounting events could not be validated")
+        for path,row in events:
+            if time.monotonic()>deadline:
+                raise RuntimeError("OpenVPN journal checkpoint exceeded 4 seconds; retry backup")
+            start=journal.tracked_start_path(row)
+            if start is None:
+                raise RuntimeError("OpenVPN final event has no matching start")
+            shutil.copy2(start,target/"starts"/start.name)
+            shutil.copy2(path,target/"finals"/path.name)
+    return True
+
+
+def copy_ikev2_final_spool(stage, runtime=Path("/opt/irangate/ikev2")):
+    source = runtime / "finals"
+    if not source.is_dir():
+        return
+    with (runtime / "stats_state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        paths = sorted(source.glob("*.json"))
+        if len(paths) > 2048:
+            raise RuntimeError("IKEv2 final journal backlog too large for online backup")
+        target = stage / "config/ikev2-final-accounting"
+        target.mkdir(parents=True, mode=0o700)
+        for path in paths:
+            if (path.is_symlink() or not path.is_file() or path.stat().st_size > 8192
+                    or not re.fullmatch(r"[a-f0-9]{64}\.json", path.name)
+                    or sha256_file(path) != path.stem):
+                raise RuntimeError("Invalid pending IKEv2 accounting event")
+            shutil.copy2(path, target / path.name)
+
+
+def copy_quarantine_evidence(stage, source=None):
+    """Copy immutable, non-billable evidence outside the live tick lock."""
+    import irangate_local_snapshot as journal
+    source=(source or journal.FINAL_SPOOL)/"starts"
+    target=stage/"config/openvpn-final-accounting/starts"
+    if not source.is_dir() or not target.is_dir():
+        return
+    for path in source.iterdir():
+        if path.name!="unmatched-overflow.state" and not re.fullmatch(r"unmatched-[0-9a-f]{32}\.event",path.name):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Unsafe OpenVPN quarantine evidence entry")
+        if path.stat().st_size>65536:
+            raise RuntimeError("Oversized OpenVPN quarantine evidence entry")
+        # Atomic publication makes each source complete, even while new
+        # events are added. Manual removal must be coordinated with backup.
+        shutil.copy2(path,target/path.name)
+        (target/path.name).chmod(0o600)
+
+
 def copy_runtime_extras(stage: Path) -> int:
     root = stage / "extras" / "runtime"
     root.mkdir(
@@ -411,8 +634,9 @@ def copy_runtime_extras(stage: Path) -> int:
             )
             if checked.returncode != 0:
                 raise RuntimeError("IKEv2 live credential parity check failed; backup aborted")
-            if copy_optional(canonical.parent, root / "opt/irangate/ikev2"):
-                copied += 1
+            shutil.copytree(canonical.parent, root / "opt/irangate/ikev2", symlinks=True,
+                            dirs_exist_ok=True, ignore=shutil.ignore_patterns("finals", "stats_state.json.tmp"))
+            copied += 1
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     for raw_source in sources:
@@ -955,7 +1179,7 @@ def export_remote_node_snapshots(
 
     return index["summary"]
 
-def run_pg_dump(stage: Path) -> None:
+def run_pg_dump(stage: Path, snapshot: str | None = None) -> None:
     db = read_env_file(DB_ENV_FILE)
 
     required = [
@@ -1012,6 +1236,8 @@ def run_pg_dump(stage: Path) -> None:
         str(dump_path),
     ]
 
+    if snapshot:
+        command.extend(["--snapshot",snapshot])
     # Keep all essential PostgreSQL client/accounting state. Omit only
     # historical audit/events and ephemeral sessions in compact mode.
     # --exclude-table-data retains the table definitions for v2 restore.
@@ -1093,7 +1319,9 @@ def write_manifest(
         "source_hostname": socket.gethostname(),
         "source_commit": current_git_commit(),
         "backup_profile": backup_profile(),
-        "components": sorted(components),
+        "components": sorted(set(components) | {"exact-clone-state"}),
+        "exact_clone": True,
+        "exact_clone_identity_preserved": True,
         "migration_notes": {
             "postgres_dump_format": "custom",
             "database_credentials_included": False,
@@ -1283,18 +1511,22 @@ def main() -> int:
 
     timestamp = (
         datetime.now(timezone.utc)
-        .strftime("%Y%m%dT%H%M%SZ")
+        .strftime("%Y%m%dT%H%M%S%fZ")
     )
 
-    archive_path = (
-        BACKUP_ROOT
-        / f"irangate-backup-v2-{timestamp}.tar.gz"
-    )
+    # Only the encrypted coordinator may request a raw export. Its unique
+    # root-only temporary directory is removed on every normal exit/error.
+    raw_dir = Path(os.environ.get("SURENA_RAW_EXPORT_DIR", ""))
+    if (raw_dir.parent != BACKUP_ROOT or not raw_dir.name.startswith(".raw-export-")
+            or raw_dir.is_symlink() or not raw_dir.is_dir()
+            or raw_dir.stat().st_uid != 0 or raw_dir.stat().st_mode & 0o077):
+        raise RuntimeError("Use the encrypted irangate-backup-v2-export command")
+    archive_path = raw_dir / f"irangate-backup-v2-{timestamp}.tar.gz"
 
     components: list[str] = []
 
     with tempfile.TemporaryDirectory(
-        prefix="irangate-backup-v2-"
+        prefix="payload-", dir=raw_dir,
     ) as temp_dir:
 
         stage = (
@@ -1307,170 +1539,206 @@ def main() -> int:
             exist_ok=True,
         )
 
-        with paused_sync_pipeline():
+        mutation_before = mutation_fingerprint()
+        with live_accounting_checkpoint(stage) as (snapshot,final_present,traffic_present):
+            run_pg_dump(stage,snapshot)
+        components.append("postgres")
+        if (stage/"config/node-uuid-lab").is_dir():
+            components.append("node-uuid-lab-checkpoint")
+        if final_present:
+            copy_quarantine_evidence(stage)
+            components.append("openvpn-final-accounting")
+        if (stage/"config/ikev2-final-accounting").is_dir():
+            components.append("ikev2-final-accounting")
+        if traffic_present:
+            components.append("traffic-state")
 
-            run_pg_dump(stage)
+        # All subsequent work is outside the database snapshot and tick lock.
 
+        if copy_optional(
+            Path(
+                "/opt/irangate/database/clients"
+            ),
+            (
+                stage
+                / "runtime"
+                / "database"
+                / "clients"
+            ),
+        ):
             components.append(
-                "postgres"
+                "client-json"
             )
 
-            if copy_optional(
-                Path(
-                    "/opt/irangate/database/clients"
+        for name in (
+            "settings.json",
+            "cron.json",
+        ):
+            copy_optional(
+                (
+                    Path(
+                        "/opt/irangate/database"
+                    )
+                    / name
                 ),
                 (
                     stage
                     / "runtime"
                     / "database"
-                    / "clients"
+                    / name
                 ),
-            ):
-                components.append(
-                    "client-json"
-                )
+            )
 
-            for name in (
-                "settings.json",
-                "cron.json",
-            ):
-                copy_optional(
-                    (
-                        Path(
-                            "/opt/irangate/database"
-                        )
-                        / name
-                    ),
-                    (
-                        stage
-                        / "runtime"
-                        / "database"
-                        / name
-                    ),
-                )
+        webpanel_dst = (
+            stage
+            / "runtime"
+            / "webpanel"
+        )
 
-            webpanel_dst = (
+        for name in (
+            "nodes.json",
+            "admin.json",
+            "delegated_admins.json",
+            "telegram.json",
+            # Keep the Telegram notification credentials and backup
+            # schedule together with the rest of the panel state.
+            "telegram_config.json",
+            "telegram_backup_schedule.json",
+            "notification_settings.json",
+            "data_limits.json",
+            "backup_schedule.json",
+            "server.json",
+            "subscriptions.json",
+            "users.json",
+            "roles.json",
+        ):
+            copy_optional(
+                (
+                    Path(
+                        "/opt/irangate/webpanel"
+                    )
+                    / name
+                ),
+                webpanel_dst / name,
+            )
+
+        copy_optional(
+            Path(
+                "/opt/irangate/webpanel/templates"
+            ),
+            webpanel_dst / "templates",
+        )
+        # Exact-clone state that used to be omitted: device inventory,
+        # analytics history and automation rules are part of the panel the
+        # operator expects to see after moving servers.
+        for name in ("analytics", "autoactions", "devices"):
+            copy_optional(
+                Path("/opt/irangate/webpanel") / name,
+                webpanel_dst / name,
+            )
+
+        components.append(
+            "webpanel-runtime"
+        )
+
+        copy_optional(
+            Path(
+                "/opt/irangate/server_config.json"
+            ),
+            (
                 stage
                 / "runtime"
-                / "webpanel"
-            )
+                / "server_config.json"
+            ),
+        )
 
-            for name in (
-                "nodes.json",
-                "admin.json",
-                "delegated_admins.json",
-                "telegram.json",
-                # Keep the Telegram notification credentials and backup
-                # schedule together with the rest of the panel state.
-                "telegram_config.json",
-                "telegram_backup_schedule.json",
-                "server.json",
-                "subscriptions.json",
-                "users.json",
-                "roles.json",
-            ):
-                copy_optional(
-                    (
-                        Path(
-                            "/opt/irangate/webpanel"
-                        )
-                        / name
-                    ),
-                    webpanel_dst / name,
-                )
+        copy_optional(
+            Path(
+                "/opt/irangate/logs/revocations.json"
+            ),
+            (
+                stage
+                / "runtime"
+                / "logs"
+                / "revocations.json"
+            ),
+        )
 
-            copy_optional(
-                Path(
-                    "/opt/irangate/webpanel/templates"
-                ),
-                webpanel_dst / "templates",
-            )
+        copy_optional(
+            Path(
+                "/opt/irangate/clients"
+            ),
+            (
+                stage
+                / "runtime"
+                / "generated-clients"
+            ),
+        )
 
+        copy_optional(
+            Path(
+                "/etc/irangate/traffic_config.json"
+            ),
+            (
+                stage
+                / "config"
+                / "traffic_config.json"
+            ),
+        )
+
+        copy_optional(
+            Path(
+                "/etc/irangate/webpanel.env"
+            ),
+            (
+                stage
+                / "config"
+                / "webpanel.env"
+            ),
+        )
+
+        components.append(
+            "panel-config"
+        )
+
+        if copy_openvpn_state(stage):
             components.append(
-                "webpanel-runtime"
+                "openvpn-runtime-pki"
             )
 
-            copy_optional(
-                Path(
-                    "/opt/irangate/server_config.json"
-                ),
-                (
-                    stage
-                    / "runtime"
-                    / "server_config.json"
-                ),
-            )
+        node_snapshot_summary = (
+            export_remote_node_snapshots(stage)
+        )
+        if (stage/"config/node-uuid-lab").is_dir():
+            index=json.loads((stage/"nodes/index.json").read_text())
+            if not any(n.get("id")=="sweden-qa" and n.get("status")=="captured" for n in index["nodes"]):
+                raise RuntimeError("UUID node configuration snapshot missing")
+        components.append(
+            "node-snapshots"
+        )
 
-            copy_optional(
-                Path(
-                    "/opt/irangate/logs/revocations.json"
-                ),
-                (
-                    stage
-                    / "runtime"
-                    / "logs"
-                    / "revocations.json"
-                ),
-            )
-
-            copy_optional(
-                Path(
-                    "/opt/irangate/clients"
-                ),
-                (
-                    stage
-                    / "runtime"
-                    / "generated-clients"
-                ),
-            )
-
-            if copy_traffic_state(stage):
-                components.append(
-                    "traffic-state"
-                )
-
-            copy_optional(
-                Path(
-                    "/etc/irangate/traffic_config.json"
-                ),
-                (
-                    stage
-                    / "config"
-                    / "traffic_config.json"
-                ),
-            )
-
-            copy_optional(
-                Path(
-                    "/etc/irangate/webpanel.env"
-                ),
-                (
-                    stage
-                    / "config"
-                    / "webpanel.env"
-                ),
-            )
-
-            components.append(
-                "panel-config"
-            )
-
-            if copy_openvpn_state(stage):
-                components.append(
-                    "openvpn-runtime-pki"
-                )
-
-            node_snapshot_summary = (
-                export_remote_node_snapshots(stage)
-            )
-            components.append(
-                "node-snapshots"
-            )
-
-            copy_runtime_extras(stage)
-            components.append(
-                "runtime-extras"
-            )
+        # Validate the checkpointed credentials against copied metadata.
+        # A concurrent credential change fails export instead of producing
+        # an archive that cannot safely be restored.
+        dst = stage / "config/wireguard-master.json"
+        selected_wg = any(json.loads(path.read_text()).get("wireguard_enabled") is True for path in (stage / "runtime/database/clients").glob("*.json"))
+        if selected_wg and not dst.is_file():
+            raise RuntimeError("WireGuard users exist but the credential store is missing")
+        if dst.is_file():
+            wg=json.loads(dst.read_text())
+            for client_path in (stage / "runtime/database/clients").glob("*.json"):
+                client=json.loads(client_path.read_text())
+                if client.get("wireguard_enabled") is True:
+                    stores=[wg] if client.get("wireguard_primary",True) else []
+                    stores.extend(wg.get("locations",{}).get(ident,{}) for ident in client.get("wireguard_locations") or [])
+                    if not stores or any(store.get("peers",{}).get(client_path.stem,{}).get("id")!=client.get("wireguard_credential_id") for store in stores):
+                        raise RuntimeError("WireGuard credential/metadata mismatch; retry backup")
+            components.append("master-wireguard")
+        copy_runtime_extras(stage)
+        components.append(
+            "runtime-extras"
+        )
+        require_no_mutation(mutation_before, mutation_fingerprint())
 
         write_manifest(
             stage,

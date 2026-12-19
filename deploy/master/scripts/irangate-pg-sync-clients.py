@@ -363,6 +363,8 @@ def self_test():
     assert min_api_client_count(1) == 1
     assert min_api_client_count(475) == 356
     assert min_api_client_count(100) == 75
+    assert filter_retired_api([{"name":"alive"},{"name":"deleted"}],{"deleted"}) == [{"name":"alive"}]
+    assert valid_retirement_name("test-user") and not valid_retirement_name("../test")
     first_client = [{"name": "fresh", "expires_at": None}]
     assert safe_api_items(
         first_client, {},
@@ -426,6 +428,66 @@ def self_test():
     print("pg_sync_guarded_self_test = PASS")
 
 
+def valid_retirement_name(name):
+    return isinstance(name,str) and re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name) is not None and name not in (".","..")
+
+
+def filter_retired_api(raw, retired):
+    # An old cached API snapshot may still contain a deleted user.
+    if not isinstance(raw,list):
+        raise RuntimeError("SYNC FAIL-CLOSED: invalid API response")
+    return [row for row in raw if not isinstance(row,dict) or
+            str(row.get("name") or row.get("client_name") or row.get("common_name") or "").strip() not in retired]
+
+
+def retirement_command(name, check_only=False):
+    import psycopg2
+    if not valid_retirement_name(name):
+        raise ValueError("Invalid client identifier")
+    with psycopg2.connect(DB_ENV_DATA["IRANGATE_DB_DSN"],connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='15s'")
+            cur.execute("SELECT pg_advisory_xact_lock(740015,1405)")
+            if check_only:
+                cur.execute("SELECT 1 FROM clients WHERE lower(client_name)=lower(%s) LIMIT 1",(name,))
+                if cur.fetchone():
+                    raise RuntimeError("Client name already exists in PostgreSQL; reconcile old account or use a new name")
+                return
+            directory=IRANGATE_DATA_DIR/"database"/"clients"
+            if not directory.is_dir():
+                raise RuntimeError("Canonical client directory missing")
+            if (directory/(name+".json")).exists():
+                raise RuntimeError("Client still exists on disk; retirement refused")
+            # Preserve lifetime counters and historical references. A tombstone
+            # is never counted as a live account or eligible for reactivation.
+            cur.execute("""
+                INSERT INTO clients(client_name,display_name,is_enabled,is_blocked,block_reason,status)
+                VALUES(%s,%s,false,true,'deleted','deleted')
+                ON CONFLICT(client_name) DO UPDATE SET
+                    is_enabled=false,is_blocked=true,block_reason='deleted',
+                    status='deleted',subscription_token=NULL,subscription_url=NULL,updated_at=now()
+            """,(name,name))
+            cur.execute("DELETE FROM active_sessions WHERE client_name=%s",(name,))
+            cur.execute("UPDATE traffic_sources SET connected=false WHERE client_name=%s AND connected",(name,))
+            cur.execute("INSERT INTO enforcement_events(client_name,event_type,reason,details) VALUES(%s,'client_deleted','deleted','{}'::jsonb)",(name,))
+    print("Retired client: "+name+"; historical usage preserved")
+
+
+def list_orphan_candidates():
+    import psycopg2
+    directory=IRANGATE_DATA_DIR/"database"/"clients"
+    if not directory.is_dir():
+        raise RuntimeError("Canonical client directory missing")
+    names={p.stem for p in directory.glob("*.json") if p.is_file()}
+    with psycopg2.connect(DB_ENV_DATA["IRANGATE_DB_DSN"],connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT c.client_name,c.is_enabled,COALESCE(t.total_bytes,0)
+                FROM clients c LEFT JOIN traffic_totals t USING(client_name)
+                WHERE c.block_reason IS DISTINCT FROM 'deleted' ORDER BY c.client_name""")
+            rows=[{"name":name,"enabled":enabled,"historical_bytes":total} for name,enabled,total in cur if name not in names]
+    print(json.dumps({"review_required":rows,"database_modified":False},ensure_ascii=False,indent=2))
+
+
 def main(apply=False):
     import psycopg2  # production-only: self-test must not depend on DB drivers
     # Acquire a consistent API snapshot before starting any DB updates.
@@ -444,10 +506,12 @@ def main(apply=False):
                 SELECT client_name, traffic_limit_bytes, max_connections,
                        expire_at, subscription_token, subscription_url,
                        nodes, cipher, last_seen, last_connection, created_at
-                FROM clients
+                FROM clients WHERE block_reason IS DISTINCT FROM 'deleted'
             """)
             existing = {r[0]: r[1:] for r in cur.fetchall()}
-            records = safe_api_items(api_snapshot, existing)
+            cur.execute("SELECT client_name FROM clients WHERE block_reason='deleted'")
+            retired = {row[0] for row in cur.fetchall()}
+            records = safe_api_items(filter_retired_api(api_snapshot,retired), existing)
             cur.execute("SELECT COALESCE(SUM(total_bytes),0) FROM traffic_totals")
             historic_usage_before = int(cur.fetchone()[0])
             # A partial API response must never make historical clients vanish
@@ -535,8 +599,11 @@ def main(apply=False):
             print("change_ceiling =", change_ceiling)
 
             if apply:
-                for rec in processed:
-                    cur.execute("""
+                from psycopg2.extras import execute_values
+                if processed:
+                    # Preserve the same upsert, transaction and guarded metadata
+                    # checks, but avoid two round trips per client.
+                    execute_values(cur, """
                         INSERT INTO clients (
                             client_name, display_name, traffic_limit_bytes,
                             expire_at, max_connections, is_enabled,
@@ -544,10 +611,7 @@ def main(apply=False):
                             status, cipher, last_seen, last_connection,
                             created_at, updated_at
                         )
-                        VALUES (
-                            %s,%s,%s,%s,%s,true,%s,%s,%s::jsonb,%s,%s,%s,%s,
-                            COALESCE(%s::timestamptz,now()),now()
-                        )
+                        VALUES %s
                         ON CONFLICT (client_name) DO UPDATE SET
                             display_name = EXCLUDED.display_name,
                             traffic_limit_bytes = EXCLUDED.traffic_limit_bytes,
@@ -563,15 +627,17 @@ def main(apply=False):
                                 EXCLUDED.last_connection,clients.last_connection
                             ),
                             updated_at = now()
-                    """, (rec[0], rec[0], rec[1], rec[2], rec[3],
-                          rec[4], rec[5], rec[6], rec[7], rec[8],
-                          rec[9], rec[10], rec[11]))
-                    cur.execute("""
+                        WHERE clients.block_reason IS DISTINCT FROM 'deleted'
+                    """,
+                        [(rec[0], *rec) for rec in processed],
+                        template="(%s,%s,%s,%s::timestamptz,%s,true,%s,%s,%s::jsonb,%s,%s,%s::timestamptz,%s::timestamptz,COALESCE(%s::timestamptz,now()),now())",
+                        page_size=500)
+                    execute_values(cur, """
                         INSERT INTO traffic_totals(
                             client_name,rx_bytes,tx_bytes,total_bytes,updated_at
-                        ) VALUES(%s,0,0,0,now())
-                        ON CONFLICT (client_name) DO NOTHING
-                    """, (rec[0],))
+                        ) VALUES %s ON CONFLICT (client_name) DO NOTHING
+                    """, [(rec[0],) for rec in processed],
+                        template="(%s,0,0,0,now())",page_size=500)
 
                 # Absolute usage is owned exclusively by accounting ticks.
                 cur.execute("SELECT COALESCE(SUM(total_bytes),0) FROM traffic_totals")
@@ -600,8 +666,17 @@ if __name__ == "__main__":
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--retire-client", metavar="NAME")
+    mode.add_argument("--check-name", metavar="NAME")
+    mode.add_argument("--list-orphans", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         self_test()
+    elif args.retire_client is not None:
+        retirement_command(args.retire_client)
+    elif args.check_name is not None:
+        retirement_command(args.check_name,check_only=True)
+    elif args.list_orphans:
+        list_orphan_candidates()
     else:
         main(apply=args.apply)

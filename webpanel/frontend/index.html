@@ -102,10 +102,10 @@
                 const data = await response.json();
 
                 if (data.success) {
-                    localStorage.setItem('token', data.data.token);
-                    localStorage.setItem('username', data.data.username);
-                    localStorage.setItem('expires_at', data.data.expires_at);
-                    localStorage.setItem('role', data.data.role || 'root');
+                    sessionStorage.setItem('token', data.data.token);
+                    sessionStorage.setItem('username', data.data.username);
+                    sessionStorage.setItem('expires_at', data.data.expires_at);
+                    sessionStorage.setItem('role', data.data.role || 'root');
                     window.location.href = data.data.role === 'delegated_admin' ? 'dealer-dashboard.html' : 'dashboard.html';
                 } else {
                     showError(data.message || 'Login failed');
@@ -128,8 +128,8 @@
         }
 
         // Check if already logged in
-        if (localStorage.getItem('token')) {
-            window.location.href = localStorage.getItem('role') === 'delegated_admin' ? 'dealer-dashboard.html' : 'dashboard.html';
+        if (sessionStorage.getItem('token')) {
+            window.location.href = sessionStorage.getItem('role') === 'delegated_admin' ? 'dealer-dashboard.html' : 'dashboard.html';
         }
     </script>
 </body>

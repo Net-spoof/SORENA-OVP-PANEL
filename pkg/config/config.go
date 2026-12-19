@@ -148,7 +148,8 @@ dh /etc/openvpn/easy-rsa/pki/dh.pem
 tls-crypt /etc/openvpn/easy-rsa/tc.key
 crl-verify /etc/openvpn/easy-rsa/pki/crl.pem
 # Network Configuration
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
 ifconfig-pool-persist /var/log/openvpn/ipp.txt
 # Push routes to client
 push "redirect-gateway def1 bypass-dhcp"
@@ -167,7 +168,7 @@ log-append /var/log/openvpn/openvpn.log
 verb 3
 # Additional Settings
 %s
-max-clients 100
+max-clients 8192
 `,
 		settings.ServerPort,
 		settings.Protocol,

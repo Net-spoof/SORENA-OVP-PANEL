@@ -1,0 +1,16 @@
+[Unit]
+Description=IranGate traffic audit retention (prune old traffic_totals_audit rows)
+After=postgresql.service
+
+[Service]
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+Type=oneshot
+TimeoutStartSec=2h
+# Optional operator overrides, e.g. SURENA_AUDIT_RETENTION_DAYS=30
+EnvironmentFile=-/etc/irangate/audit-retention.env
+ExecStart=/usr/local/bin/irangate-audit-retention.py --apply

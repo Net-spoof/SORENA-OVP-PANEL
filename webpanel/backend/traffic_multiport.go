@@ -302,7 +302,7 @@ func saveOpenVPNMultiPortCumulativeTotals(
 			"cumulative_totals.json",
 		),
 		output,
-		0644,
+		0600,
 	)
 }
 
@@ -811,6 +811,6 @@ func (td *TrafficDatabase) StoreOpenVPNTrafficDeltaRecord(
 	return writeOpenVPNMultiPortJSONAtomic(
 		recordPath,
 		record,
-		0644,
+		0600,
 	)
 }

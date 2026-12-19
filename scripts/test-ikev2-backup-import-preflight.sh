@@ -21,7 +21,7 @@ chmod 0700 "$TMP/bin/mock-core"
 export MOCK_RESTORE_MARK="$TMP/core-restore-called"
 python3 - "$REPO" "$TMP" <<'PY'
 from pathlib import Path
-import sys
+import os, sys
 repo, tmp = map(Path, sys.argv[1:])
 wrapper = (repo / "scripts/backup-v2/irangate-backup-v2-import-wrapper").read_text()
 assert wrapper.count('BASE="/usr/local/bin/irangate-backup-v2-import.py"') == 1
@@ -30,6 +30,13 @@ wrapper = wrapper.replace('BASE="/usr/local/bin/irangate-backup-v2-import.py"',
                           f'BASE="{tmp}/bin/mock-core"')
 wrapper = wrapper.replace('GUARD="/usr/local/sbin/irangate-ikev2-backup-guard"',
                           f'GUARD="{repo}/scripts/backup-v2/ikev2-credential-guard.py"')
+# The copied test wrapper must not use the real production workspace or
+# require production root ownership when CI is an unprivileged runner.
+assert wrapper.count("WORK_ROOT=/opt/irangate/backups/v2") == 1
+assert wrapper.count("== 0:700") == 1
+wrapper = wrapper.replace("WORK_ROOT=/opt/irangate/backups/v2",
+                          f'WORK_ROOT="{tmp}/workspaces"')
+wrapper = wrapper.replace("== 0:700", f"== {os.getuid()}:700")
 (tmp / "bin/wrapper").write_text(wrapper)
 PY
 chmod 0700 "$TMP/bin/wrapper"
@@ -43,6 +50,11 @@ if "$TMP/bin/wrapper" --restore "$TMP/bad.tar.gz" >"$TMP/result.log" 2>&1; then
     echo "FAIL: divergent EAP password accepted"
     exit 1
 fi
+grep -q 'IKEV2_BACKUP_GUARD=FAIL' "$TMP/result.log" || {
+    cat "$TMP/result.log"
+    echo "FAIL: invalid backup was rejected for the wrong reason"
+    exit 1
+}
 test ! -e "$MOCK_RESTORE_MARK" || {
     echo "FAIL: restore core called before credential guard"
     exit 1

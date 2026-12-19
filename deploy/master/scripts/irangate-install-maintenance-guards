@@ -46,6 +46,8 @@ RuntimeMaxUse=100M
 MaxRetentionSec=3day
 CONF
 
+python3 "$SCRIPT_DIR/irangate-install-logrotate-access"
+
 systemctl daemon-reload
 
 systemctl enable \

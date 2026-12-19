@@ -89,6 +89,7 @@ PY_HOST
 BASE_DIR="/opt/irangate/ikev2"
 USERS_DB="$BASE_DIR/users.tsv"
 USERS_CONF="/etc/swanctl/conf.d/irangate-ikev2-users.conf"
+STATS_TOOL="/usr/local/sbin/irangate-ikev2-stats-snapshot"
 
 mkdir -p "$BASE_DIR"
 touch "$USERS_DB"
@@ -114,7 +115,7 @@ gen_pass() {
 credential_tx_exit() {
   local rc="$1"
   trap - EXIT
-  if [[ "$rc" -ne 0 && -n "${CRED_TX_DIR:-}" ]]; then
+  if [[ "$rc" -ne 0 && -n "${CRED_TX_DIR:-}" && "${CRED_TX_COMMITTED:-0}" != 1 ]]; then
     cp -p "$CRED_TX_DIR/users.tsv" "$USERS_DB" || true
     if [[ -f "$CRED_TX_DIR/users.conf" ]]; then
       cp -p "$CRED_TX_DIR/users.conf" "$USERS_CONF" || true
@@ -139,6 +140,7 @@ begin_credential_transaction() {
   if [[ -e "$USERS_CONF" ]]; then
     cp -p "$USERS_CONF" "$CRED_TX_DIR/users.conf" || die "cannot back up StrongSwan credentials"
   fi
+  CRED_TX_COMMITTED=0
   trap 'credential_tx_exit "$?"' EXIT
 }
 
@@ -197,26 +199,26 @@ terminate_user() {
   [ -n "$target" ] || die "usage: irangate-ikev2 terminate USER"
   valid_user "$target" || die "invalid username"
 
-  local out
-  out="$(swanctl --list-sas 2>/dev/null || true)"
+  local ids ike_id rc=0
+  ids="$("$STATS_TOOL" --session-ids "$target")" || { echo "IKEv2 session query failed" >&2; return 1; }
+  [ -n "$ids" ] || { echo "no active session for $target"; return 0; }
+  while IFS= read -r ike_id; do
+    [[ "$ike_id" =~ ^[0-9]+$ ]] || return 1
+    swanctl --terminate --ike-id "$ike_id" || rc=1
+  done <<< "$ids"
+  return "$rc"
+}
 
-  local ike_id=""
-  local found=0
-
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^[^[:space:]].*#([0-9]+), ]]; then
-      ike_id="${BASH_REMATCH[1]}"
-    fi
-
-    if [[ "$line" == *"EAP: '$target'"* ]]; then
-      found=1
-      echo "terminating user=$target ike_id=$ike_id"
-      swanctl --terminate --ike-id "$ike_id" 2>&1 || true
-    fi
-  done <<< "$out"
-
-  if [ "$found" -eq 0 ]; then
-    echo "no active session for $target"
+terminate_and_verify_user() {
+  local user="$1" remaining
+  terminate_user "$user" >/dev/null 2>&1 || true
+  remaining="$("$STATS_TOOL" --session-ids "$user")" || {
+    echo "IKEv2 termination verification unavailable" >&2
+    return 1
+  }
+  if [ -n "$remaining" ]; then
+    echo "IKEv2 active session termination pending" >&2
+    return 1
   fi
 }
 
@@ -233,6 +235,11 @@ set_status() {
   row="$(awk -F'\t' -v u="$user" '$1==u {print; exit}' "$USERS_DB")"
 
   if [ -z "$row" ]; then
+    # A deleted credential can still have an established SA. Do not claim
+    # successful blocking without verifying the runtime for that identity.
+    if [ "$status" = "blocked" ]; then
+      terminate_and_verify_user "$user" || return 1
+    fi
     echo "IKEv2 user not found; nothing to change: $user"
     return 0
   fi
@@ -250,7 +257,11 @@ set_status() {
   reload_swanctl || die "IKEv2 credential reload failed"
 
   if [ "$status" = "blocked" ]; then
-    terminate_user "$user" >/dev/null 2>&1 || true
+    # Credential removal and successful reload are already committed. A
+    # failed SA termination must never restore authentication; report a
+    # failure to the enforcer so the residual SA is retried.
+    CRED_TX_COMMITTED=1
+    terminate_and_verify_user "$user" || return 1
   fi
 
   echo "IKEv2 user status changed ✅ user=$user old=$old_status new=$status"
@@ -293,8 +304,6 @@ delete_user() {
   [ -n "$user" ] || die "usage: irangate-ikev2 del USER"
   valid_user "$user" || die "invalid username"
 
-  terminate_user "$user" >/dev/null 2>&1 || true
-
   awk -F'\t' -v u="$user" '$1 != u' "$USERS_DB" > "$USERS_DB.tmp" || die "unable to update IKEv2 users"
   chmod 600 "$USERS_DB.tmp"
   mv -f "$USERS_DB.tmp" "$USERS_DB" || die "unable to commit IKEv2 users"
@@ -302,6 +311,9 @@ delete_user() {
   render_users_conf || die "IKEv2 credential rendering failed"
   reload_swanctl || die "IKEv2 credential reload failed"
 
+  # Keep credential removal committed even if the residual SA cannot be killed.
+  CRED_TX_COMMITTED=1
+  terminate_and_verify_user "$user" || return 1
   echo "IKEv2 user deleted ✅ $user"
 }
 

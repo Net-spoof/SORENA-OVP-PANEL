@@ -178,7 +178,7 @@
     <script>
         if (!checkAuth()) throw new Error('Authentication required');
 
-        document.getElementById('username').textContent = localStorage.getItem('username') || 'Admin';
+        document.getElementById('username').textContent = sessionStorage.getItem('username') || 'Admin';
         const byId = id => document.getElementById(id);
         let dashboardLoading = false;
 

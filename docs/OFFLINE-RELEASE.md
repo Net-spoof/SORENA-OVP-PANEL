@@ -1,199 +1,63 @@
-<div align="center">
-  <img src="../webpanel/frontend/logo/surena.webp" width="112" alt="SURENA">
-  <h1>SURENA · Master Offline Installer</h1>
-  <strong>نصب آفلاین مستر · Complete Master Installation</strong>
-  <p><a href="#فارسی--نصب-آفلاین-مستر">فارسی</a> · <a href="#english--fully-offline-master-setup">English</a> · <a href="https://t.me/NET_SPOOF">@NET_SPOOF</a></p>
-</div>
+# SURENA offline installation · نصب آفلاین سورنا
 
----
+[فارسی](#فارسی) · [English](#english) · [Online installation](installation.md) · [All releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases)
 
-<div dir="rtl" align="right">
+## فارسی
 
-## فارسی — نصب آفلاین مستر
+بستهٔ آفلاین برای نصب تازه در سرور ایران یا هر سروری است که به GitHub و مخزن Ubuntu دسترسی ندارد. هر فایل `.run` مخزن محلی APT، وابستگی‌های Python، فایل‌های اجرایی و هر دو نصاب مستر و نود را همراه دارد. نسخهٔ Ubuntu باید دقیقاً با نام فایل تطبیق داشته باشد. به AMD64، `sudo`، `systemd`، دستگاه `TUN` و فضای آزاد برای استخراج و نصب نیاز دارید.
 
-### نیازمندی‌ها و محدوده نصب
+### انتخاب و انتقال فایل
 
-- VPS تازه **Ubuntu 22.04، 24.04 یا 26.04، معماری amd64**
-- دسترسی root، systemd، دستگاه TUN و فضای دیسک کافی
-- فایل نصب `.run` و فایل متناظر `.sha256`
-- نصب فقط روی مستر **تازه** انجام شود. اسکریپت از جایگزینی اطلاعات، PKI یا دیتابیس قبلی خودداری می‌کند.
-- بسته **فقط Master** را پوشش می‌دهد؛ نصب Node خارجی دستور جداگانه دارد: [Node README](../node/README.md).
+از یک دستگاه دارای اینترنت، [نسخه‌های GitHub](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) را باز کنید. در همان انتشار `readiness-*`، مقدار کامل **Source commit** و این دو فایل را بردارید.
 
-**معماری:** اسکریپت ساخت Release در GitHub Actions با اینترنت اجرا و مخزن محلی APT، Wheelهای Python، باینری پنل، CLI و Sing-box را داخل فایل یک‌تکه قرار می‌دهد. روی VPS مقصد، نصب بسته‌ها از مخزن محلی فایل انجام می‌شود.
-
-**محتوای نسخه‌های جدید:** تمامی تغییرات تأییدشده در شاخه `l2tp-dev` هنگام ساخت داخل هر سه بسته قرار می‌گیرند؛ از جمله رابط کاربری حرفه‌ای کاربران، فرم ویرایش و منوی More، **Outbounds V2 با تب‌های Outbounds / Routing Rules / Advanced**، ساخت لوکیشن OpenVPN با پورت UDP دلخواه روی مستر، انتخاب Outbound مستقل برای هر پورت، Single/Failover و عملیات دستی Bind/Activate، اصلاح نصب CSS، بررسی PKI و ریست حجم. خط ساخت پیش از انتشار، تطابق کد داخل بسته با کامیت سازنده، فایل‌های CSS و مجموعه SHA256 را برای **هر نسخه اوبونتو** جداگانه کنترل می‌کند. وجود این فایل‌ها به‌تنهایی به معنای تست اتصال واقعی VPN روی VPS مقصد نیست.
-
-### دریافت فایل از Release عمومی
-
-[**دانلود آخرین نسخه آفلاین تأییدشده SURENA**](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest)
-
-| سیستم | فایل نصب | SHA256 |
+| نسخهٔ سرور | نصاب AMD64 | فایل کنترل SHA256 |
 | --- | --- | --- |
-| Ubuntu 22.04 / AMD64 | [دانلود](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2204-amd64.run) | [دریافت هش](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2204-amd64.run.sha256) |
-| Ubuntu 24.04 / AMD64 | [دانلود](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2404-amd64.run) | [دریافت هش](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2404-amd64.run.sha256) |
-| Ubuntu 26.04 / AMD64 | [دانلود](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2604-amd64.run) | [دریافت هش](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2604-amd64.run.sha256) |
+| Ubuntu 22.04 LTS | `SURENA-offline-ubuntu2204-amd64.run` | `SURENA-offline-ubuntu2204-amd64.run.sha256` |
+| Ubuntu 24.04 LTS | `SURENA-offline-ubuntu2404-amd64.run` | `SURENA-offline-ubuntu2404-amd64.run.sha256` |
+| Ubuntu 26.04 LTS | `SURENA-offline-ubuntu2604-amd64.run` | `SURENA-offline-ubuntu2604-amd64.run.sha256` |
 
-از هر Release فقط فایل نصب و هش متناظر همان نسخه را دانلود کنید. آخرین نسخه تنها پس از ساخته‌شدن هر سه فایل منتشر می‌شود؛ نسخه‌های قدیمی حذف نمی‌شوند.
+هر دو فایل را با `scp` یا SFTP به سرور مقصد منتقل کنید. مثال برای Ubuntu 24.04 با یک نشانی نمونه:
 
+```bash
+scp SURENA-offline-ubuntu2404-amd64.run{,.sha256} admin@192.0.2.10:~/
+```
 
+در ترمینال سرور مقصد به پوشهٔ فایل‌ها بروید. `installer` را با نام متناسب با Ubuntu و `rev` را با کامیت کامل انتشار جایگزین کنید. فقط اگر بررسی SHA256 موفق بود، نصب را اجرا کنید.
 
-از [صفحه Releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) یا با GitHub CLI روی گوشی/رایانه متصل به اینترنت دریافت کنید:
+```bash
+. /etc/os-release
+printf '%s %s\n' "$VERSION_ID" "$(dpkg --print-architecture)"
+installer=SURENA-offline-ubuntu2404-amd64.run
+rev=COMMIT_SHA
+sha256sum -c "$installer.sha256"
+```
 
-<div dir="ltr" align="left">
+**روی مستر تازه**
 
-~~~bash
-gh release download -R Net-spoof/SORENA-OVP-PANEL \
-  --pattern 'SURENA-offline-ubuntu2204-amd64.run*'
-sha256sum -c SURENA-offline-ubuntu2204-amd64.run.sha256
-~~~
+```bash
+sha256sum -c "$installer.sha256" && sudo bash "$installer" --readiness "$rev"
+```
 
-</div>
+**روی هر نود تازه**
 
-اگر مقصد Ubuntu 24.04 یا 26.04 است، به‌ترتیب `ubuntu2204` را با `ubuntu2404` یا `ubuntu2604` عوض کنید.
+```bash
+sha256sum -c "$installer.sha256" && sudo bash "$installer" --node --readiness "$rev"
+```
 
-برای ارسال از Termux:
+### بررسی و دسترسی
 
-<div dir="ltr" align="left">
+- مستر با `sudo surena-panel` مدیریت می‌شود. فایل `/opt/surena-releases/CURRENT` را با شناسهٔ انتشار تطبیق دهید. اطلاعات اولیهٔ ورود در `/root/irangate-offline-initial-credentials.txt` نگهداری می‌شود.
+- در حالت پیش‌فرض پنل آفلاین روی loopback در دسترس است. از دستگاه مدیریت با `ssh -N -L 8614:127.0.0.1:8614 admin@192.0.2.10` وصل شوید و `http://127.0.0.1:8614/` را باز کنید. پورت را مطابق خروجی نصاب انتخاب کنید. برای HTTPS عمومی، گواهی معتبر را پیش از نصب آماده کنید یا از یک پراکسی HTTPS امن استفاده کنید.
+- نود با `sudo surena-node` مدیریت می‌شود. نسخه در `/opt/irangate-node-agent/INSTALL_REVISION` ثبت می‌شود. برای ثبت Agent در مستر و محدودکردن دسترسی مدیریتی از [راهنمای نود](../node/README.md) استفاده کنید.
+- برای ادامهٔ نصب ناقص **مستر**، همان فایل و همان SHA را با `--resume --readiness "$rev"` اجرا کنید. برای سرور نصب‌شده از [مسیر رسمی ارتقا و بازیابی](EXISTING-SERVER-OPERATIONS.md) استفاده کنید. بررسی نسخه‌های جدید با گزینهٔ ۱۳ به دسترسی شبکهٔ مستر به GitHub نیاز دارد.
 
-~~~bash
-scp SURENA-offline-ubuntu2204-amd64.run \
-    SURENA-offline-ubuntu2204-amd64.run.sha256 \
-    root@YOUR_MASTER_IP:/root/
-~~~
+## English
 
-</div>
+The AMD64 self-extracting bundle contains local APT packages, Python dependencies, compiled tools and installers for both Master and Node. Use a fresh Ubuntu 22.04, 24.04 or 26.04 host matching the download. The destination needs `sudo`, `systemd`, `/dev/net/tun` and room to extract the bundle.
 
-### نصب با یک دستور روی سرور مقصد
+1. From an internet-connected device, open a `readiness-*` [pre-release](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases). Copy its full source commit and download the installer and matching `.sha256` listed in the [file table](#انتخاب-و-انتقال-فایل).
+2. Transfer both files to the destination and run `sha256sum -c "$installer.sha256"` using the downloaded installer filename. Proceed after the checksum passes.
+3. On the Master, run `sudo bash "$installer" --readiness "$rev"`. On each Node, run `sudo bash "$installer" --node --readiness "$rev"`. Set `rev` to the release's full source commit.
+4. Check the installed revision in `/opt/surena-releases/CURRENT` on the Master or `/opt/irangate-node-agent/INSTALL_REVISION` on a Node. Use the local SSH tunnel or your configured HTTPS endpoint for the Master. Register each Node in the Master over a private or encrypted link.
 
-<div dir="ltr" align="left">
-
-~~~bash
-cd /root
-sha256sum -c SURENA-offline-ubuntu2204-amd64.run.sha256
-sudo bash ./SURENA-offline-ubuntu2204-amd64.run
-~~~
-
-</div>
-
-**در نصب تعاملی** این موارد پرسیده می‌شود: Public IPv4، پروتکل OpenVPN (UDP/TCP)، پورت OpenVPN، پورت پنل، پورت سابسکریپشن و نام کاربری ادمین. نصاب تداخل پورت‌های TCP/UDP با سرویس‌های فعلی را بررسی و پورت آزاد پیشنهاد می‌کند. یک رمز قوی می‌سازد و آن را در فایل root-only ذخیره می‌کند.
-
-**سرویس‌های ایجادشده:** OpenVPN، پنل وب، PostgreSQL و تایمرهای مصرف، StrongSwan/IKEv2، Sing-box/مسیریابی، Backup V2 و خدمات نگهداری. موتور مسیریابی نصب و اعتبارسنجی می‌شود اما بدون تعریف Outbound به‌صورت خودکار ترافیک را تغییر مسیر نمی‌دهد.
-
-### مشاهده نتیجه نصب
-
-<div dir="ltr" align="left">
-
-~~~bash
-sudo surena-panel
-sudo systemctl is-active irangate-webpanel openvpn@server postgresql nginx strongswan
-sudo journalctl -u irangate-webpanel -n 35 --no-pager
-~~~
-
-</div>
-
-برای نمونه، اگر پورت انتخابی پنل 18614 باشد:
-
-<div dir="ltr" align="left">
-
-~~~bash
-curl --noproxy '*' -fsS http://127.0.0.1:18614/api/health
-~~~
-
-</div>
-
-اطلاعات ورود در فایل `/root/irangate-offline-initial-credentials.txt` نگهداری می‌شود. **رمز را در چت نفرستید و فایل را عمومی نکنید.**
-
-### رفع توقف نصب
-
-اگر فقط همین نسخه در اواسط نصب قطع شده است، بعد از شناسایی و رفع خطا:
-
-<div dir="ltr" align="left">
-
-~~~bash
-sudo bash ./SURENA-offline-ubuntu2204-amd64.run --resume
-~~~
-
-</div>
-
-Checkpointهای نصب در `/var/lib/irangate-offline/` نگهداری می‌شوند. برای **نصب‌های قدیمی یا سرور از پیش نصب‌شده** از این گزینه استفاده نکنید. نصب را با حذف PKI، دیتابیس یا سرویس‌های فعال از ابتدا تکرار نکنید.
-
-### امنیت
-
-- پورت‌های UDP موردنیاز OpenVPN و IKEv2 را متناسب با سرویس واقعی تنظیم کنید؛ پورت پنل را به IPهای مدیریتی محدود کنید.
-- استفاده از HTTP در نصب اولیه به معنی HTTPS نیست؛ دامنه و TLS عمومی نیاز به تنظیم مستقل دارند.
-- فایل‌های Backup V2، Tokenها و کلیدهای خصوصی را فقط در محل امن و با دسترسی محدود نگه دارید.
-- قبل از تغییر نسخه روی محیط عملیاتی، بکاپ و تست Rollback لازم است.
-
----
-
-</div>
-
-## English — Fully Offline Master Setup
-
-### Scope and prerequisites
-
-The self-extracting `.run` release installs a **fresh** Master on **Ubuntu 22.04/24.04/26.04 amd64** with root privileges, systemd, TUN and sufficient disk space. It is **not** an upgrade/restore script for existing installations.
-
-The build pipeline downloads dependencies on an online GitHub Actions runner. The destination server installs from an **embedded file-based APT repository**, prebuilt executables and a bundled wheelhouse.
-
-Foreign nodes use the [separate Node installer](../node/README.md), which is not offline.
-
-### Download from public Releases
-
-[**Verified Latest SURENA offline release**](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest)
-
-- Ubuntu 22.04 / AMD64: [Installer](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2204-amd64.run) · [SHA256](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2204-amd64.run.sha256)
-- Ubuntu 24.04 / AMD64: [Installer](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2404-amd64.run) · [SHA256](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2404-amd64.run.sha256)
-- Ubuntu 26.04 / AMD64: [Installer](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2604-amd64.run) · [SHA256](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest/download/SURENA-offline-ubuntu2604-amd64.run.sha256)
-
-Only promote a release after all three installers are built and checked. The build also verifies that each .run contains the latest complete client-management frontend (mobile/desktop UI, editing and More actions), Outbounds V2 with tabs, responsive cards, editing, OpenVPN custom UDP port creation and independent per-port outbound selection, CSS assets, clean PKI JSON handling and traffic reset fixes, with embedded source-commit and SHA256 integrity checks. Older per-commit versions stay in the archive.
-
-
-
-~~~bash
-gh release download -R Net-spoof/SORENA-OVP-PANEL \
-  --pattern 'SURENA-offline-ubuntu2204-amd64.run*'
-sha256sum -c SURENA-offline-ubuntu2204-amd64.run.sha256
-
-scp SURENA-offline-ubuntu2204-amd64.run \
-    SURENA-offline-ubuntu2204-amd64.run.sha256 \
-    root@YOUR_MASTER_IP:/root/
-~~~
-
-Replace `ubuntu2204` with `ubuntu2404` or `ubuntu2604` for Ubuntu 24.04 or 26.04, respectively. These assets are published under the [public Releases page](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases); GitHub authentication is not required to browse or download public assets.
-
-### Install on the fresh Master
-
-~~~bash
-cd /root
-sha256sum -c SURENA-offline-ubuntu2204-amd64.run.sha256
-sudo bash ./SURENA-offline-ubuntu2204-amd64.run
-~~~
-
-The installer prompts for public IP, OpenVPN protocol/port, panel port, subscription port and admin username. Occupied ports are checked before service provisioning. It installs OpenVPN, PostgreSQL, panel, IKEv2, backup tooling and sing-box routing. Outbound traffic interception stays disabled until explicitly configured.
-
-### Verify
-
-~~~bash
-sudo surena-panel
-sudo systemctl is-active irangate-webpanel openvpn@server postgresql nginx strongswan
-curl --noproxy '*' -fsS http://127.0.0.1:PANEL_PORT/api/health
-~~~
-
-Substitute your actual numeric panel port. Administrator credentials are in `/root/irangate-offline-initial-credentials.txt` (root-only); never share them.
-
-### Resume an interrupted install
-
-~~~bash
-sudo bash ./SURENA-offline-ubuntu2204-amd64.run --resume
-~~~
-
-**Only** run resume for state created by the same released installer; do not use this as an updater for an existing deployment. Preserve PKI and databases, diagnose the original error and maintain verified backups.
-
-### Limits
-
-The offline installer cannot supply your site's DNS, public TLS, remote Node secrets or historical user state. A successful installer health check does not replace a real client connection test.
-
----
-
-**Telegram support:** [@NET_SPOOF](https://t.me/NET_SPOOF)
+Candidate releases have workflow checks for dependency closure, source revision and archive integrity. See the [release gates](PRODUCTION-READINESS-PR36.md) for runtime acceptance. For the stable channel, download [Latest](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest) and follow that release's installer instructions. [Existing server upgrades](EXISTING-SERVER-OPERATIONS.md) · [Node administration](../node/README.md)

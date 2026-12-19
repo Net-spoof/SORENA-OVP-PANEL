@@ -2,6 +2,15 @@
 set -Eeuo pipefail
 umask 077
 
+# Default root CLI exports are encrypted. Raw mode is internal and requires
+# a private per-invocation workspace created by the panel coordinator.
+if [[ "$#" -eq 0 ]]; then
+    exec /usr/local/bin/irangate-webpanel --export-encrypted-backup
+fi
+[[ "$#" -eq 1 && "$1" == "--internal-raw" ]] || { echo "Invalid backup exporter arguments" >&2; exit 1; }
+shift
+[[ "${SURENA_RAW_EXPORT_DIR:-}" == /opt/irangate/backups/v2/.raw-export-* && -d "$SURENA_RAW_EXPORT_DIR" && ! -L "$SURENA_RAW_EXPORT_DIR" ]] || { echo "Private raw export directory required" >&2; exit 1; }
+
 # IRANGATE_BACKUP_SINGLE_PASS_V2_TIMEOUT
 BASE="/usr/local/bin/irangate-backup-v2-export.py"
 LOCK_FILE="/run/irangate-backup-v2.lock"
@@ -91,7 +100,7 @@ ARCHIVE="$(
 }
 
 case "$ARCHIVE" in
-    /opt/irangate/backups/v2/irangate-backup-v2-*.tar.gz)
+    "$SURENA_RAW_EXPORT_DIR"/irangate-backup-v2-*.tar.gz)
         ;;
     *)
         echo             "Unexpected backup archive path: $ARCHIVE"             >&2

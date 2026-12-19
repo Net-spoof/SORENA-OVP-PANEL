@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestConnectionLimitKeepsOldestSessions(
+func TestConnectionLimitKeepsNewestSessions(
 	t *testing.T,
 ) {
 	now :=
@@ -62,10 +62,10 @@ func TestConnectionLimitKeepsOldestSessions(
 	}
 
 	if excess[0].ClientID !=
-		"finland-new" {
+		"primary-old" {
 
 		t.Fatalf(
-			"expected newest session to be killed, got %+v",
+			"expected oldest session to be killed, got %+v",
 			excess[0],
 		)
 	}
@@ -97,7 +97,7 @@ func TestPersistCreatedClientMetadataAtomic(
 	if err := os.WriteFile(
 		path,
 		original,
-		0644,
+		0600,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +117,7 @@ func TestPersistCreatedClientMetadataAtomic(
 			"germany",
 			"finland",
 		},
+		true,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +147,9 @@ func TestPersistCreatedClientMetadataAtomic(
 		)
 	}
 
+	if !wireGuardSelected(data) {
+		t.Fatal("WireGuard selection/credential identity not persisted")
+	}
 	nodes :=
 		data["nodes"].([]interface{})
 
@@ -177,7 +181,7 @@ func TestPersistCreatedClientMetadataAtomic(
 		t.Fatal(err)
 	}
 
-	if info.Mode().Perm() != 0644 {
+	if info.Mode().Perm() != 0600 {
 		t.Fatalf(
 			"unexpected metadata mode: %o",
 			info.Mode().Perm(),
@@ -200,7 +204,7 @@ func TestPersistCreatedClientMetadataRejectsMalformedJSON(
 	if err := os.WriteFile(
 		path,
 		original,
-		0644,
+		0600,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +218,7 @@ func TestPersistCreatedClientMetadataRejectsMalformedJSON(
 			"",
 			nil,
 			[]string{"germany"},
+			false,
 		)
 
 	if err == nil {

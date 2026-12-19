@@ -66,9 +66,11 @@ UNIQUE_DIRECTIVES = {
     "ifconfig-pool-persist",
     "management",
     "status",
+    "status-version",
     "log",
     "log-append",
     "client-connect",
+    "client-disconnect",
     "script-security",
 }
 
@@ -279,10 +281,10 @@ def validate_location(
 
     for reserved in (
         ipaddress.ip_network(
-            "10.8.0.0/24"
+            "10.8.0.0/16"
         ),
         ipaddress.ip_network(
-            "10.10.0.0/24"
+            "10.10.0.0/16"
         ),
     ):
         if network.overlaps(reserved):
@@ -360,6 +362,16 @@ def load_locations() -> list[dict[str, Any]]:
         for item in raw_locations
         if isinstance(item, dict)
     ]
+    wg_path = rooted("/etc/irangate/wireguard-master.json")
+    if wg_path.exists():
+        wg = json.loads(wg_path.read_text())
+        listeners = [wg] + [x for x in wg.get("locations",{}).values() if not x.get("retired",False)]
+        for item in locations:
+            for listener in listeners:
+                if item["port"] == listener["port"] or item.get("tproxy_port") == listener["port"]:
+                    raise ValueError("OpenVPN port conflicts with WireGuard reservation")
+                if ipaddress.ip_network(item["subnet"]).overlaps(ipaddress.IPv4Interface(listener.get("address","10.77.0.1/16")).network):
+                    raise ValueError("OpenVPN subnet conflicts with WireGuard reservation")
 
     ids: set[str] = set()
     ports: set[int] = set()
@@ -505,6 +517,12 @@ def render_server_config(
         f"openvpn-port-{item['id']}.log"
     )
 
+    accounting = rooted("/var/lib/surena-openvpn-accounting/enabled").is_file()
+    connect_line = f"client-connect {hook_path}"
+    disconnect_line = ""
+    if accounting:
+        connect_line = f'client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect {item["status_file"]} {hook_path}"'
+        disconnect_line = f'client-disconnect "/usr/local/bin/irangate-openvpn-accounting-hook.py disconnect {item["status_file"]}"'
     unique = [
         "",
         "# IRANGATE_OPENVPN_PORT_LOCATION_V1",
@@ -521,9 +539,11 @@ def render_server_config(
             f"{item['management_port']}"
         ),
         f"status {item['status_file']} 10",
+        "status-version 3",
         f"log-append {log_path}",
         "script-security 2",
-        f"client-connect {hook_path}",
+        connect_line,
+        disconnect_line,
         "",
     ]
 

@@ -289,7 +289,9 @@ ca /etc/openvpn/easy-rsa/pki/ca.crt
 cert /etc/openvpn/easy-rsa/pki/issued/server.crt
 key /etc/openvpn/easy-rsa/pki/private/server.key
 dh /etc/openvpn/easy-rsa/pki/dh.pem
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS 8.8.8.8"
 push "dhcp-option DNS 1.1.1.1"
@@ -375,14 +377,14 @@ func SetupNATRules() error {
 		return fmt.Errorf("failed to enable IP forwarding: %v", err)
 	}
 	cmd := exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING",
-		"-s", "10.8.0.0/24", "!", "-d", "10.8.0.0/24",
+		"-s", "10.8.0.0/16", "!", "-d", "10.8.0.0/16",
 		"-j", "SNAT", "--to", externalIP)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to add NAT rule: %v", err)
 	}
 	forwardRules := [][]string{
-		{"iptables", "-A", "FORWARD", "-s", "10.8.0.0/24", "-j", "ACCEPT"},
-		{"iptables", "-A", "FORWARD", "-d", "10.8.0.0/24", "-j", "ACCEPT"},
+		{"iptables", "-A", "FORWARD", "-s", "10.8.0.0/16", "-j", "ACCEPT"},
+		{"iptables", "-A", "FORWARD", "-d", "10.8.0.0/16", "-j", "ACCEPT"},
 		{"iptables", "-A", "FORWARD", "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
 	}
 	for _, rule := range forwardRules {
@@ -399,14 +401,14 @@ func RemoveNATRules() error {
 		return fmt.Errorf("failed to get server external IP: %v", err)
 	}
 	cmd := exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING",
-		"-s", "10.8.0.0/24", "!", "-d", "10.8.0.0/24",
+		"-s", "10.8.0.0/16", "!", "-d", "10.8.0.0/16",
 		"-j", "SNAT", "--to", externalIP)
 	if err := cmd.Run(); err != nil {
 		fmt.Printf("Warning: Failed to remove NAT rule: %v\n", err)
 	}
 	forwardRules := [][]string{
-		{"iptables", "-D", "FORWARD", "-s", "10.8.0.0/24", "-j", "ACCEPT"},
-		{"iptables", "-D", "FORWARD", "-d", "10.8.0.0/24", "-j", "ACCEPT"},
+		{"iptables", "-D", "FORWARD", "-s", "10.8.0.0/16", "-j", "ACCEPT"},
+		{"iptables", "-D", "FORWARD", "-d", "10.8.0.0/16", "-j", "ACCEPT"},
 		{"iptables", "-D", "FORWARD", "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
 	}
 	for _, rule := range forwardRules {

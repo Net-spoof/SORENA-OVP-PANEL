@@ -13,11 +13,11 @@ MODE="${1:-master}"
 
 case "$MODE" in
     master)
-        VPN_SUBNETS="${IRANGATE_VPN_BYPASS_SUBNETS:-10.8.0.0/24 10.10.0.0/24}"
+        VPN_SUBNETS="${IRANGATE_VPN_BYPASS_SUBNETS:-10.8.0.0/16 10.10.0.0/16}"
         ;;
 
     node)
-        VPN_SUBNETS="${IRANGATE_VPN_BYPASS_SUBNETS:-10.88.0.0/24}"
+        VPN_SUBNETS="${IRANGATE_VPN_BYPASS_SUBNETS:-10.88.0.0/16}"
         ;;
 
     *)

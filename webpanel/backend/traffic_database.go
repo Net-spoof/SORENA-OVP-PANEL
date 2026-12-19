@@ -81,7 +81,7 @@ func (td *TrafficDatabase) StoreTrafficRecord(record TrafficRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath, data, 0644); err != nil {
+	if err := os.WriteFile(filepath, data, 0600); err != nil {
 		return err
 	}
 	td.updateCumulativeTotals(record)
@@ -125,7 +125,7 @@ func (td *TrafficDatabase) updateCumulativeTotals(record TrafficRecord) {
 		totalsList = append(totalsList, total)
 	}
 	if data, err := json.MarshalIndent(totalsList, "", "  "); err == nil {
-		os.WriteFile(totalsFile, data, 0644)
+		os.WriteFile(totalsFile, data, 0600)
 	}
 }
 func (td *TrafficDatabase) getCumulativeTotals(clientName string) (int64, int64) {
@@ -251,16 +251,16 @@ func (td *TrafficDatabase) GetCurrentClientStats() ([]ClientTrafficStats, error)
 	}
 	var stats []ClientTrafficStats
 	if err := json.Unmarshal(data, &stats); err != nil {
-        return nil, err
-    }
-    // Session counters, including old untyped arrays, are not panel totals.
-    filtered := make([]ClientTrafficStats, 0, len(stats))
-    for _, stat := range stats {
-        if stat.SchemaVersion == 6 && stat.CounterKind == "panel_cumulative_display" {
-            filtered = append(filtered, stat)
-        }
-    }
-    return filtered, nil
+		return nil, err
+	}
+	// Session counters, including old untyped arrays, are not panel totals.
+	filtered := make([]ClientTrafficStats, 0, len(stats))
+	for _, stat := range stats {
+		if stat.SchemaVersion == 6 && stat.CounterKind == "panel_cumulative_display" {
+			filtered = append(filtered, stat)
+		}
+	}
+	return filtered, nil
 }
 func (td *TrafficDatabase) UpdateCurrentStats(
 	stats []ClientTrafficStats,
@@ -277,9 +277,9 @@ func (td *TrafficDatabase) UpdateCurrentStats(
 
 		if err := json.Unmarshal(data, &existing); err == nil {
 			for _, stat := range existing {
-                if stat.SchemaVersion == 6 && stat.CounterKind == "panel_cumulative_display" {
-                    existingStats[stat.ClientName] = stat
-                }
+				if stat.SchemaVersion == 6 && stat.CounterKind == "panel_cumulative_display" {
+					existingStats[stat.ClientName] = stat
+				}
 			}
 		}
 	}
@@ -296,8 +296,8 @@ func (td *TrafficDatabase) UpdateCurrentStats(
 	)
 
 	for _, stat := range stats {
-        stat.SchemaVersion = 6
-        stat.CounterKind = "panel_cumulative_display"
+		stat.SchemaVersion = 6
+		stat.CounterKind = "panel_cumulative_display"
 		currentClients[stat.ClientName] = true
 
 		if total, exists := totalsMap[stat.ClientName]; exists {
@@ -349,8 +349,8 @@ func (td *TrafficDatabase) UpdateCurrentStats(
 		}
 
 		existing.Connected = false
-        existing.SchemaVersion = 6
-        existing.CounterKind = "panel_cumulative_display"
+		existing.SchemaVersion = 6
+		existing.CounterKind = "panel_cumulative_display"
 		mergedStats = append(mergedStats, existing)
 	}
 
@@ -365,7 +365,7 @@ func (td *TrafficDatabase) UpdateCurrentStats(
 
 	tempFile := statsFile + ".tmp"
 
-	if err := os.WriteFile(tempFile, data, 0644); err != nil {
+	if err := os.WriteFile(tempFile, data, 0600); err != nil {
 		return err
 	}
 

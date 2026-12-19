@@ -87,11 +87,12 @@ var (
 	backupExecutionMu sync.Mutex
 
 	scheduledBackupFilenameRE = regexp.MustCompile(
-		`^backup_(.+)_\d{8}_\d{6}_\d+\.tar\.gz$`,
+		`^backup_(.+)_\d{8}_\d{6}_\d+\.tar\.gz(?:\.enc)?$`,
 	)
 )
 
 func init() {
+	if backupCommandMode() { return }
 	schedules, err := loadAllBackupSchedules()
 	if err != nil {
 		fmt.Printf(
@@ -412,7 +413,7 @@ func deleteBackupHandler(
 
 	if filepath.Base(filename) != filename ||
 		strings.Contains(filename, "..") ||
-		!strings.HasSuffix(filename, ".tar.gz") {
+		scheduleIDFromBackupFilename(filename) == "" {
 
 		sendError(
 			w,
@@ -453,7 +454,7 @@ func downloadBackupHandler(
 
 	if filepath.Base(filename) != filename ||
 		strings.Contains(filename, "..") ||
-		!strings.HasSuffix(filename, ".tar.gz") {
+		scheduleIDFromBackupFilename(filename) == "" {
 
 		sendError(
 			w,
@@ -468,6 +469,18 @@ func downloadBackupHandler(
 		filename,
 	)
 
+	// Legacy archives are never served raw. Migrate only on an explicit admin download.
+	if strings.HasSuffix(filename, ".tar.gz") {
+		backupExecutionMu.Lock()
+		defer backupExecutionMu.Unlock()
+		pass, err := readBackupPassphrase()
+		if err != nil { sendError(w, "Configure backup encryption first", http.StatusConflict); return }
+		if err := validateBackupV2(backupPath); err != nil { sendError(w, "Legacy backup validation failed; original preserved", http.StatusConflict); return }
+		protected := backupPath + ".enc"
+		if err := publishEncryptedBackup(backupPath, protected, pass); err != nil { sendError(w, "Legacy backup encryption failed; original preserved", http.StatusConflict); return }
+		if err := os.Remove(backupPath); err != nil { sendError(w, "Encrypted copy created but original could not be removed", http.StatusInternalServerError); return }
+		backupPath, filename = protected, filename + ".enc"
+	}
 	info, err := os.Stat(backupPath)
 
 	if err != nil ||
@@ -484,7 +497,7 @@ func downloadBackupHandler(
 
 	w.Header().Set(
 		"Content-Type",
-		"application/gzip",
+		"application/octet-stream",
 	)
 
 	w.Header().Set(
@@ -746,62 +759,17 @@ func executeBackup(
 		return
 	}
 
-	sourceBackup, err := runBackupV2Export()
+	pass, err := readBackupPassphrase()
 	if err != nil {
 		execution.Status = "failed"
-
-		execution.Message = fmt.Sprintf(
-			"Backup v2 export failed: %v",
-			err,
-		)
-
+		execution.Message = "Backup encryption passphrase must be configured"
 		return
 	}
-
-	if err := validateBackupV2(
-		sourceBackup,
-	); err != nil {
-
-		_ = os.Remove(sourceBackup)
-
+	filename := fmt.Sprintf("backup_%s_%s_%d.tar.gz.enc", schedule.ID, time.Now().Format("20060102_150405"), time.Now().UnixNano())
+	backupPath, err := createProtectedBackup(filepath.Join(backupDir, filename), pass)
+	if err != nil {
 		execution.Status = "failed"
-
-		execution.Message = fmt.Sprintf(
-			"Backup v2 validation failed: %v",
-			err,
-		)
-
-		return
-	}
-
-	timestamp := time.Now().Format(
-		"20060102_150405",
-	)
-
-	filename := fmt.Sprintf(
-		"backup_%s_%s_%d.tar.gz",
-		schedule.ID,
-		timestamp,
-		time.Now().UnixNano(),
-	)
-
-	backupPath := filepath.Join(
-		backupDir,
-		filename,
-	)
-
-	if err := moveBackupFile(
-		sourceBackup,
-		backupPath,
-	); err != nil {
-
-		execution.Status = "failed"
-
-		execution.Message = fmt.Sprintf(
-			"Failed to move Backup v2 archive: %v",
-			err,
-		)
-
+		execution.Message = fmt.Sprintf("Protected backup failed: %v", err)
 		return
 	}
 
@@ -832,93 +800,35 @@ func executeBackup(
 	cleanupOldBackups(schedule)
 }
 
-func runBackupV2Export() (
-	string,
-	error,
-) {
-	cmd := exec.Command(
-		scheduledBackupExporter,
-	)
-
+func runBackupV2Export(work *backupWorkspace) (result string, err error) {
+	rawDir := work.dir
+	cmd := exec.Command(scheduledBackupExporter, "--internal-raw")
+	cmd.ExtraFiles = []*os.File{work.lock}
+	cmd.Env = append(os.Environ(), "SURENA_RAW_EXPORT_DIR="+rawDir, "TMPDIR="+rawDir)
 	var stderr bytes.Buffer
-
 	cmd.Stderr = &stderr
-
 	output, err := cmd.Output()
-
-	if err != nil {
-		message := strings.TrimSpace(
-			stderr.String(),
-		)
-
-		if message == "" {
-			message = err.Error()
-		}
-
-		return "", fmt.Errorf(
-			"%s",
-			message,
-		)
+	if err != nil { return "", fmt.Errorf("backup exporter: %w: %s", err, strings.TrimSpace(stderr.String())) }
+	source := filepath.Clean(strings.TrimSpace(string(output)))
+	if filepath.Dir(source) != rawDir || !strings.HasSuffix(source, ".tar.gz") {
+		return "", fmt.Errorf("exporter returned unsafe raw archive path")
 	}
-
-	source := filepath.Clean(
-		strings.TrimSpace(
-			string(output),
-		),
-	)
-
-	if source == "" {
-		return "", fmt.Errorf(
-			"exporter returned empty path",
-		)
+	info, err := os.Lstat(source)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("exported archive missing or empty")
 	}
-
-	root := filepath.Clean(
-		backupV2Root,
-	)
-
-	rel, err := filepath.Rel(
-		root,
-		source,
-	)
-
-	if err != nil ||
-		rel == "." ||
-		rel == ".." ||
-		filepath.IsAbs(rel) ||
-		strings.HasPrefix(
-			rel,
-			".."+string(os.PathSeparator),
-		) {
-
-		return "", fmt.Errorf(
-			"exporter returned unsafe path: %s",
-			source,
-		)
-	}
-
-	info, err := os.Stat(source)
-
-	if err != nil ||
-		!info.Mode().IsRegular() ||
-		info.Size() == 0 {
-
-		return "", fmt.Errorf(
-			"exported archive missing or empty",
-		)
-	}
-
 	return source, nil
 }
 
 func validateBackupV2(
-	path string,
+	path string, locks ...*os.File,
 ) error {
 	cmd := exec.Command(
 		scheduledBackupValidator,
 		"--validate-only",
 		path,
 	)
+	cmd.ExtraFiles = locks
 
 	output, err := cmd.CombinedOutput()
 
@@ -1068,10 +978,7 @@ func getScheduledBackupDiskFiles(
 			filename,
 			"backup_",
 		) ||
-			!strings.HasSuffix(
-				filename,
-				".tar.gz",
-			) {
+			scheduleIDFromBackupFilename(filename) == "" {
 
 			continue
 		}
@@ -1152,12 +1059,16 @@ func cleanupOldBackups(
 		-retentionDays,
 	)
 
-	for index, file := range files {
+	index := 0
+	for _, file := range files {
+		// Preserve unencrypted legacy backups until explicitly migrated.
+		if !strings.HasSuffix(file.Filename, ".enc") { continue }
+		index++
 		removeForAge := file.Info.ModTime().
 			Before(cutoff)
 
 		removeForCount :=
-			index >= scheduledBackupMaxPerSchedule
+			index > scheduledBackupMaxPerSchedule
 
 		if !removeForAge &&
 			!removeForCount {

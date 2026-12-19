@@ -24,6 +24,8 @@ bash "$ROOT/scripts/offline/verify-release-content.sh" "$ROOT"
 
 echo "[builder] Building Go binaries"
 export CGO_ENABLED=0
+export GOTOOLCHAIN=go1.26.12
+[[ "$(go env GOVERSION)" == go1.26.12 ]] || { echo "Required patched Go compiler missing" >&2; exit 1; }
 ( cd "$ROOT/webpanel/backend" &&
   go test -run '^(TestTelegramBackup|TestBackupImport)' -count=1 ./... &&
   go build -trimpath -o "$PAYLOAD/offline-assets/irangate-webpanel" . )
@@ -41,6 +43,7 @@ easy-rsa
 openssl
 ca-certificates
 iptables
+wireguard-tools
 nftables
 jq
 sqlite3
@@ -159,13 +162,18 @@ install -m 0755 "$SING_BIN" "$PAYLOAD/offline-assets/sing-box"
 printf '%s\n' "$SING_VERSION" > "$PAYLOAD/offline-assets/sing-box-version"
 
 echo "[builder] Copying full project source and master/node assets"
-rsync -a --exclude=/.git --exclude=/offline-bundles \
-    --exclude='__pycache__' --exclude='*.pyc' \
-    "$ROOT/" "$PAYLOAD/"
+git -C "$ROOT" archive HEAD | tar -xf - -C "$PAYLOAD"
 # CI must not package a partial file tree or a stale working checkout.
 bash "$PAYLOAD/scripts/offline/verify-release-content.sh" "$PAYLOAD"
 printf '%s\n' "$DISTRO" > "$PAYLOAD/offline-assets/ubuntu-version"
-printf '%s\n' "$(git -C "$ROOT" rev-parse HEAD)" > "$PAYLOAD/offline-assets/source-commit"
+revision="$(git -C "$ROOT" rev-parse HEAD)"
+printf '%s\n' "$revision" > "$PAYLOAD/offline-assets/source-commit"
+source "$ROOT/scripts/fresh-install-release.sh"
+source_ref="${GITHUB_REF:-$(git -C "$ROOT" symbolic-ref -q HEAD || true)}"
+if [[ "$source_ref" == "refs/heads/$SURENA_READINESS_BRANCH" ||
+      "$source_ref" == "refs/tags/readiness-${revision:0:12}" ]]; then
+    printf '%s\n' "$SURENA_READINESS_BRANCH" > "$PAYLOAD/offline-assets/update-channel"
+fi
 
 # Files are checksummed and verified by the offline installer before mutation.
 (

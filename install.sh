@@ -40,7 +40,7 @@ PANEL_DOMAIN=""
 SUBSCRIPTION_PUBLIC_HOST=""
 SUBSCRIPTION_SCHEME="http"
 ADMIN_USER="admin"
-ADMIN_PASS="adminadmin"
+ADMIN_PASS=""
 WEB_PATH=""
 display_banner() {
     clear
@@ -219,6 +219,31 @@ prompt_openvpn_config() {
     log_info "  DNS: $DNS"
     log_info "  Client name: $CLIENT_NAME"
 }
+prompt_wireguard_config() {
+    echo ""
+    log_step "Master WireGuard Configuration"
+    read -r -p "WireGuard IP / Domain [$SERVER_IP]: " WG_HOST
+    WG_HOST="${WG_HOST:-$SERVER_IP}"
+    while true; do
+        read -r -p "WireGuard UDP Port [51820]: " WG_PORT
+        WG_PORT="${WG_PORT:-51820}"
+        if [[ "$WG_PORT" =~ ^[0-9]{1,5}$ ]] &&
+            (( 10#$WG_PORT >= 1 && 10#$WG_PORT <= 65535 &&
+               10#$WG_PORT != 500 && 10#$WG_PORT != 4500 )) &&
+            { [[ "$PROTOCOL" != udp ]] || (( 10#$WG_PORT != 10#$PORT )); } &&
+            [[ -z "$(ss -H -lun sport = ":$WG_PORT")" ]]; then
+            WG_PORT="$((10#$WG_PORT))"
+            break
+        fi
+        echo "Invalid or occupied UDP port; choose another."
+    done
+    python3 - "$WG_HOST" <<'PY_WG_HOST'
+import re,sys
+v=sys.argv[1].strip()
+if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",v):
+    raise SystemExit("Invalid WireGuard hostname; enter a DNS name or IPv4 address")
+PY_WG_HOST
+}
 prompt_webpanel_config() {
     echo ""
     log_step "Web Panel Configuration"
@@ -274,11 +299,11 @@ prompt_webpanel_config() {
     done
 
     echo ""
-    echo -e "${YELLOW}Optional domain configuration:${NC}"
-    echo -e "${YELLOW}Leave empty to use server IP in Panel and Subscription URLs.${NC}"
+    echo -e "${YELLOW}Required HTTPS domain for public panel access:${NC}"
+    echo -e "${YELLOW}Point the DNS record to this server before installation.${NC}"
 
     while true; do
-        read -r -p "Panel Domain (optional): " PANEL_DOMAIN
+        read -r -p "Panel Domain (required for HTTPS): " PANEL_DOMAIN
 
         PANEL_DOMAIN="$(
             printf '%s' "$PANEL_DOMAIN" \
@@ -290,9 +315,8 @@ prompt_webpanel_config() {
         )"
 
         if [[ -z "$PANEL_DOMAIN" ]]; then
-            SUBSCRIPTION_PUBLIC_HOST="$SERVER_IP"
-            SUBSCRIPTION_SCHEME="http"
-            break
+            log_warn "A public panel requires a valid TLS domain."
+            continue
         fi
 
         if [[ "$PANEL_DOMAIN" =~ ^[a-z0-9.-]+$ ]] \
@@ -340,18 +364,19 @@ prompt_webpanel_config() {
     done
 
     while true; do
-        read -r -s -p "Admin Password [adminadmin]: " input_admin_pass
+        read -r -s -p "Admin Password (12+ characters, Enter for random): " input_admin_pass
         echo ""
 
-        ADMIN_PASS="${input_admin_pass:-adminadmin}"
+        ADMIN_PASS="${input_admin_pass:-}"
+        [[ -n "$ADMIN_PASS" ]] || ADMIN_PASS="$(openssl rand -hex 18)"
 
         if [[ "$ADMIN_PASS" =~ [[:space:]] ]]; then
             log_warn "Password cannot contain whitespace."
             continue
         fi
 
-        if [[ ${#ADMIN_PASS} -lt 4 ]]; then
-            log_warn "Password must contain at least 4 characters."
+        if [[ ${#ADMIN_PASS} -lt 12 || ${#ADMIN_PASS} -gt 72 || "${ADMIN_PASS,,}" == "${ADMIN_USER,,}" || "${ADMIN_PASS,,}" == "admin12345678" || "${ADMIN_PASS,,}" == "password1234" || "$ADMIN_PASS" == "123456789012" || "${ADMIN_PASS,,}" == "changeme1234" ]]; then
+            log_warn "Use a unique 12–72 character password."
             continue
         fi
 
@@ -429,7 +454,7 @@ install_dependencies() {
         fi
         if ! dnf install -y openvpn easy-rsa openssl ca-certificates tar \
             iptables jq sqlite net-tools git gcc make procps-ng \
-            python3 python3-pip python3-devel nginx certbot; then
+            python3 python3-pip python3-devel nginx certbot logrotate; then
             log_error "Failed to install system dependencies"
             exit 1
         fi
@@ -445,7 +470,7 @@ install_dependencies() {
     elif [[ "$os" = "fedora" ]]; then
         if ! dnf install -y openvpn easy-rsa openssl ca-certificates tar \
             iptables jq sqlite net-tools git gcc make procps-ng \
-            python3 python3-pip python3-devel nginx certbot; then
+            python3 python3-pip python3-devel nginx certbot logrotate; then
             log_error "Failed to install system dependencies"
             exit 1
         fi
@@ -466,7 +491,7 @@ install_dependencies() {
     fi
 }
 install_golang() {
-    local required_go_version="1.24.0"
+    local required_go_version="1.26.12"
 
     # Prefer the modern Go toolchain installed in /usr/local/go.
     if [[ -x /usr/local/go/bin/go ]]; then
@@ -495,12 +520,20 @@ install_golang() {
     fi
 
     GO_VERSION="$required_go_version"
-    GO_ARCH="amd64"
-    wget -q -O /tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz \
-        https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
+    local checksum archive
+    case "$(uname -m)" in
+        x86_64) GO_ARCH=amd64; checksum=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f ;;
+        aarch64) GO_ARCH=arm64; checksum=f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428 ;;
+        *) log_error "Unsupported Go architecture"; exit 1 ;;
+    esac
+    archive="$(mktemp /tmp/surena-go.XXXXXXXX)"
+    if ! wget -q -O "$archive" "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" ||
+       ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c --status; then
+        rm -f "$archive"; log_error "Go download/checksum failed"; exit 1
+    fi
     rm -rf /usr/local/go
-    tar -C /usr/local -xzf /tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
-    rm /tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz
+    tar -C /usr/local -xzf "$archive"
+    rm -f "$archive"
     export PATH="/usr/local/go/bin:$PATH"
     echo 'export PATH="/usr/local/go/bin:$PATH"' >> /etc/profile
     if command -v go &> /dev/null; then
@@ -709,7 +742,9 @@ cert /etc/openvpn/easy-rsa/pki/issued/server.crt
 key /etc/openvpn/easy-rsa/pki/private/server.key
 dh /etc/openvpn/easy-rsa/pki/dh.pem
 tls-crypt /etc/openvpn/easy-rsa/pki/tc.key
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist /etc/openvpn/ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS $DNS1"
@@ -739,7 +774,9 @@ cert /etc/openvpn/easy-rsa/pki/issued/server.crt
 key /etc/openvpn/easy-rsa/pki/private/server.key
 dh /etc/openvpn/easy-rsa/pki/dh.pem
 tls-crypt /etc/openvpn/easy-rsa/pki/tc.key
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist /etc/openvpn/ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS $DNS1"
@@ -817,9 +854,9 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -o $NAT_INTERFACE -j MASQUERADE
+ExecStart=/usr/sbin/iptables -t nat -A POSTROUTING -s 10.8.0.0/16 ! -d 10.8.0.0/16 -o $NAT_INTERFACE -j MASQUERADE
 ExecStart=/usr/sbin/iptables -I INPUT -p $PROTOCOL --dport $PORT -j ACCEPT
-ExecStart=/usr/sbin/iptables -I FORWARD -s 10.8.0.0/24 -j ACCEPT
+ExecStart=/usr/sbin/iptables -I FORWARD -s 10.8.0.0/16 -j ACCEPT
 ExecStart=/usr/sbin/iptables -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
 RemainAfterExit=yes
 [Install]
@@ -1111,12 +1148,8 @@ install_irangate_cli() {
             fi
         fi
 
-        # Try go mod tidy to fix issues
-        log_info "Running go mod tidy to fix dependency issues..."
-        go mod tidy 2>&1 | grep -v "^go:" || true
-
-        # Try download again after tidy
-        log_info "Retrying go mod download after tidy..."
+        # Retry without rewriting the reviewed dependency manifest.
+        log_info "Retrying locked Go dependency download..."
         if download_output=$(go mod download 2>&1); then
             download_status=0
         else
@@ -1142,8 +1175,9 @@ install_irangate_cli() {
         exit 1
     fi
 
+    go mod verify || { log_error "CLI dependency verification failed"; exit 1; }
     log_info "Building IranGate CLI..."
-    if go build -o /usr/local/bin/irangate ./main.go 2>&1; then
+    if go build -mod=readonly -o /usr/local/bin/irangate ./main.go 2>&1; then
         chmod +x /usr/local/bin/irangate
         if [[ ! -f /usr/local/bin/irangate ]]; then
             log_error "irangate binary was not created at /usr/local/bin/irangate"
@@ -1180,16 +1214,15 @@ install_webpanel() {
 
         # Check if go.mod exists
         if [[ ! -f "go.mod" ]]; then
-            log_warn "go.mod not found, initializing..."
-            go mod init irangate-webpanel || log_warn "go mod init failed (may already exist)"
+            log_error "Reviewed backend go.mod missing"; exit 1
         fi
 
         log_info "Downloading Go dependencies..."
-        go mod download 2>&1 | grep -v "^go:" || true
-        go mod tidy
+        go mod download || { log_error "Backend dependency download failed"; exit 1; }
+        go mod verify || { log_error "Backend dependency verification failed"; exit 1; }
 
         log_info "Building webpanel binary..."
-        if go build -o /usr/local/bin/irangate-webpanel . 2>&1; then
+        if go build -mod=readonly -o /usr/local/bin/irangate-webpanel . 2>&1; then
             chmod +x /usr/local/bin/irangate-webpanel
             log_info "Web Panel backend built successfully"
         else
@@ -1212,7 +1245,7 @@ install_webpanel() {
         jwt_secret="$(sed -n 's/^JWT_SECRET=//p' /etc/irangate/webpanel.env | head -n1)"
     fi
 
-    if [[ -z "$jwt_secret" ]]; then
+    if [[ ${#jwt_secret} -lt 32 || "$jwt_secret" == "your-secret-key-change-this-in-production" ]]; then
         jwt_secret="$(openssl rand -hex 32)"
     fi
 
@@ -1229,6 +1262,7 @@ WEBPANEL_ADMIN_EMAIL=admin@irangate.local
 JWT_SECRET=$jwt_secret
 EOF
     chmod 600 /etc/irangate/webpanel.env
+    ensure_backup_encryption_passphrase
 
     log_info "Synchronizing Web Panel admin credentials with admin database..."
 
@@ -1293,6 +1327,18 @@ EOF
     log_info "IranGate Web Panel installed successfully"
 }
 
+ensure_backup_encryption_passphrase() {
+    local path=/etc/irangate/backup-encryption.passphrase
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+        ( umask 077; set -o noclobber; openssl rand -hex 32 > "$path" )
+    fi
+    [[ -f "$path" && ! -L "$path" && "$(stat -c '%u:%a' "$path")" == "0:600" ]] || {
+        log_error "Backup passphrase must be a root-owned regular file with mode 0600"
+        return 1
+    }
+    log_info "Preserve the backup password separately: $path (root only)"
+}
+
 configure_webpanel_access() {
     log_info "Configuring Web Panel and Subscription public access..."
 
@@ -1339,7 +1385,7 @@ EOF
 
         CERT_DIR="/etc/letsencrypt/live/${PANEL_DOMAIN}"
 
-        if [[ ! -s "$CERT_DIR/fullchain.pem" || ! -s "$CERT_DIR/privkey.pem" ]]; then
+        if [[ ! -s "$CERT_DIR/fullchain.pem" || ! -s "$CERT_DIR/privkey.pem" ]] || ! openssl x509 -in "$CERT_DIR/fullchain.pem" -checkend 86400 -noout >/dev/null; then
             log_info "Requesting Let's Encrypt certificate for $PANEL_DOMAIN..."
 
             certbot certonly \
@@ -1359,7 +1405,12 @@ EOF
             return 1
         fi
 
+        openssl x509 -in "$CERT_DIR/fullchain.pem" -checkhost "$PANEL_DOMAIN" -checkend 0 -noout >/dev/null || return 1
         cat > /etc/nginx/conf.d/irangate-panel-domain.conf <<EOF
+map \$http_upgrade \$surena_connection_upgrade {
+    default upgrade;
+    '' close;
+}
 server {
     listen 80;
     listen [::]:80;
@@ -1388,6 +1439,10 @@ server {
     location / {
         proxy_pass http://127.0.0.1:${WEBPANEL_PORT};
         proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$surena_connection_upgrade;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
 
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$host;
@@ -1436,10 +1491,15 @@ EOF
             /etc/letsencrypt/renewal-hooks/deploy/irangate-nginx-reload.sh
 
     else
+        # Fresh, dedicated local-only install: disable only the distribution
+        # default site link, not other administrator-managed sites.
+        if [[ -L /etc/nginx/sites-enabled/default && "$(readlink -f /etc/nginx/sites-enabled/default)" == /etc/nginx/sites-available/default ]]; then
+            unlink /etc/nginx/sites-enabled/default
+        fi
         cat > /etc/nginx/conf.d/irangate-subscription.conf <<EOF
 server {
-    listen ${SUBSCRIPTION_PORT};
-    listen [::]:${SUBSCRIPTION_PORT};
+    # Offline installation without trusted certificates is local-only.
+    listen 127.0.0.1:${SUBSCRIPTION_PORT};
     server_name _;
 
     location /sub/ {
@@ -1474,11 +1534,14 @@ EOF
                 ufw allow "${SUBSCRIPTION_PORT}/tcp" >/dev/null
             fi
         else
-            ufw allow "${WEBPANEL_PORT}/tcp" >/dev/null
-            ufw allow "${SUBSCRIPTION_PORT}/tcp" >/dev/null
+            log_info "No public panel or subscription firewall rule in local-only mode."
         fi
     fi
 
+    if [[ -n "$PANEL_DOMAIN" ]]; then
+        curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || { log_error "Trusted HTTPS panel health check failed"; return 1; }
+    fi
+    python3 -I "$SCRIPT_DIR/scripts/check-master-web-access.py" || return 1
     log_info "Web Panel and Subscription access configured successfully."
 }
 
@@ -1490,6 +1553,7 @@ install_master_postgres_stack() {
     local db_name="irangate"
     local db_user="irangate"
     local db_password=""
+    local fresh_schema=0
 
     if [[ ! -d "$deploy_dir" ]]; then
         log_error "Master deploy directory not found: $deploy_dir"
@@ -1604,6 +1668,7 @@ EOF
             -U "$db_user" \
             -d "$db_name" \
             -f "$deploy_dir/postgres/schema.sql"
+        fresh_schema=1
     else
         log_info "PostgreSQL schema already exists; skipping initial schema import"
     fi
@@ -1615,6 +1680,18 @@ EOF
             "$script" \
             "/usr/local/bin/$(basename "$script")"
     done
+
+    # Existing populated installations must use the backup-verified upgrader.
+    # A fresh schema contains no history, so migration is safe before timers.
+    if (( fresh_schema )); then
+        python3 -I /usr/local/bin/irangate-pg-hourly-audit.py --apply || return 1
+        # Provision dormant UUID schema only. No node is activated here.
+        PGPASSWORD="$db_password" psql -v ON_ERROR_STOP=1 --single-transaction \
+            -h 127.0.0.1 -p 5432 -U "$db_user" -d "$db_name" \
+            -f "$SCRIPT_DIR/scripts/node-uuid-persistent-lab.sql" || return 1
+    else
+        log_info "Existing schema retained; use safe code upgrade for hourly audit activation"
+    fi
 
     log_info "Installing Backup v2 command runtimes..."
 
@@ -1785,6 +1862,8 @@ MASTER_NODE_GUARD_EOF
     if [[ -f /etc/openvpn/server.conf ]]; then
         if ! grep -qF \
             'client-connect /etc/openvpn/irangate-client-connect.sh' \
+            /etc/openvpn/server.conf && ! grep -qF \
+            'client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect ' \
             /etc/openvpn/server.conf; then
 
             printf '%s\n' \
@@ -1810,6 +1889,19 @@ MASTER_NODE_GUARD_EOF
 
     log_info "Initial PostgreSQL client metadata sync completed"
 
+    # New databases only. Never baseline or restart a populated installation
+    # automatically for V7 activation. The normal migration guards remain.
+    if (( fresh_schema )); then
+        log_info "Initializing empty OpenVPN accounting and enabling durable final counters..."
+        /usr/local/bin/irangate-local-status-snapshot.py || return 1
+        /usr/local/bin/irangate-pg-usage-tick.py --apply --initialize-empty-local-v5 || return 1
+        python3 -I "$SCRIPT_DIR/scripts/enable-openvpn-final-accounting.py" --apply || return 1
+        test -f /var/lib/surena-openvpn-accounting/enabled || return 1
+        log_info "Fresh OpenVPN V7 accounting enabled"
+    else
+        log_info "Existing OpenVPN accounting retained; use backup-verified maintenance activation"
+    fi
+
     log_info "Enabling PostgreSQL traffic timers..."
 
     systemctl enable --now \
@@ -1823,6 +1915,10 @@ MASTER_NODE_GUARD_EOF
 
     systemctl enable --now \
         irangate-pg-sync-clients.timer
+
+    # Script/unit files already installed by the deploy/master globs above.
+    systemctl enable --now \
+        irangate-audit-retention.timer
 
     log_info "PostgreSQL traffic stack installed successfully"
 }
@@ -2059,9 +2155,9 @@ show_final_summary() {
         fi
     else
         if [[ -n "$clean_web_path" ]]; then
-            panel_url="http://$SERVER_IP:$WEBPANEL_PORT/$clean_web_path/"
+            panel_url="http://127.0.0.1:$WEBPANEL_PORT/$clean_web_path/"
         else
-            panel_url="http://$SERVER_IP:$WEBPANEL_PORT/"
+            panel_url="http://127.0.0.1:$WEBPANEL_PORT/"
         fi
     fi
 
@@ -2079,7 +2175,7 @@ show_final_summary() {
             echo -e "  ${GREEN}✓${NC} Base URL: ${CYAN}https://$PANEL_DOMAIN:$SUBSCRIPTION_PORT/sub/TOKEN${NC}"
         fi
     else
-        echo -e "  ${GREEN}✓${NC} Base URL: ${CYAN}http://$SERVER_IP:$SUBSCRIPTION_PORT/sub/TOKEN${NC}"
+        echo -e "  ${GREEN}✓${NC} Base URL: ${CYAN}http://127.0.0.1:$SUBSCRIPTION_PORT/sub/TOKEN${NC}"
     fi
 
     echo ""
@@ -2161,18 +2257,36 @@ apply_panel_extras_if_available() {
 }
 
 main() {
+    local readiness_revision=""
+    check_root
+    if (( $# )); then
+        if [[ "$#" != 2 || "$1" != --readiness ]]; then
+            echo "Usage: install.sh [--readiness COMMIT_SHA]" >&2
+            return 2
+        fi
+        readiness_revision="$2"
+        source "$SCRIPT_DIR/scripts/fresh-install-release.sh"
+        verify_readiness_git_source "$SCRIPT_DIR" "$readiness_revision"
+        check_fresh_install_paths /etc/irangate/webpanel.env /etc/irangate-db.env /etc/irangate-node-agent.env \
+            /etc/openvpn/server.conf /etc/openvpn/server/server.conf /etc/openvpn/easy-rsa/pki/ca.crt \
+            /opt/surena-releases/CURRENT /opt/surena-releases/MENU_CHANNEL
+    fi
     display_banner
     touch "$LOG_FILE"
     chmod 644 "$LOG_FILE"
     log_info "=== IranGate Complete Installation Started ==="
     log_info "Log file: $LOG_FILE"
     echo ""
-    check_root
+    if [[ -e /etc/surena-node-uuid-persistent-lab.json || -L /etc/surena-node-uuid-persistent-lab.json ]]; then
+        log_error "Active UUID accounting requires the safe code upgrader, not a fresh installation"
+        exit 1
+    fi
     check_system
     check_tun
     prompt_server_ip
     prompt_openvpn_config
     prompt_webpanel_config
+    prompt_wireguard_config
     echo ""
     log_info "Starting installation process..."
     echo ""
@@ -2180,6 +2294,8 @@ main() {
     create_irangate_directories
     install_dependencies
     install_golang
+    export GOTOOLCHAIN=go1.26.12
+    [[ "$(go env GOVERSION)" == go1.26.12 ]] || { log_error "Patched Go compiler unavailable"; exit 1; }
     install_openvpn_core
     install_irangate_cli
     install_webpanel
@@ -2194,13 +2310,23 @@ main() {
         log_error "Failed to install IranGate unified extras"
         exit 1
     fi
+    bash "$SCRIPT_DIR/scripts/install-wireguard-master.sh" --host "$WG_HOST" --port "$WG_PORT"
     install_panel_manager
     fix_openvpn_runtime
 
     if ! test_services; then
+        if [[ -n "$readiness_revision" ]]; then
+            log_error "Master runtime did not pass installation checks"
+            return 1
+        fi
         log_warn "Installation completed with service warnings"
     fi
 
+    if [[ -n "$readiness_revision" ]]; then
+        check_readiness_master_runtime "$WEBPANEL_PORT"
+        register_readiness_master "$readiness_revision"
+        log_info "READINESS_MASTER_INSTALLED=$readiness_revision"
+    fi
     show_final_summary
     log_info "=== Installation Completed ==="
 }

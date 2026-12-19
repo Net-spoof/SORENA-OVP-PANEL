@@ -1,0 +1,11 @@
+[Unit]
+Description=Run IranGate traffic audit retention daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30m
+Unit=irangate-audit-retention.service
+
+[Install]
+WantedBy=timers.target

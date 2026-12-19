@@ -2,5 +2,11 @@
 Description=IranGate IKEv2 current stats snapshot
 
 [Service]
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
 Type=oneshot
 ExecStart=/usr/local/sbin/irangate-ikev2-stats-snapshot

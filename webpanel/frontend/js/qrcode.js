@@ -302,7 +302,7 @@ function hideBatchQRCodeModal() {
 
 // Utility functions
 function getToken() {
-    return localStorage.getItem('authToken');
+    return sessionStorage.getItem('authToken');
 }
 
 function showLoading(message) {

@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
 
 BASE="/usr/local/bin/irangate-backup-v2-import.py"
+# A private, locked operation directory contains all decrypted material and
+# Python temporary extraction trees. Children inherit the lock across parent death.
+WORK_ROOT=/opt/irangate/backups/v2
+mkdir -p -m 0700 "$WORK_ROOT"
+[[ -d "$WORK_ROOT" && ! -L "$WORK_ROOT" && "$(stat -c '%u:%a' "$WORK_ROOT")" == 0:700 ]] || { echo "Unsafe backup workspace root" >&2; exit 1; }
+WORK="$(mktemp -d "$WORK_ROOT/.wrapper-work-XXXXXXXX")"
+exec 8>"$WORK/.lock"
+flock -x 8
+export TMPDIR="$WORK"
 
 ARCHIVE=""
 VALIDATE_ONLY=0
 CORE_LOG="$(mktemp)"
 TMP=""
+DECRYPT_DIR=""
 
 cleanup() {
     rm -f "$CORE_LOG" 2>/dev/null || true
+    [[ -z "$DECRYPT_DIR" ]] || rm -rf -- "$DECRYPT_DIR"
 
     if [[ -n "$TMP" ]]; then
         rm -rf "$TMP" 2>/dev/null || true
     fi
+    rm -rf -- "$WORK"
 }
 
 trap cleanup EXIT
@@ -54,6 +67,21 @@ verify_runtime_integrity() {
         "[backup-extras] runtime extras integrity verified ✅" \
         >&2
 }
+
+# Encrypted CLI backups use the local passphrase, or an explicitly supplied
+# root-only SURENA_BACKUP_PASSWORD_FILE. Plaintext is scoped to this process.
+ARGS=()
+for arg in "$@"; do
+    if [[ "$arg" == *.tar.gz.enc ]]; then
+        [[ -z "$DECRYPT_DIR" ]] || { echo "Select exactly one encrypted backup" >&2; exit 1; }
+        DECRYPT_DIR="$(mktemp -d)"
+        /usr/local/bin/irangate-webpanel --decrypt-backup-to "$arg" "$DECRYPT_DIR/archive.tar.gz" >/dev/null
+        ARGS+=("$DECRYPT_DIR/archive.tar.gz")
+    else
+        ARGS+=("$arg")
+    fi
+done
+set -- "${ARGS[@]}"
 
 for arg in "$@"; do
     case "$arg" in
@@ -228,6 +256,21 @@ if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
+if grep -q '"extras_restored": true' "$CORE_LOG"; then
+    systemctl daemon-reload || true
+    if [[ -x /usr/local/sbin/irangate-ikev2 ]]; then
+        systemctl enable --now strongswan >/dev/null 2>&1 || true
+        /usr/local/sbin/irangate-ikev2 reload >/dev/null || {
+            echo "[backup-extras] IKEv2 EAP reload FAILED" >&2; exit 1;
+        }
+        /usr/bin/python3 /usr/local/sbin/irangate-ikev2-backup-guard --live || {
+            echo "[backup-extras] IKEv2 live credentials diverged" >&2; exit 1;
+        }
+    fi
+    echo "[backup-extras] runtime extras restored inside core rollback ✅" >&2
+    exit 0
+fi
+
 restore_item() {
     local rel="$1"
     local src="$ROOT$rel"
@@ -279,20 +322,21 @@ restore_item /opt/irangate/traffic/ikev2_last_seen.json
 restore_item /opt/irangate/traffic/global_usage_totals.json
 restore_item /opt/irangate/webpanel/server.json
 # Preserve installed credential manager; old backups may contain an unsafe older version.
-restore_item /usr/local/sbin/irangate-ikev2-stats-snapshot
+if [[ ! -x /usr/local/sbin/irangate-ikev2-stats-snapshot ]]; then
+    restore_item /usr/local/sbin/irangate-ikev2-stats-snapshot
+fi
 restore_item /usr/local/sbin/irangate-ikev2-firewall.sh
 restore_item /etc/systemd/system/irangate-ikev2-firewall.service
 restore_item /etc/systemd/system/irangate-ikev2-stats.service
 restore_item /etc/systemd/system/irangate-ikev2-stats.timer
 
 # Routing
-restore_item /opt/irangate/routing
-restore_item /etc/sing-box/irangate-routing.json
-restore_item /usr/local/bin/irangate-routing
-restore_item /usr/local/sbin/irangate-openvpn-port-locations
-restore_item /etc/systemd/system/irangate-routing.service
-restore_item /etc/systemd/system/irangate-routing-rules.service
-restore_item /etc/systemd/system/irangate-openvpn-port-locations.service
+if [[ ! -f /etc/irangate/wireguard-master.json ]]; then
+    restore_item /opt/irangate/routing
+    restore_item /etc/sing-box/irangate-routing.json
+fi
+## Keep installed routing and port-location executables; archive data is not an upgrade.
+## Keep installed systemd units rather than downgrading runtime code.
 
 # Proxy
 restore_item /opt/irangate/panel-proxy.env
@@ -353,7 +397,8 @@ if [[ -x /usr/local/sbin/irangate-ikev2 ]]; then
     /usr/bin/python3 /usr/local/sbin/irangate-ikev2-backup-guard --live ||
         { echo "[backup-extras] IKEv2 live credentials diverged" >&2; exit 1; }
 fi
-if [[ -x /usr/local/bin/irangate-routing &&
+if [[ ! -f /etc/irangate/wireguard-master.json &&
+      -x /usr/local/bin/irangate-routing &&
       -x "$(command -v sing-box 2>/dev/null || true)" ]]
 then
     /usr/local/bin/irangate-routing \

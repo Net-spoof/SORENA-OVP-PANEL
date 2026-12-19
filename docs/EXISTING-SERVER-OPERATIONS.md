@@ -36,9 +36,76 @@ sudo surena-panel
 
 </div>
 
-منوی پنل از جمله این گزینه‌ها را دارد: 1 نمایش اطلاعات، 2 تغییر پورت پنل، 3 تغییر دامنه، 4 مسیر پنل، 5 دامنه سابسکریپشن، 6 پورت سابسکریپشن، 8 پورت OpenVPN، 9 آدرس عمومی، 10 وضعیت سرویس‌ها، 12 لاگ، 14 بکاپ. گزینه 13 فرایند **Git-based source update** را اجرا می‌کند و روی نصب آفلاین بدون `.git` یا بدون بکاپ معتبر، روش ارتقای عمومی نیست.
+منوی پنل از جمله این گزینه‌ها را دارد: 1 نمایش اطلاعات، 2 تغییر پورت پنل، 3 تغییر دامنه، 4 مسیر پنل، 5 دامنه سابسکریپشن، 6 پورت سابسکریپشن، 8 پورت OpenVPN، 9 آدرس عمومی، 10 وضعیت سرویس‌ها، 12 لاگ، 14 بکاپ. گزینه 13 روی مسترهای دارای دفتر نسخه `/opt/surena-releases/CURRENT` از مسیر ارتقای امن و کامیت دقیق شاخه `perf/pg-accounting-scale` استفاده می‌کند. دستور `sudo surena-panel --check-update` فقط نسخه را بررسی می‌کند. اگر پروب خارجی WireGuard در `/etc/irangate/update-wg-probe` نصب باشد، قبل و بعد از ارتقا اجرا می‌شود؛ در غیر این صورت ارتقا با بررسی اجباری دیتابیس، تایمر حسابداری، تمام اینترفیس‌های کرنل و سلامت پنل انجام می‌شود و اتصال WireGuard پس از نصب بازیابی خواهد شد. این حالت، آزمون اتصال خارجی یا تأیید آمادگی عملیاتی را جایگزین نمی‌کند. نصب‌های قدیمی ابتدا به مهاجرت کنترل‌شده نیاز دارند.
 
-نمایش تنظیمات عمومی بدون افشای رمزهای ادمین:
+برای نصب آزمایشی کاندید PR #36 روی مستر مدیریت‌شده، اسکریپت منو را از همان کامیت مشخص بگیرید. مقدار `COMMIT_SHA` را با شناسهٔ کامل کامیتی جایگزین کنید که گزینهٔ `--update-readiness` را دارد.
+
+<div dir="ltr" align="left">
+
+```bash
+sudo bash -c '
+set -euo pipefail
+rev="$1"
+tmp="$(mktemp)"
+cleanup() { rm -f -- "$tmp"; }
+trap cleanup EXIT
+curl -fsSL --proto "=https" --proto-redir "=https" --retry 2 --connect-timeout 15 --max-time 120 \
+  "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$rev/scripts/ovp-panel" -o "$tmp"
+bash -n "$tmp"
+bash "$tmp" --update-readiness "$rev"
+' bash COMMIT_SHA
+```
+
+</div>
+
+این مسیر کامیت را با شاخهٔ `l2tp-dev` و نسخهٔ نصب‌شده مقایسه می‌کند. پس از تأیید اپراتور، ارتقا بررسی سلامت و بکاپ رمزنگاری‌شده را اجرا می‌کند و در صورت شکست پس از تغییر کد، Rollback را آغاز می‌کند. بعد از موفقیت ارتقا، گزینهٔ ۱۳ همان شاخه را برای این نصب دنبال می‌کند. وضعیت آمادگی این کاندید برای Production در گزارش PR ثبت شده است. [گزارش پیشرفت](PRODUCTION-READINESS-PR36.md)
+
+### ارتقای Master و Nodeها به نسخهٔ نهایی
+
+> **بله، همهٔ Nodeها هم باید در همان پنجرهٔ نگهداری ارتقا پیدا کنند.** Master جدید برای عملیات کنترلی Node فقط `POST` می‌فرستد و Node جدید درخواست تغییردهنده با `GET` را رد می‌کند؛ حسابداری نهایی UUID، توکن قوی و allowlist هم روی Node فعال می‌شود. تا وقتی هر دو طرف ارتقا پیدا نکرده‌اند، قطع/مسدودسازی روی Node ممکن است pending بماند. قبل از شروع از پنل بکاپ رمزنگاری‌شده بگیرید و روی هر Node ابتدا preflight بخش Node را اجرا کنید. این کاندید هنوز تست staging زندهٔ Master+Node را نگذرانده است.
+
+روی **Master مدیریت‌شده**، این دستور آخرین کامیت شاخهٔ PR #37 را دقیق resolve و همان کامیت را نصب می‌کند؛ هنگام اجرا شناسهٔ کامل کامیت نمایش داده می‌شود و تأیید می‌خواهد:
+
+<div dir="ltr" align="left">
+
+```bash
+sudo bash -c '
+set -euo pipefail
+rev="$(git ls-remote --exit-code https://github.com/Net-spoof/SORENA-OVP-PANEL.git refs/heads/l2tp-dev | awk "{print \$1}")"
+[[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+echo "Final commit: $rev"
+tmp="$(mktemp)"
+trap "rm -f -- \"$tmp\"" EXIT
+curl -fsSL --proto "=https" --proto-redir "=https" --retry 2 --connect-timeout 15 --max-time 120 \
+  "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$rev/scripts/ovp-panel" -o "$tmp"
+bash -n "$tmp"
+bash "$tmp" --update-production-blockers "$rev"
+'
+```
+
+</div>
+
+بلافاصله بعد از Master، روی **هر Node** همان شاخه را بگیرید. `<MASTER_IP_OR_CIDR>` را با IP یا CIDR دقیق Master جایگزین کنید. دستور اول فقط preflight خواندنی است؛ دستور دوم ارتقا را اعمال، حسابداری نهایی را فعال و OpenVPN نود را restart می‌کند، پس اتصال‌های فعال آن Node قطع و با اتصال دوباره UUID می‌گیرند:
+
+<div dir="ltr" align="left">
+
+```bash
+sudo apt-get update && sudo apt-get install -y git ca-certificates python3
+rm -rf /root/SORENA-OVP-PANEL-update
+git clone --branch l2tp-dev --single-branch \
+  https://github.com/Net-spoof/SORENA-OVP-PANEL.git /root/SORENA-OVP-PANEL-update
+cd /root/SORENA-OVP-PANEL-update
+sudo python3 node/upgrade-pki-safe.py --master-allowlist <MASTER_IP_OR_CIDR>
+sudo python3 node/upgrade-pki-safe.py --apply \
+  --master-allowlist <MASTER_IP_OR_CIDR> \
+  --activate-accounting --restart-openvpn
+```
+
+</div>
+
+اگر preflight به‌خاطر توکن ضعیف متوقف شد، طبق [راهنمای مهاجرت Node](../node/MIGRATION.md) توکن را بچرخانید و همان توکن جدید را فوراً در رکورد Node در Master ثبت کنید. برای تونل loopback به‌جای `--master-allowlist ...` از `--allow-loopback-only` استفاده کنید. بعد از ارتقای همهٔ Nodeها، سلامت Agent/Control، ثبت `NODE_INSTALLATION_ID` در Master، مصرف و قطع یک کاربر تست را بررسی کنید.
+
+نمایش تنظیمات عمومی بدون افشای رمزهای ادمین.
 
 <div dir="ltr" align="left">
 

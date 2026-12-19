@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-POOL_CIDR="10.10.0.0/24"
+POOL_CIDR="10.10.0.0/16"
 WAN_IF="$(ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1)"
 [ -z "$WAN_IF" ] && WAN_IF="eth0"
 

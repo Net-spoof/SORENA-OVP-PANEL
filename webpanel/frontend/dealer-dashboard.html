@@ -137,9 +137,9 @@
     <script src="js/api.js?v=delegated-portal-20260911-v2"></script>
     <script>
         if (!checkAuth()) throw new Error('Authentication required');
-        if ((localStorage.getItem('role') || 'root') !== 'delegated_admin') window.location.replace('dashboard.html');
+        if ((sessionStorage.getItem('role') || 'root') !== 'delegated_admin') window.location.replace('dashboard.html');
         document.getElementById('sidebar-container').innerHTML = createSidebar('delegated-dashboard');
-        document.getElementById('username').textContent = localStorage.getItem('username') || 'Admin';
+        document.getElementById('username').textContent = sessionStorage.getItem('username') || 'Admin';
 
         const n = value => Number.isFinite(Number(value)) ? Number(value) : 0;
         const esc = value => String(value ?? '').replace(/[&<>\"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[ch]));

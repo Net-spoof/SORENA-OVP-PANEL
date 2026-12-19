@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 )
 
@@ -29,9 +29,10 @@ const (
 )
 
 var (
-	DelegatedAdminsDBPath = filepath.Join(DataBaseDir, "webpanel", "delegated_admins.json")
-	delegatedAdminsMu     sync.Mutex
-	delegatedUsernameRE   = regexp.MustCompile(`^[A-Za-z0-9._-]{3,64}$`)
+	DelegatedAdminsDBPath     = filepath.Join(DataBaseDir, "webpanel", "delegated_admins.json")
+	delegatedAdminsMu         sync.Mutex
+	delegatedUsernameRE       = regexp.MustCompile(`^[A-Za-z0-9._-]{3,64}$`)
+	errDelegatedQuotaOverflow = errors.New("Traffic credit exceeds the supported range")
 )
 
 type DelegatedAdmin struct {
@@ -47,6 +48,13 @@ type DelegatedAdmin struct {
 	Suspended         bool             `json:"suspended"`
 	SuspendReason     string           `json:"suspend_reason,omitempty"`
 	UsageSnapshots    map[string]int64 `json:"usage_snapshots,omitempty"`
+	// Enforcement state machine: "" (settled), "suspend_pending" or
+	// "resume_pending". Pending states are persisted and retried by the
+	// monitor with backoff until every backend acknowledges.
+	EnforcementState    string    `json:"enforcement_state,omitempty"`
+	EnforcementAttempts int       `json:"enforcement_attempts,omitempty"`
+	EnforcementError    string    `json:"enforcement_error,omitempty"`
+	EnforcementRetryAt  time.Time `json:"enforcement_retry_at,omitempty"`
 }
 
 type delegatedPrincipal struct {
@@ -71,6 +79,9 @@ type delegatedAdminView struct {
 	SuspendReason         string    `json:"suspend_reason,omitempty"`
 	Status                string    `json:"status"`
 	ClientCount           int       `json:"client_count"`
+	EnforcementState      string    `json:"enforcement_state,omitempty"`
+	EnforcementError      string    `json:"enforcement_error,omitempty"`
+	ReservedBytes         int64     `json:"reserved_bytes"`
 }
 
 type createDelegatedAdminRequest struct {
@@ -182,45 +193,40 @@ func currentDelegatedPrincipal(r *http.Request) delegatedPrincipal {
 	return value
 }
 
-func delegatedOwnedClientNames(username string) []string {
-	clientsDir := filepath.Join(DataBaseDir, "database", "clients")
-	entries, err := os.ReadDir(clientsDir)
-	if err != nil {
-		return nil
+// Build the ownership inventory once per full monitor pass, rather than
+// opening every client JSON once per delegated admin.
+// Ownership inventory comes from the cached client index; the previous
+// implementation re-read and re-parsed every client JSON on each call,
+// including under delegatedAdminsMu on every delegated-admin request.
+func delegatedClientInventory() map[string][]string {
+	snap := getClientIndex(clientIndexMaxAge)
+	result := make(map[string][]string, len(snap.byOwner))
+	for owner, names := range snap.byOwner {
+		// Restore the stored owner casing from any entry.
+		display := owner
+		if len(names) > 0 {
+			if e := snap.byName[names[0]]; e != nil && e.Owner != "" {
+				display = e.Owner
+			}
+		}
+		result[display] = append([]string(nil), names...)
 	}
+	return result
+}
 
+func delegatedNamesFromInventory(inventory map[string][]string, username string) []string {
 	result := make([]string, 0)
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-
-		data, err := os.ReadFile(filepath.Join(clientsDir, entry.Name()))
-		if err != nil {
-			continue
-		}
-
-		var client map[string]interface{}
-		if json.Unmarshal(data, &client) != nil {
-			continue
-		}
-
-		owner := strings.TrimSpace(fmt.Sprintf("%v", client["owner_admin"]))
-		if owner == "" || owner == "<nil>" || !strings.EqualFold(owner, username) {
-			continue
-		}
-
-		name := strings.TrimSpace(fmt.Sprintf("%v", client["name"]))
-		if name == "" || name == "<nil>" {
-			name = strings.TrimSuffix(entry.Name(), ".json")
-		}
-		if name != "" {
-			result = append(result, name)
+	for owner, names := range inventory {
+		if strings.EqualFold(owner, username) {
+			result = append(result, names...)
 		}
 	}
-
 	sort.Strings(result)
 	return result
+}
+
+func delegatedOwnedClientNames(username string) []string {
+	return delegatedNamesFromInventory(delegatedClientInventory(), username)
 }
 
 func delegatedClientOwner(name string) string {
@@ -228,15 +234,13 @@ func delegatedClientOwner(name string) string {
 	if name == "" || filepath.Base(name) != name || strings.ContainsAny(name, `/\\`) {
 		return ""
 	}
-
-	path := filepath.Join(DataBaseDir, "database", "clients", name+".json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
+	if e := getClientIndex(clientIndexMaxAge).byName[name]; e != nil {
+		return e.Owner
 	}
-
-	var client map[string]interface{}
-	if json.Unmarshal(data, &client) != nil {
+	// Index miss (e.g. file created externally within the cache window):
+	// fall back to reading just this one file, never a full scan.
+	client, err := readDelegatedClientData(name)
+	if err != nil {
 		return ""
 	}
 	owner := strings.TrimSpace(fmt.Sprintf("%v", client["owner_admin"]))
@@ -251,37 +255,36 @@ func delegatedOwnsClient(username, name string) bool {
 	return owner != "" && strings.EqualFold(owner, username)
 }
 
+// Read only per-client totals, using integer decoding. Missing or malformed
+// rows are unknown, not zero; callers must preserve their accounting baseline.
 func delegatedGlobalUsageMap() map[string]int64 {
-	path := filepath.Join(DataBaseDir, "traffic", "global_usage_totals.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return map[string]int64{}
+	totals := globalUsageRawTotals()
+	if totals == nil {
+		return nil
 	}
-
-	var root map[string]interface{}
-	if json.Unmarshal(data, &root) != nil {
-		return map[string]int64{}
-	}
-	totals, _ := root["totals"].(map[string]interface{})
-	result := map[string]int64{}
-
+	result := make(map[string]int64, len(totals))
 	for rawName, raw := range totals {
-		row, _ := raw.(map[string]interface{})
-		if row == nil {
+		var row struct {
+			Total *int64 `json:"total"`
+			RX    *int64 `json:"rx"`
+			TX    *int64 `json:"tx"`
+		}
+		if json.Unmarshal(raw, &row) != nil {
 			continue
 		}
-		total := delegatedInt64(row["total"])
-		if total <= 0 {
-			total = delegatedInt64(row["rx"]) + delegatedInt64(row["tx"])
+		var total int64
+		switch {
+		case row.Total != nil && *row.Total >= 0:
+			total = *row.Total
+		case row.Total == nil && row.RX != nil && row.TX != nil &&
+			*row.RX >= 0 && *row.TX >= 0 && *row.RX <= int64(1<<63-1)-*row.TX:
+			total = *row.RX + *row.TX
+		default:
+			continue
 		}
-		if total < 0 {
-			total = 0
-		}
-		key := strings.TrimSpace(rawName)
-		if key != "" {
-			// Existing client identity is exact/case-sensitive. Never merge
-			// meeee and Meeee into one delegated-admin quota bucket.
-			result[key] = total
+		// Existing client identity is exact/case-sensitive.
+		if rawName != "" && strings.TrimSpace(rawName) == rawName {
+			result[rawName] = total
 		}
 	}
 	return result
@@ -324,37 +327,190 @@ func delegatedEffectiveReason(admin DelegatedAdmin, now time.Time) string {
 	return ""
 }
 
-func updateDelegatedUsageRecord(admin *DelegatedAdmin, global map[string]int64) {
+const delegatedMirrorMaxAge = 180 * time.Second
+
+// delegatedMirrorFresh is the gate for quota decisions that depend on the
+// usage mirror (creating clients, raising quotas, suspending for traffic).
+func delegatedMirrorFresh(now time.Time) bool {
+	age, ok := globalUsageMirrorAge(now)
+	return ok && age <= delegatedMirrorMaxAge && age >= -time.Minute
+}
+
+// delegatedReservedBytes sums the per-client traffic quotas of an admin's
+// clients. unlimited=true when any owned client has no quota, which is
+// only acceptable when the admin pool itself is unlimited.
+func delegatedReservedBytes(username string, excludeName string) (total int64, unlimited bool) {
+	snap := getClientIndex(2 * time.Second)
+	for _, name := range snap.byOwner[strings.ToLower(strings.TrimSpace(username))] {
+		if name == excludeName {
+			continue
+		}
+		e := snap.byName[name]
+		if e == nil {
+			continue
+		}
+		if e.TrafficLimit <= 0 {
+			unlimited = true
+			continue
+		}
+		if total > (1<<63-1)-e.TrafficLimit {
+			return 1<<63 - 1, unlimited
+		}
+		total += e.TrafficLimit
+	}
+	return total, unlimited
+}
+
+// checkDelegatedReservation enforces the pool ceiling on the SUM of client
+// quotas, so a reseller cannot promise more than the pool holds. A finite
+// pool requires every client to carry a finite quota.
+func checkDelegatedReservation(admin DelegatedAdmin, newClientQuota int64, excludeName string) error {
+	if admin.TrafficLimitBytes <= 0 {
+		return nil // unlimited pool
+	}
+	if newClientQuota <= 0 {
+		return fmt.Errorf("a finite traffic quota is required: the admin pool is finite, unlimited clients would oversell it")
+	}
+	reserved, unlimited := delegatedReservedBytes(admin.Username, excludeName)
+	if unlimited {
+		return fmt.Errorf("an existing client has no traffic quota; set quotas on all clients before adding more against a finite pool")
+	}
+	if reserved > admin.TrafficLimitBytes-newClientQuota {
+		return fmt.Errorf("quota reservation exceeds the admin pool: reserved=%d requested=%d pool=%d", reserved, newClientQuota, admin.TrafficLimitBytes)
+	}
+	return nil
+}
+
+// checkDelegatedQuotaReservation validates a quota edit on an owned client.
+func checkDelegatedQuotaReservation(clientData map[string]interface{}, newQuota int64) error {
+	owner := strings.TrimSpace(fmt.Sprintf("%v", clientData["owner_admin"]))
+	if owner == "" || owner == "<nil>" {
+		return nil
+	}
+	admin, exists, err := getDelegatedAdmin(owner)
+	if err != nil {
+		return fmt.Errorf("unable to validate admin pool reservation")
+	}
+	if !exists {
+		return fmt.Errorf("client owner admin no longer exists")
+	}
+	name := strings.TrimSpace(fmt.Sprintf("%v", clientData["name"]))
+	return checkDelegatedReservation(admin, newQuota, name)
+}
+
+func updateDelegatedUsageRecord(admin *DelegatedAdmin, global map[string]int64) bool {
+	return updateDelegatedUsageForNames(admin, global, delegatedOwnedClientNames(admin.Username))
+}
+
+func updateDelegatedUsageForNames(admin *DelegatedAdmin, global map[string]int64, names []string) bool {
+	changed := false
+	if admin.TrafficUsedBytes < 0 {
+		admin.TrafficUsedBytes = 0
+		changed = true
+	}
 	if admin.UsageSnapshots == nil {
 		admin.UsageSnapshots = map[string]int64{}
 	}
 
-	for _, clientName := range delegatedOwnedClientNames(admin.Username) {
+	for _, clientName := range names {
 		key := strings.TrimSpace(clientName)
-		current := global[key]
+		current, present := global[key]
+		if !present || current < 0 {
+			continue // a failed or incomplete mirror is not a counter reset
+		}
 		previous, exists := admin.UsageSnapshots[key]
-		if !exists {
+		if !exists || previous < 0 {
 			// New ownership starts from the current global counter. Future deltas are charged.
 			admin.UsageSnapshots[key] = current
+			changed = true
 			continue
 		}
 		if current > previous {
-			admin.TrafficUsedBytes += current - previous
+			delta := current - previous
+			if room := math.MaxInt64 - admin.TrafficUsedBytes; delta > room {
+				delta = room
+			}
+			admin.TrafficUsedBytes += delta
 		}
 		// A per-client traffic reset must never refund the delegated-admin pool.
-		admin.UsageSnapshots[key] = current
+		if current != previous {
+			admin.UsageSnapshots[key] = current
+			changed = true
+		}
 	}
 
-	if admin.TrafficUsedBytes < 0 {
-		admin.TrafficUsedBytes = 0
+	return changed
+}
+
+// delegatedReasonWithMirrorStaleness: when the usage mirror is stale we do
+// not newly suspend for traffic_exhausted on old numbers, and we do not
+// lift an existing traffic suspension either. Expiry/disabled are local
+// facts and always apply.
+func delegatedReasonWithMirrorStaleness(admin DelegatedAdmin, now time.Time, mirrorFresh bool) string {
+	reason := delegatedEffectiveReason(admin, now)
+	if reason == "traffic_exhausted" && !mirrorFresh && !admin.Suspended {
+		return ""
 	}
+	if reason == "" && !mirrorFresh && admin.Suspended && admin.SuspendReason == "traffic_exhausted" {
+		return "traffic_exhausted"
+	}
+	return reason
+}
+
+func enforcementBackoff(attempts int) time.Duration {
+	d := time.Duration(1<<min(attempts, 6)) * 15 * time.Second
+	if d > 15*time.Minute {
+		d = 15 * time.Minute
+	}
+	return d
+}
+
+// applyDelegatedEnforcement runs the suspend/resume workers and records the
+// outcome in the persisted state machine. It returns the updated admin.
+func applyDelegatedEnforcement(admin DelegatedAdmin) DelegatedAdmin {
+	var err error
+	switch admin.EnforcementState {
+	case "suspend_pending":
+		err = suspendDelegatedAdminClients(admin.Username, admin.SuspendReason)
+	case "resume_pending":
+		err = resumeDelegatedAdminClients(admin.Username)
+	default:
+		return admin
+	}
+	now := time.Now().UTC()
+	if err == nil {
+		admin.EnforcementState = ""
+		admin.EnforcementAttempts = 0
+		admin.EnforcementError = ""
+		admin.EnforcementRetryAt = time.Time{}
+	} else {
+		admin.EnforcementAttempts++
+		admin.EnforcementError = err.Error()
+		admin.EnforcementRetryAt = now.Add(enforcementBackoff(admin.EnforcementAttempts))
+		log.Printf("Delegated admin %s enforcement %s attempt %d failed: %v (retry at %s)",
+			admin.Username, admin.EnforcementState, admin.EnforcementAttempts, err, admin.EnforcementRetryAt.Format(time.RFC3339))
+	}
+	admin.UpdatedAt = now
+	delegatedAdminsMu.Lock()
+	if admins, lerr := loadDelegatedAdminsLocked(); lerr == nil {
+		if idx := delegatedAdminIndex(admins, admin.Username); idx >= 0 {
+			admins[idx].EnforcementState = admin.EnforcementState
+			admins[idx].EnforcementAttempts = admin.EnforcementAttempts
+			admins[idx].EnforcementError = admin.EnforcementError
+			admins[idx].EnforcementRetryAt = admin.EnforcementRetryAt
+			admins[idx].UpdatedAt = now
+			_ = saveDelegatedAdminsLocked(admins)
+		}
+	}
+	delegatedAdminsMu.Unlock()
+	return admin
 }
 
 func refreshDelegatedAdmin(username string, enforce bool) (DelegatedAdmin, error) {
+	delegatedAdminsMu.Lock()
 	global := delegatedGlobalUsageMap()
 	now := time.Now().UTC()
-
-	delegatedAdminsMu.Lock()
+	mirrorFresh := delegatedMirrorFresh(now)
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		delegatedAdminsMu.Unlock()
@@ -365,94 +521,98 @@ func refreshDelegatedAdmin(username string, enforce bool) (DelegatedAdmin, error
 		delegatedAdminsMu.Unlock()
 		return DelegatedAdmin{}, os.ErrNotExist
 	}
-
 	admin := admins[idx]
 	wasSuspended := admin.Suspended
 	oldReason := admin.SuspendReason
 	oldUsed := admin.TrafficUsedBytes
-	updateDelegatedUsageRecord(&admin, global)
-	reason := delegatedEffectiveReason(admin, now)
+	usageChanged := false
+	if mirrorFresh {
+		usageChanged = updateDelegatedUsageRecord(&admin, global)
+	}
+	reason := delegatedReasonWithMirrorStaleness(admin, now, mirrorFresh)
 	admin.Suspended = reason != ""
 	admin.SuspendReason = reason
-	if oldUsed != admin.TrafficUsedBytes || wasSuspended != admin.Suspended || oldReason != admin.SuspendReason {
+	// State-machine transitions are persisted before enforcement runs, so a
+	// crash mid-enforcement resumes as pending, not as settled.
+	switch {
+	case admin.Suspended && (!wasSuspended || oldReason != reason || admin.EnforcementState == "resume_pending"):
+		admin.EnforcementState = "suspend_pending"
+	case !admin.Suspended && (wasSuspended || admin.EnforcementState == "suspend_pending"):
+		admin.EnforcementState = "resume_pending"
+	}
+	if oldUsed != admin.TrafficUsedBytes || wasSuspended != admin.Suspended || oldReason != reason {
 		admin.UpdatedAt = now
 	}
-	admins[idx] = admin
-	err = saveDelegatedAdminsLocked(admins)
+	if usageChanged || wasSuspended != admin.Suspended || oldReason != reason || admin.EnforcementState != admins[idx].EnforcementState {
+		admins[idx] = admin
+		err = saveDelegatedAdminsLocked(admins)
+	}
 	delegatedAdminsMu.Unlock()
 	if err != nil {
 		return DelegatedAdmin{}, err
 	}
-
-	if enforce {
-		switch {
-		case admin.Suspended && (!wasSuspended || oldReason != admin.SuspendReason):
-			suspendDelegatedAdminClients(admin.Username, admin.SuspendReason)
-		case !admin.Suspended && wasSuspended:
-			resumeDelegatedAdminClients(admin.Username)
-		}
+	if enforce && admin.EnforcementState != "" &&
+		(admin.EnforcementRetryAt.IsZero() || !now.Before(admin.EnforcementRetryAt)) {
+		admin = applyDelegatedEnforcement(admin)
 	}
 	return admin, nil
 }
 
 func reconcileAllDelegatedAdmins(force bool) {
+	delegatedAdminsMu.Lock()
 	global := delegatedGlobalUsageMap()
 	now := time.Now().UTC()
-
-	type enforcement struct {
-		username string
-		suspend  bool
-		reason   string
-		resume   bool
-	}
-	actions := make([]enforcement, 0)
-
-	delegatedAdminsMu.Lock()
+	mirrorFresh := delegatedMirrorFresh(now)
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		delegatedAdminsMu.Unlock()
 		log.Printf("Delegated admin monitor: load failed: %v", err)
 		return
 	}
-
 	changed := false
+	var inventory map[string][]string
+	if len(admins) > 0 {
+		inventory = delegatedClientInventory()
+	}
+	pending := make([]DelegatedAdmin, 0)
 	for i := range admins {
-		beforeUsed := admins[i].TrafficUsedBytes
-		beforeSuspended := admins[i].Suspended
-		beforeReason := admins[i].SuspendReason
-
-		updateDelegatedUsageRecord(&admins[i], global)
-		reason := delegatedEffectiveReason(admins[i], now)
+		before := admins[i]
+		if mirrorFresh && updateDelegatedUsageForNames(&admins[i], global, delegatedNamesFromInventory(inventory, admins[i].Username)) {
+			changed = true
+		}
+		reason := delegatedReasonWithMirrorStaleness(admins[i], now, mirrorFresh)
 		admins[i].Suspended = reason != ""
 		admins[i].SuspendReason = reason
-
-		if beforeUsed != admins[i].TrafficUsedBytes || beforeSuspended != admins[i].Suspended || beforeReason != reason {
+		switch {
+		case admins[i].Suspended && (!before.Suspended || before.SuspendReason != reason || admins[i].EnforcementState == "resume_pending" || (force && admins[i].EnforcementState == "")):
+			if admins[i].EnforcementState != "suspend_pending" {
+				admins[i].EnforcementRetryAt = time.Time{}
+			}
+			admins[i].EnforcementState = "suspend_pending"
+		case !admins[i].Suspended && (before.Suspended || admins[i].EnforcementState == "suspend_pending"):
+			admins[i].EnforcementState = "resume_pending"
+			admins[i].EnforcementRetryAt = time.Time{}
+		}
+		if before.TrafficUsedBytes != admins[i].TrafficUsedBytes || before.Suspended != admins[i].Suspended ||
+			before.SuspendReason != reason || before.EnforcementState != admins[i].EnforcementState {
 			admins[i].UpdatedAt = now
 			changed = true
 		}
-
-		if admins[i].Suspended {
-			if force || !beforeSuspended || beforeReason != reason {
-				actions = append(actions, enforcement{username: admins[i].Username, suspend: true, reason: reason})
-			}
-		} else if beforeSuspended {
-			actions = append(actions, enforcement{username: admins[i].Username, resume: true})
+		if admins[i].EnforcementState != "" &&
+			(force || admins[i].EnforcementRetryAt.IsZero() || !now.Before(admins[i].EnforcementRetryAt)) {
+			pending = append(pending, admins[i])
 		}
 	}
-
 	if changed {
 		if err := saveDelegatedAdminsLocked(admins); err != nil {
 			log.Printf("Delegated admin monitor: save failed: %v", err)
+			delegatedAdminsMu.Unlock()
+			return
 		}
 	}
 	delegatedAdminsMu.Unlock()
-
-	for _, action := range actions {
-		if action.suspend {
-			suspendDelegatedAdminClients(action.username, action.reason)
-		} else if action.resume {
-			resumeDelegatedAdminClients(action.username)
-		}
+	for _, admin := range pending {
+		applyDelegatedEnforcement(admin)
 	}
 }
 
@@ -499,13 +659,15 @@ func writeDelegatedClientData(name string, client map[string]interface{}) error 
 	data = append(data, '\n')
 	path := delegatedClientPath(name)
 	tmp := path + ".admin.tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	_ = os.Chmod(path, 0600)
+	invalidateClientIndex()
 	clientsCache.mutex.Lock()
 	clientsCache.data = nil
 	clientsCache.timestamp = time.Time{}
@@ -569,10 +731,20 @@ func suspendDelegatedClient(name, reason string) error {
 	}
 
 	blockLocalClient(name)
-	killLocalOpenVPNClient(name)
-	blockRemoteNodes(name)
+	if err := killOpenVPNClientEverywhere(name); err != nil {
+		return fmt.Errorf("local OpenVPN kill not confirmed for %s: %w", name, err)
+	}
+	if err := blockRemoteNodesAck(name); err != nil {
+		return err
+	}
 	if out, err := ikev2Run("block", name); err != nil {
-		log.Printf("Delegated admin IKEv2 block failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
+		return fmt.Errorf("IKEv2 block failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
+	}
+	// WireGuard must be cut synchronously with ack, not only via the 10s
+	// snapshot eligibility check. Failure leaves the admin suspend state
+	// machine in suspend_pending so it retries.
+	if _, err := runMasterWireGuardOptional("block", name); err != nil {
+		return fmt.Errorf("WireGuard block failed for %s: %w", name, err)
 	}
 	return nil
 }
@@ -596,6 +768,20 @@ func delegatedClientOwnLimitReason(name string, client map[string]interface{}) s
 	return ""
 }
 
+// delegatedResumeBlockReason: a manual disable or a pending retirement
+// recorded during suspension must survive resume — the admin suspension
+// ending is not consent to re-enable a client someone deliberately turned
+// off or is deleting.
+func delegatedResumeBlockReason(name string, client map[string]interface{}) string {
+	if client[clientRetirementPendingKey] == true {
+		return "retirement_pending"
+	}
+	if delegatedBool(client["wireguard_manual_disabled"]) {
+		return "inactive"
+	}
+	return delegatedClientOwnLimitReason(name, client)
+}
+
 func resumeDelegatedClient(name string) error {
 	client, err := readDelegatedClientData(name)
 	if err != nil {
@@ -613,7 +799,7 @@ func resumeDelegatedClient(name string) error {
 		prevStatus = "Active"
 	}
 
-	ownReason := delegatedClientOwnLimitReason(name, client)
+	ownReason := delegatedResumeBlockReason(name, client)
 	delete(client, "admin_suspended")
 	delete(client, "admin_suspend_reason")
 	delete(client, "admin_suspended_at")
@@ -630,9 +816,18 @@ func resumeDelegatedClient(name string) error {
 			return err
 		}
 		blockLocalClient(name)
-		killLocalOpenVPNClient(name)
-		blockRemoteNodes(name)
-		_, _ = ikev2Run("block", name)
+		if err := killOpenVPNClientEverywhere(name); err != nil {
+			return err
+		}
+		if err := blockRemoteNodesAck(name); err != nil {
+			return err
+		}
+		if out, err := ikev2Run("block", name); err != nil {
+			return fmt.Errorf("IKEv2 block failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
+		}
+		if _, err := runMasterWireGuardOptional("block", name); err != nil {
+			return fmt.Errorf("WireGuard block failed for %s: %w", name, err)
+		}
 		return nil
 	}
 
@@ -645,22 +840,57 @@ func resumeDelegatedClient(name string) error {
 
 	if !prevBlocked {
 		unblockLocalClient(name)
-		unblockRemoteNodes(name)
+		if err := unblockRemoteNodesAck(name); err != nil {
+			// Re-mark suspended so the state machine retries the resume
+			// instead of believing the client is back everywhere.
+			client["admin_suspended"] = true
+			client["admin_suspend_reason"] = "resume_pending"
+			// Preserve pre-suspension state so the retry does not lose it.
+			client["admin_suspended_prev_active"] = prevActive
+			client["admin_suspended_prev_status"] = prevStatus
+			client["admin_suspended_prev_blocked"] = prevBlocked
+			client["admin_suspended_prev_ikev2_blocked"] = prevIKEBlocked
+			_ = writeDelegatedClientData(name, client)
+			return err
+		}
 	}
 	if !prevIKEBlocked {
 		if out, err := ikev2Run("unblock", name); err != nil {
-			log.Printf("Delegated admin IKEv2 unblock failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
+			client["admin_suspended"] = true
+			client["admin_suspend_reason"] = "resume_pending"
+			// Preserve pre-suspension state so the retry does not lose it.
+			client["admin_suspended_prev_active"] = prevActive
+			client["admin_suspended_prev_status"] = prevStatus
+			client["admin_suspended_prev_blocked"] = prevBlocked
+			client["admin_suspended_prev_ikev2_blocked"] = prevIKEBlocked
+			_ = writeDelegatedClientData(name, client)
+			return fmt.Errorf("IKEv2 unblock failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
+		}
+	}
+	if !prevBlocked {
+		if _, err := runMasterWireGuardOptional("unblock", name); err != nil {
+			client["admin_suspended"] = true
+			client["admin_suspend_reason"] = "resume_pending"
+			// Preserve pre-suspension state so the retry does not lose it.
+			client["admin_suspended_prev_active"] = prevActive
+			client["admin_suspended_prev_status"] = prevStatus
+			client["admin_suspended_prev_blocked"] = prevBlocked
+			client["admin_suspended_prev_ikev2_blocked"] = prevIKEBlocked
+			_ = writeDelegatedClientData(name, client)
+			return fmt.Errorf("WireGuard unblock failed for %s: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func runDelegatedClientWorkers(names []string, worker func(string) error) {
+func runDelegatedClientWorkers(names []string, worker func(string) error) error {
 	if len(names) == 0 {
-		return
+		return nil
 	}
 	jobs := make(chan string)
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failures []string
 	workers := 8
 	if len(names) < workers {
 		workers = len(names)
@@ -671,7 +901,9 @@ func runDelegatedClientWorkers(names []string, worker func(string) error) {
 			defer wg.Done()
 			for name := range jobs {
 				if err := worker(name); err != nil {
-					log.Printf("Delegated admin client enforcement failed for %s: %v", name, err)
+					mu.Lock()
+					failures = append(failures, name+": "+err.Error())
+					mu.Unlock()
 				}
 			}
 		}()
@@ -681,23 +913,32 @@ func runDelegatedClientWorkers(names []string, worker func(string) error) {
 	}
 	close(jobs)
 	wg.Wait()
+	if len(failures) > 0 {
+		sort.Strings(failures)
+		return fmt.Errorf("%d client(s) failed enforcement: %s", len(failures), strings.Join(failures, "; "))
+	}
+	return nil
 }
 
-func suspendDelegatedAdminClients(username, reason string) {
+func suspendDelegatedAdminClients(username, reason string) error {
 	names := delegatedOwnedClientNames(username)
-	runDelegatedClientWorkers(names, func(name string) error {
+	err := runDelegatedClientWorkers(names, func(name string) error {
 		return suspendDelegatedClient(name, reason)
 	})
-	log.Printf("Delegated admin %s suspended: reason=%s clients=%d", username, reason, len(names))
+	log.Printf("Delegated admin %s suspended: reason=%s clients=%d err=%v", username, reason, len(names), err)
+	return err
 }
 
-func resumeDelegatedAdminClients(username string) {
+func resumeDelegatedAdminClients(username string) error {
 	names := delegatedOwnedClientNames(username)
-	runDelegatedClientWorkers(names, resumeDelegatedClient)
-	log.Printf("Delegated admin %s resumed: clients=%d", username, len(names))
+	err := runDelegatedClientWorkers(names, resumeDelegatedClient)
+	log.Printf("Delegated admin %s resumed: clients=%d err=%v", username, len(names), err)
+	return err
 }
 
 func stampDelegatedClientOwner(name, username string) error {
+	delegatedAdminsMu.Lock()
+	defer delegatedAdminsMu.Unlock()
 	client, err := readDelegatedClientData(name)
 	if err != nil {
 		return err
@@ -706,16 +947,6 @@ func stampDelegatedClientOwner(name, username string) error {
 	if owner != "" && owner != "<nil>" && !strings.EqualFold(owner, username) {
 		return fmt.Errorf("client already belongs to another admin")
 	}
-	client["owner_admin"] = username
-	client["owner_assigned_at"] = time.Now().UTC().Format(time.RFC3339)
-	if err := writeDelegatedClientData(name, client); err != nil {
-		return err
-	}
-
-	// Baseline current traffic immediately so a later traffic reset cannot refund the pool.
-	current := delegatedGlobalUsageMap()[strings.ToLower(name)]
-	delegatedAdminsMu.Lock()
-	defer delegatedAdminsMu.Unlock()
 	admins, err := loadDelegatedAdminsLocked()
 	if err != nil {
 		return err
@@ -727,16 +958,40 @@ func stampDelegatedClientOwner(name, username string) error {
 	if admins[idx].UsageSnapshots == nil {
 		admins[idx].UsageSnapshots = map[string]int64{}
 	}
-	admins[idx].UsageSnapshots[name] = current
-	admins[idx].UpdatedAt = time.Now().UTC()
-	return saveDelegatedAdminsLocked(admins)
+	previous, exists := admins[idx].UsageSnapshots[name]
+	alreadyOwned := strings.EqualFold(owner, username)
+	if alreadyOwned && exists {
+		return nil
+	}
+	updatedAt := admins[idx].UpdatedAt
+	// This path follows a new-client create. Before PostgreSQL publishes the
+	// first row, the initial usage of that client is zero.
+	admins[idx].UsageSnapshots[name] = delegatedGlobalUsageMap()[name]
+	now := time.Now().UTC()
+	admins[idx].UpdatedAt = now
+	if err := saveDelegatedAdminsLocked(admins); err != nil {
+		return err
+	}
+	if alreadyOwned {
+		return nil
+	}
+	client["owner_admin"] = username
+	client["owner_assigned_at"] = now.Format(time.RFC3339)
+	if err := writeDelegatedClientData(name, client); err != nil {
+		if exists {
+			admins[idx].UsageSnapshots[name] = previous
+		} else {
+			delete(admins[idx].UsageSnapshots, name)
+		}
+		admins[idx].UpdatedAt = updatedAt
+		return errors.Join(err, saveDelegatedAdminsLocked(admins))
+	}
+	return nil
 }
 
 func delegatedAdminToView(admin DelegatedAdmin) delegatedAdminView {
-	remaining := admin.TrafficLimitBytes - admin.TrafficUsedBytes
-	if remaining < 0 {
-		remaining = 0
-	}
+	remaining := max(int64(0), admin.TrafficLimitBytes) - max(int64(0), admin.TrafficUsedBytes)
+	remaining = max(int64(0), remaining)
 	days := 0
 	if !admin.ExpiresAt.IsZero() {
 		hours := time.Until(admin.ExpiresAt).Hours()
@@ -763,23 +1018,31 @@ func delegatedAdminToView(admin DelegatedAdmin) delegatedAdminView {
 		SuspendReason:         admin.SuspendReason,
 		Status:                status,
 		ClientCount:           len(delegatedOwnedClientNames(admin.Username)),
+		EnforcementState:      admin.EnforcementState,
+		EnforcementError:      admin.EnforcementError,
+		ReservedBytes:         reservedBytesForView(admin.Username),
 	}
 }
 
 // Quota exhaustion limits delegated administration, not authenticated visibility.
 // Explicitly disabled accounts remain unable to sign in; owned client VPN
 // suspension remains controlled by the existing quota reconciliation.
+func reservedBytesForView(username string) int64 {
+	total, _ := delegatedReservedBytes(username, "")
+	return total
+}
+
 func delegatedQuotaReadOnly(admin DelegatedAdmin, now time.Time) bool {
-    reason := delegatedEffectiveReason(admin, now)
-    return admin.Active && (reason == "expired" || reason == "traffic_exhausted")
+	reason := delegatedEffectiveReason(admin, now)
+	return admin.Active && (reason == "expired" || reason == "traffic_exhausted")
 }
 
 func delegatedLoginPermitted(admin DelegatedAdmin, now time.Time) bool {
-    return delegatedEffectiveReason(admin, now) == "" || delegatedQuotaReadOnly(admin, now)
+	return delegatedEffectiveReason(admin, now) == "" || delegatedQuotaReadOnly(admin, now)
 }
 
 func delegatedMutationAllowed(admin DelegatedAdmin, now time.Time) bool {
-    return admin.Active && delegatedEffectiveReason(admin, now) == "" && !admin.Suspended
+	return admin.Active && delegatedEffectiveReason(admin, now) == "" && !admin.Suspended
 }
 
 func delegatedRootOnly(w http.ResponseWriter, r *http.Request) bool {
@@ -798,9 +1061,15 @@ func delegatedLoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
+	if retry := loginLockedFor(r, req.Username, time.Now()); retry > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())+1))
+		sendError(w, "Too many failed login attempts; try again later", http.StatusTooManyRequests)
+		return
+	}
 
 	root, rootErr := loadRootAdmin()
 	if rootErr == nil && root.Username == req.Username && verifyPassword(req.Password, root.PasswordHash) {
+		recordLoginSuccess(r, req.Username)
 		token, expiresAt, err := generateToken(req.Username)
 		if err != nil {
 			sendError(w, "Failed to generate token", http.StatusInternalServerError)
@@ -824,9 +1093,11 @@ func delegatedLoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !exists || !verifyPassword(req.Password, admin.PasswordHash) {
+		recordLoginFailure(r, req.Username, time.Now())
 		sendError(w, "Invalid username or password", http.StatusUnauthorized)
 		return
 	}
+	recordLoginSuccess(r, req.Username)
 
 	admin, err = refreshDelegatedAdmin(admin.Username, true)
 	if err != nil {
@@ -890,10 +1161,16 @@ func delegatedRequestAllowed(r *http.Request, principal delegatedPrincipal) bool
 	if path == "/api/me" && method == http.MethodGet {
 		return true
 	}
+	if path == "/api/capacity" && method == http.MethodGet {
+		return true
+	}
 	if path == "/api/clients" && (method == http.MethodGet || method == http.MethodPost) {
 		return true
 	}
 	if path == "/api/nodes" && method == http.MethodGet {
+		return true
+	}
+	if path == "/api/wireguard/status" && method == http.MethodGet {
 		return true
 	}
 	if path == "/api/openvpn/configs" && method == http.MethodGet {
@@ -911,20 +1188,8 @@ func delegatedRequestAllowed(r *http.Request, principal delegatedPrincipal) bool
 
 func delegatedAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		if !strings.HasPrefix(authHeader, "Bearer ") {
-			sendError(w, "Authorization header required", http.StatusUnauthorized)
-			return
-		}
-		tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-		claims := &Claims{}
-		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-			if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-				return nil, fmt.Errorf("unexpected signing method")
-			}
-			return []byte(JWTSecret), nil
-		})
-		if err != nil || !token.Valid || strings.TrimSpace(claims.Username) == "" {
+		claims, err := panelBearerToken(r)
+		if err != nil {
 			sendError(w, "Invalid or expired token", http.StatusUnauthorized)
 			return
 		}
@@ -998,37 +1263,39 @@ func forwardRecordedResponse(w http.ResponseWriter, rec *httptest.ResponseRecord
 
 func delegatedGetClientsHandler(w http.ResponseWriter, r *http.Request) {
 	principal := currentDelegatedPrincipal(r)
-	if principal.Role == delegatedRoleRoot {
-		getClientsWithNodeStatsHandler(w, r)
-		return
-	}
-
 	rec := httptest.NewRecorder()
 	getClientsWithNodeStatsHandler(rec, r)
 	if rec.Code >= 400 {
 		forwardRecordedResponse(w, rec)
 		return
 	}
-
 	var payload map[string]interface{}
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		forwardRecordedResponse(w, rec)
 		return
 	}
-	if items, ok := payload["data"].([]interface{}); ok {
+	items, _ := payload["data"].([]interface{})
+	if principal.Role != delegatedRoleRoot {
+		owned := map[string]bool{}
+		for _, name := range delegatedOwnedClientNames(principal.Username) {
+			owned[name] = true
+		}
 		filtered := make([]interface{}, 0, len(items))
 		for _, raw := range items {
-			row, _ := raw.(map[string]interface{})
-			if row == nil {
-				continue
-			}
-			name := strings.TrimSpace(fmt.Sprintf("%v", row["name"]))
-			if name != "" && delegatedOwnsClient(principal.Username, name) {
+			if owned[clientRowName(raw)] {
 				filtered = append(filtered, raw)
 			}
 		}
-		payload["data"] = filtered
+		items = filtered
 	}
+	if p := parsePagination(r); p.Requested {
+		page, meta := paginateClientRows(items, p)
+		payload["data"] = page
+		payload["pagination"] = meta
+	} else {
+		payload["data"] = items
+	}
+	payload["capacity"] = capacityReport()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -1040,7 +1307,6 @@ func delegatedCreateClientHandler(w http.ResponseWriter, r *http.Request) {
 		createClientHandler(w, r)
 		return
 	}
-
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		sendError(w, "Invalid request body", http.StatusBadRequest)
@@ -1048,18 +1314,29 @@ func delegatedCreateClientHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.Body.Close()
 	var request struct {
-		Name string `json:"name"`
+		Name              string `json:"name"`
+		TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
 	}
 	if json.Unmarshal(body, &request) != nil || strings.TrimSpace(request.Name) == "" {
 		sendError(w, "Client name is required", http.StatusBadRequest)
 		return
 	}
-
-	if admin, err := refreshDelegatedAdmin(principal.Username, true); err != nil || admin.Suspended {
+	admin, err := refreshDelegatedAdmin(principal.Username, true)
+	if err != nil || admin.Suspended {
 		sendError(w, "Admin quota expired or account disabled", http.StatusForbidden)
 		return
 	}
-
+	// Fail closed on a stale usage mirror: creating against unknown pool
+	// consumption is how resellers oversell.
+	if admin.TrafficLimitBytes > 0 && !delegatedMirrorFresh(time.Now().UTC()) {
+		sendError(w, "Usage accounting mirror is stale; client creation is paused until accounting recovers", http.StatusServiceUnavailable)
+		return
+	}
+	quota := canonicalTrafficQuotaBytes(request.TrafficLimitBytes)
+	if err := checkDelegatedReservation(admin, quota, ""); err != nil {
+		sendError(w, err.Error(), http.StatusConflict)
+		return
+	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	createClientHandler(rec, r)
@@ -1067,9 +1344,22 @@ func delegatedCreateClientHandler(w http.ResponseWriter, r *http.Request) {
 		forwardRecordedResponse(w, rec)
 		return
 	}
-	if err := stampDelegatedClientOwner(canonicalClientNameForCreate(request.Name), principal.Username); err != nil {
-		log.Printf("CRITICAL: client %s was created but delegated ownership could not be stamped: %v", request.Name, err)
-		sendError(w, "Client was created but ownership registration failed; root admin intervention is required", http.StatusInternalServerError)
+	name := canonicalClientNameForCreate(request.Name)
+	if err := stampDelegatedClientOwner(name, principal.Username); err != nil {
+		// Atomicity: a client without an owner is outside every pool. Do
+		// not leave it usable — compensate through the real deletion path
+		// (retirement intent + acked deny/kill + revoke). If compensation
+		// itself is pending, the client remains retirement-pending and
+		// manual-disabled, and that state is reported, not hidden.
+		log.Printf("CRITICAL: ownership stamp failed for %s (%v); compensating via deletion", name, err)
+		clientCreateIdentityMu.Lock()
+		compErr := deleteClientCore(name)
+		clientCreateIdentityMu.Unlock()
+		if compErr != nil {
+			sendError(w, "Ownership registration failed and compensating deletion is pending; the client is disabled and retirement-pending, root admin must retry deletion", http.StatusServiceUnavailable)
+			return
+		}
+		sendError(w, "Ownership registration failed; the created client was deleted and its access revoked", http.StatusInternalServerError)
 		return
 	}
 	forwardRecordedResponse(w, rec)
@@ -1287,6 +1577,8 @@ func addDelegatedAdminTrafficHandler(w http.ResponseWriter, r *http.Request) {
 		idx := delegatedAdminIndex(admins, username)
 		if idx < 0 {
 			err = os.ErrNotExist
+		} else if admins[idx].TrafficLimitBytes < 0 || req.Bytes > math.MaxInt64-admins[idx].TrafficLimitBytes {
+			err = errDelegatedQuotaOverflow
 		} else {
 			admins[idx].TrafficLimitBytes += req.Bytes
 			admins[idx].UpdatedAt = time.Now().UTC()
@@ -1297,6 +1589,8 @@ func addDelegatedAdminTrafficHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			sendError(w, "Admin not found", http.StatusNotFound)
+		} else if errors.Is(err, errDelegatedQuotaOverflow) {
+			sendError(w, err.Error(), http.StatusBadRequest)
 		} else {
 			sendError(w, "Failed to add traffic", http.StatusInternalServerError)
 		}
@@ -1401,6 +1695,11 @@ func setDelegatedAdminActive(w http.ResponseWriter, r *http.Request, active bool
 			if !active {
 				admins[idx].Suspended = true
 				admins[idx].SuspendReason = "disabled"
+				admins[idx].EnforcementState = "suspend_pending"
+				admins[idx].EnforcementRetryAt = time.Time{}
+			} else if admins[idx].Suspended {
+				admins[idx].EnforcementState = "resume_pending"
+				admins[idx].EnforcementRetryAt = time.Time{}
 			}
 			err = saveDelegatedAdminsLocked(admins)
 		}
@@ -1415,10 +1714,7 @@ func setDelegatedAdminActive(w http.ResponseWriter, r *http.Request, active bool
 		return
 	}
 
-	if !active {
-		suspendDelegatedAdminClients(username, "disabled")
-	}
-	admin, err := refreshDelegatedAdmin(username, active)
+	admin, err := refreshDelegatedAdmin(username, true)
 	if err != nil {
 		sendError(w, "Admin state saved but enforcement refresh failed", http.StatusInternalServerError)
 		return

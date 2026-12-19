@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -229,6 +231,27 @@ func openVPNPortLocationSelected(
 	return false
 }
 
+func reservedWireGuardListeners() ([]wireGuardLocation, error) {
+	data, err := os.ReadFile("/etc/irangate/wireguard-master.json")
+	if os.IsNotExist(err) { return nil, nil }
+	if err != nil { return nil, err }
+	var state struct {
+		Port int `json:"port"`
+		Address string `json:"address"`
+		Locations map[string]struct {
+			Port int `json:"port"`
+			Address string `json:"address"`
+			Retired bool `json:"retired"`
+		} `json:"locations"`
+	}
+	if err := json.Unmarshal(data,&state); err != nil { return nil,err }
+	if state.Address == "" { state.Address = "10.77.0.1/16" }
+	rows := []wireGuardLocation{{Port:state.Port,Address:state.Address}}
+	for _, loc := range state.Locations { if !loc.Retired { rows = append(rows,wireGuardLocation{Port:loc.Port,Address:loc.Address}) } }
+	for _, loc := range rows { if loc.Port < 1 || loc.Port > 65535 { return nil,fmt.Errorf("invalid WireGuard reservation") }; if _,_,err:=net.ParseCIDR(loc.Address);err!=nil{return nil,err} }
+	return rows,nil
+}
+
 func nextOpenVPNPortLocationSlot(
 	data OpenVPNPortLocationsFile,
 ) (int, error) {
@@ -247,10 +270,13 @@ func nextOpenVPNPortLocationSlot(
 		}
 	}
 
+	wg, err := reservedWireGuardListeners()
+	if err != nil { return 0, fmt.Errorf("cannot validate WireGuard reservations: %w",err) }
 	for slot := 1; slot <= 200; slot++ {
-		if !used[slot] {
-			return slot, nil
-		}
+		if used[slot] { continue }
+		conflict := false
+		for _, loc := range wg { if subnetOverlaps(fmt.Sprintf("10.20.%d.0/24",slot),loc.Address) || loc.Port == 12400+slot { conflict=true;break } }
+		if !conflict { return slot,nil }
 	}
 
 	return 0, fmt.Errorf(
@@ -340,6 +366,13 @@ func validateOpenVPNPortLocation(
 		)
 	}
 
+	if location.Port == 12345 || location.Port == 12346 || (location.Port >= 12401 && location.Port <= 12608) { return fmt.Errorf("UDP port reserved for routing infrastructure") }
+	wg, err := reservedWireGuardListeners()
+	if err != nil { return fmt.Errorf("cannot validate WireGuard reservations: %w",err) }
+	for _, loc := range wg {
+		if location.Port == loc.Port || location.TProxyPort == loc.Port { return fmt.Errorf("port reserved by WireGuard") }
+		if subnetOverlaps(location.Subnet,loc.Address) { return fmt.Errorf("subnet reserved by WireGuard") }
+	}
 	if strings.ToLower(
 		strings.TrimSpace(
 			location.Protocol,
@@ -371,7 +404,7 @@ func validateOpenVPNPortLocation(
 
 	if subnetOverlaps(
 		location.Subnet,
-		"10.8.0.0/24",
+		"10.8.0.0/16",
 	) {
 		return fmt.Errorf(
 			"subnet overlaps main OpenVPN subnet",
@@ -380,7 +413,7 @@ func validateOpenVPNPortLocation(
 
 	if subnetOverlaps(
 		location.Subnet,
-		"10.10.0.0/24",
+		"10.10.0.0/16",
 	) {
 		return fmt.Errorf(
 			"subnet overlaps IKEv2 subnet",
@@ -1371,16 +1404,36 @@ func sendOpenVPNManagementCommand(
 		)
 	}
 
-	if _, err := conn.Write(
-		[]byte(
-			command +
-				"\nquit\n",
-		),
-	); err != nil {
+	if strings.ContainsAny(command, "\r\n") || !strings.HasPrefix(command, "kill ") {
+		return fmt.Errorf("invalid management command")
+	}
+	if _, err := conn.Write([]byte(command + "\n")); err != nil {
 		return err
 	}
+	return readOpenVPNKillAck(conn)
+}
 
-	return nil
+// The management socket is asynchronous: writing a command is not proof
+// that OpenVPN executed it. Ignore banners and asynchronous notifications.
+func readOpenVPNKillAck(reader io.Reader) error {
+	scanner := bufio.NewScanner(io.LimitReader(reader, 1024*1024))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "SUCCESS:") {
+			return nil
+		}
+		if strings.HasPrefix(line, "ERROR:") {
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "not found") || strings.Contains(lower, "no matching") {
+				return nil
+			}
+			return fmt.Errorf("OpenVPN rejected disconnect command")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("OpenVPN disconnect acknowledgement: %w", err)
+	}
+	return fmt.Errorf("OpenVPN disconnect acknowledgement missing")
 }
 
 func killOpenVPNClientEverywhere(

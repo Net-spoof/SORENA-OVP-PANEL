@@ -612,7 +612,7 @@ class OpenVPNWizard {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${localStorage.getItem('token')}`
+                    'Authorization': `Bearer ${sessionStorage.getItem('token')}`
                 },
                 body: JSON.stringify({
                     inbounds: [{
@@ -664,7 +664,9 @@ dh /etc/openvpn/dh.pem
 ${this.config.tlsMethod === 'tls-crypt' ? 'tls-crypt /etc/openvpn/tc.key' : 'tls-auth /etc/openvpn/ta.key 0'}
 
 # Network Configuration
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist /var/log/openvpn/ipp.txt
 
 # Client Configuration

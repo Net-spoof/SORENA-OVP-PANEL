@@ -194,7 +194,7 @@ Extract these fields from OpenVPN configuration files:
 |-------|---------------|---------|
 | `port` | `^port\s+(\d+)` | `port 1194` |
 | `proto` | `^proto\s+(udp|tcp)` | `proto udp` |
-| `remote` | `^remote\s+(\S+)\s+(\d+)` | `remote 91.107.182.251 1194` |
+| `remote` | `^remote\s+(\S+)\s+(\d+)` | `remote 192.0.2.10 1194` |
 | `cipher` | `^cipher\s+(\S+)` | `cipher AES-256-GCM` |
 | `auth` | `^auth\s+(\S+)` | `auth SHA256` |
 | `ca` (filepath) | `^ca\s+(\S+)` | `ca /etc/openvpn/easy-rsa/pki/ca.crt` |
@@ -650,7 +650,7 @@ Authorization: Bearer {token}
       "port": 1194,
       "protocol": "udp",
       "cipher": "AES-256-GCM",
-      "remote_address": "91.107.182.251",
+      "remote_address": "192.0.2.10",
       "push_routes": [],
       "push_dns": ["1.1.1.1", "1.0.0.1"],
       "certs_present": {
@@ -685,7 +685,7 @@ GET /api/openvpn/clients/client1 HTTP/1.1
     "protocol": "udp",
     "cipher": "AES-256-GCM",
     "auth": "SHA256",
-    "remote_address": "91.107.182.251",
+    "remote_address": "192.0.2.10",
     "commonName": "client1",
     "push_dns": ["1.1.1.1", "1.0.0.1"],
     "certs_present": {
@@ -821,7 +821,7 @@ function background_refresh():
   "protocol": "udp",
   "cipher": "AES-256-GCM",
   "auth": "SHA256",
-  "remote_address": "91.107.182.251",
+  "remote_address": "192.0.2.10",
   "push_routes": ["redirect-gateway def1 bypass-dhcp"],
   "push_dns": ["1.1.1.1", "1.0.0.1"],
   "certs_present": {
@@ -847,7 +847,7 @@ function background_refresh():
   "port": 1194,
   "protocol": "tcp",
   "cipher": "AES-256-GCM",
-  "remote_address": "91.107.182.251",
+  "remote_address": "192.0.2.10",
   "push_dns": ["8.8.8.8"],
   "certs_present": {
     "ca": true,

@@ -204,7 +204,9 @@ cert %s/pki/issued/server.crt
 key %s/pki/private/server.key
 dh %s/pki/dh.pem
 tls-crypt %s/pki/tc.key
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
 %s

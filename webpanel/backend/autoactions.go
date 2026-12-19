@@ -1,15 +1,17 @@
 package main
+
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/amiridev-org/irangate-ov/pkg/database"
+	"github.com/gorilla/mux"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
-	"github.com/amiridev-org/irangate-ov/pkg/database"
-	"github.com/gorilla/mux"
 )
+
 type AutoAction struct {
 	ID          string                 `json:"id"`
 	Name        string                 `json:"name"`
@@ -41,12 +43,14 @@ type AutoActionExecution struct {
 	Message    string    `json:"message"`
 	ExecutedAt time.Time `json:"executed_at"`
 }
+
 var AutoActionsDataDir = func() string {
 	if dir := os.Getenv("IRANGATE_DATA_DIR"); dir != "" {
 		return filepath.Join(dir, "webpanel", "autoactions")
 	}
 	return "/opt/irangate/webpanel/autoactions"
 }()
+
 func initAutoActionsDir() error {
 	return os.MkdirAll(AutoActionsDataDir, 0755)
 }
@@ -256,7 +260,7 @@ func saveAutoAction(action *AutoAction) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(actionFile, data, 0644)
+	return os.WriteFile(actionFile, data, 0600)
 }
 func loadAutoAction(actionID string) (*AutoAction, error) {
 	actionFile := filepath.Join(AutoActionsDataDir, actionID+".json")
@@ -461,5 +465,5 @@ func saveExecutionLog(execution *AutoActionExecution) error {
 		executions = executions[len(executions)-1000:]
 	}
 	data, _ := json.MarshalIndent(executions, "", "  ")
-	return os.WriteFile(logFile, data, 0644)
+	return os.WriteFile(logFile, data, 0600)
 }

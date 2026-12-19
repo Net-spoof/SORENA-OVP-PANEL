@@ -8,11 +8,12 @@ import csv
 import json
 import os
 import subprocess
+import shlex
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from irangate_local_snapshot import SESSION_FILE, make_payload, read_snapshot
+from irangate_local_snapshot import SESSION_FILE, FINAL_SPOOL, make_payload, read_snapshot, valid_session, SCHEMA_VERSION, COUNTER_KIND, tracked_live_sample, read_spool_json
 
 OUT = SESSION_FILE
 STATUS_PATHS = [
@@ -111,11 +112,26 @@ def parse_status_text(text, captured=None):
     return result
 
 
+def local_port_status_paths(config=Path("/opt/irangate/routing/openvpn-port-locations.json")):
+    if not config.exists():
+        return {}
+    data = json.loads(config.read_text())
+    rows = {}
+    for loc in data["locations"]:
+        ident = str(loc.get("id",""))
+        path = "/etc/openvpn/openvpn-status-port-" + ident + ".log"
+        port = loc.get("management_port")
+        if loc.get("enabled",True) and ident and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in ident) and loc.get("status_file") == path and type(port) is int and 7511 <= port <= 7710:
+            rows[path] = port
+    return rows
+
+
 def read_status_files():
     result = []
     seen_files = set()
     seen_sessions = set()
-    for path in STATUS_PATHS:
+    extra = local_port_status_paths()
+    for path in STATUS_PATHS + list(extra):
         p = Path(path)
         try:
             canonical = str(p.resolve())
@@ -126,25 +142,37 @@ def read_status_files():
                 # A dead listener can leave a believable but stale status
                 # file. Never charge it as a newly active session.
                 continue
+            sampled_ns=p.stat().st_mtime_ns
             text = p.read_text(errors="replace")
         except OSError:
             continue
-        for client in parse_status_text(text):
+        parsed = parse_status_text(text)
+        if path in extra and any(not valid_session(dict(row,status_file=canonical,schema_version=SCHEMA_VERSION,counter_kind=COUNTER_KIND)) for row in parsed):
+            parsed = read_management(extra[path])
+        for client in parsed:
+            # The same user can legitimately be connected through two
+            # listeners. Listener identity and OpenVPN client_id are part
+            # of session identity; omitting them silently drops a family.
             key = (
+                canonical, client.get("client_id", ""),
                 client["client_name"], client["real_address"],
                 client["connected_since"], client["virtual_ip"],
             )
             if key not in seen_sessions:
                 client["status_file"] = canonical
+                client.setdefault("sampled_ns",sampled_ns)
                 result.append(client)
                 seen_sessions.add(key)
     return result
 
 
-def read_management():
+def read_management(port=7505):
     # OpenVPN Management defaults to status v1, which omits per-session
     # identity in some deployments. Force v3 (TSV) for billable counters.
-    cmd = "{ sleep 0.2; echo 'status 3'; sleep 0.2; echo quit; } | nc -w 3 127.0.0.1 7505"
+    if type(port) is not int or not 1 <= port <= 65535:
+        return []
+    cmd = "{ sleep 0.2; echo 'status 3'; sleep 0.2; echo quit; } | nc -w 3 127.0.0.1 " + str(port)
+    sampled_ns=time.time_ns()
     try:
         result = subprocess.run(
             ["bash", "-lc", cmd], capture_output=True, text=True, timeout=5
@@ -154,7 +182,8 @@ def read_management():
     # Parse only the protocol response, never error text.
     rows = parse_status_text(result.stdout or "")
     for row in rows:
-        row["status_file"] = "management:7505"
+        row["status_file"] = "management:" + str(port)
+        row["sampled_ns"] = sampled_ns
     return rows
 
 
@@ -174,12 +203,20 @@ def choose_snapshot(file_rows, management_reader=read_management, captured_at=No
         return file_payload, file_rejected, "status_files"
 
     management_rows = management_reader()
+    # Management 7505 only describes the main listener family. Keep valid
+    # multi-port file rows and replace only main-listener rows when the
+    # management snapshot is better; never discard a whole listener family.
+    main_files = {"/etc/openvpn/openvpn-status.log",
+                  "/etc/openvpn/openvpn-status-server.log",
+                  "/etc/openvpn/openvpn-status-server-tcp-443.log"}
+    extra_rows = [r for r in file_rows if r.get("status_file") not in main_files]
+    merged_rows = extra_rows + management_rows
     management_payload, management_rejected = make_payload(
-        management_rows, captured_at
+        merged_rows, captured_at
     )
     management_valid = len(management_payload["sessions"])
     if management_valid > file_valid:
-        return management_payload, management_rejected, "management_status3"
+        return management_payload, management_rejected, "management_status3+status_files"
     return file_payload, file_rejected, "status_files"
 
 
@@ -246,7 +283,7 @@ END
         file_v1_rows, lambda: mgmt_rows, stamp
     )
     assert (len(payload["sessions"]), quarantined, origin) == (
-        10, 0, "management_status3"
+        10, 0, "management_status3+status_files"
     )
     assert all(
         row["counter_kind"] == "openvpn_session"
@@ -278,9 +315,12 @@ END
         [v2_row, *file_v1_rows], lambda: mgmt_rows, stamp
     )
     assert len(mixed["sessions"]) == 10 and invalid == 0
-    assert origin == "management_status3"
+    assert origin == "management_status3+status_files"
     import tempfile
     with tempfile.TemporaryDirectory() as d:
+        config = Path(d) / "locations.json"
+        config.write_text(json.dumps({"locations":[{"id":"turkey","enabled":True,"status_file":"/etc/openvpn/openvpn-status-port-turkey.log","management_port":7511},{"id":"disabled","enabled":False,"status_file":"/etc/openvpn/openvpn-status-port-disabled.log","management_port":7512}]}))
+        assert local_port_status_paths(config) == {"/etc/openvpn/openvpn-status-port-turkey.log":7511}
         path = Path(d) / "sessions.json"
         sample = dict(b[0], status_file="/etc/openvpn/openvpn-status.log")
         payload, rejected = make_payload([sample], stamp)
@@ -295,11 +335,78 @@ END
         payload["sessions"][0].pop("connected_since")
         path.write_text(json.dumps(payload))
         assert read_snapshot(path) == (True, [], 1)
+    tracked=dict(v2_row,client_name="tracked")
+    pending=dict(v2_row,client_name="pending")
+    legacy=dict(v2_row,client_name="legacy",status_file="/etc/openvpn/legacy.log")
+    results=iter([("a"*32,False),(None,False),(None,False)])
+    rows,rejected=authenticated_rows([tracked,pending,legacy],{v2_row["status_file"]},lambda row:next(results))
+    assert rejected==1 and [r["client_name"] for r in rows]==["tracked","legacy"]
+    assert rows[0]["final_accounting_id"]=="a"*32
+    assert authenticated_rows([pending],set(),lambda row:(None,False))==([pending],0)
+    # A valid multi-port family must survive main-listener management fallback.
+    extra_row = dict(b[0], client_name="extra", client_id="99",
+                     status_file="/etc/openvpn/openvpn-status-port-turkey.log")
+    merged, invalid, origin = choose_snapshot(
+        [extra_row, *file_v1_rows], lambda: mgmt_rows, stamp)
+    assert len(merged["sessions"]) == 11 and invalid == 0
+    assert any(r["client_name"] == "extra" for r in merged["sessions"])
+    print("OPENVPN_V7_ADMISSION_STATUS_REGRESSION=PASS")
     print("local_status_snapshot_self_test = PASS")
+
+
+def v7_listener_ids(spool=FINAL_SPOOL):
+    if not (spool/"enabled").is_file():
+        return set()
+    mapping=read_spool_json(spool/"listener-map.json")
+    if not mapping or any(not isinstance(k,str) or not k.startswith("management:")
+                          or not isinstance(v,str) or not v.startswith("/etc/openvpn/")
+                          for k,v in mapping.items()):
+        raise ValueError("invalid V7 listener map")
+    managed=set(mapping) | {str(Path(v).resolve()) for v in mapping.values()}
+    # Extra locations created after activation may not be in the old map.
+    # Only require V7 proof when the location actually has the V7 hook.
+    for path in local_port_status_paths():
+        ident=Path(path).name.removeprefix("openvpn-status-port-").removesuffix(".log")
+        conf=Path("/etc/openvpn")/("server-"+ident+".conf")
+        try:
+            for line in conf.read_text().splitlines():
+                fields=shlex.split(line,comments=True)
+                if len(fields)!=2 or fields[0]!="client-connect":
+                    continue
+                args=shlex.split(fields[1])
+                if args[:3]==["/usr/local/bin/irangate-openvpn-accounting-hook.py","connect",path]:
+                    managed.add(str(Path(path).resolve()))
+        except (OSError,ValueError):
+            print("OPENVPN_V7_EXTRA_LISTENER_CONFIG_UNVERIFIED",flush=True)
+    return managed
+
+
+def authenticated_rows(rows, managed, tracker=tracked_live_sample):
+    # CLIENT_LIST can contain an in-progress TLS/client-connect attempt.
+    # For an idle-activated V7 listener, admission requires a durable start.
+    # Do NOT filter by account block state: authenticated sessions being
+    # evicted must retain their counters and final accounting.
+    accepted=[]
+    untracked=0
+    for row in rows:
+        token,stale=tracker(row)
+        if stale:
+            continue
+        if not token and row["status_file"] in managed:
+            untracked+=1
+            continue
+        if token:
+            row["final_accounting_id"]=token
+        accepted.append(row)
+    return accepted,untracked
 
 
 def main():
     payload, quarantined, origin = choose_snapshot(read_status_files())
+    accepted,untracked=authenticated_rows(payload["sessions"],v7_listener_ids())
+    if untracked:
+        print("OPENVPN_V7_UNTRACKED_STATUS_ROWS_NOT_ADMITTED",untracked,flush=True)
+    payload["sessions"]=accepted
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2))

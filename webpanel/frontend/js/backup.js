@@ -462,7 +462,7 @@ async function cleanupOrphaned() {
 
 // Utility functions
 function getToken() {
-    return localStorage.getItem('authToken');
+    return sessionStorage.getItem('authToken');
 }
 
 function formatFileSize(bytes) {

@@ -224,7 +224,7 @@ class SystemResourcesMonitor {
         try {
             const response = await fetch('/api/system/resources', {
                 headers: {
-                    'Authorization': `Bearer ${localStorage.getItem('token')}`
+                    'Authorization': `Bearer ${sessionStorage.getItem('token')}`
                 }
             });
             

@@ -1,0 +1,19 @@
+[Unit]
+Description=Record terminal strongSwan CHILD_SA traffic counters
+After=strongswan.service strongswan-starter.service
+PartOf=irangate-ikev2-stats.timer
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/irangate-ikev2-stats-snapshot --watch-events
+TimeoutStartSec=35s
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/irangate/ikev2
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=irangate-ikev2-stats.timer

@@ -343,7 +343,7 @@ function updateLogStatus(message) {
 
 // Utility functions
 function getToken() {
-    return localStorage.getItem('authToken');
+    return sessionStorage.getItem('authToken');
 }
 
 function escapeHtml(text) {

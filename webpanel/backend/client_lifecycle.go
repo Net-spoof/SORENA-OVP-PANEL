@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -18,6 +19,41 @@ import (
 )
 
 var lifecycleMutex sync.Mutex
+
+var clientPolicySyncRequests = make(chan struct{}, 1)
+
+func requestClientPolicySync() {
+	select {
+	case clientPolicySyncRequests <- struct{}{}:
+	default:
+	}
+}
+
+func postgresClientPolicyConfigured() bool {
+	_, err := os.Stat("/etc/irangate-db.env")
+	return !os.IsNotExist(err)
+}
+
+func runClientPolicySync() {
+	for range clientPolicySyncRequests {
+		if !postgresClientPolicyConfigured() {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "irangate-pg-sync-clients.timer").Run() != nil {
+			cancel()
+			continue
+		}
+		if err := exec.CommandContext(ctx, "systemctl", "start", "irangate-pg-sync-clients.service").Run(); err != nil {
+			log.Printf("PostgreSQL client policy sync pending: %v", err)
+		} else if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "irangate-pg-enforcer.timer").Run() == nil {
+			if err := exec.CommandContext(ctx, "systemctl", "start", "--no-block", "irangate-pg-enforcer.service").Run(); err != nil {
+				log.Printf("PostgreSQL client enforcement trigger pending: %v", err)
+			}
+		}
+		cancel()
+	}
+}
 
 type RevocationLog struct {
 	ClientName string    `json:"client_name"`
@@ -52,7 +88,7 @@ func logRevocation(clientName, reason string, success bool, errMsg string) {
 
 	os.MkdirAll(filepath.Dir(RevocationLogPath), 0755)
 	if data, err := json.MarshalIndent(logs, "", "  "); err == nil {
-		os.WriteFile(RevocationLogPath, data, 0644)
+		os.WriteFile(RevocationLogPath, data, 0600)
 	}
 
 	if success {
@@ -106,69 +142,11 @@ func RevokeClientCertificate(clientName string, reason string) error {
 }
 
 func DeactivateClient(clientName string) error {
-	dataDir := os.Getenv("IRANGATE_DATA_DIR")
-	if dataDir == "" {
-		dataDir = "/opt/irangate"
-	}
-
-	clientPath := filepath.Join(dataDir, "database", "clients", clientName+".json")
-
-	data, err := os.ReadFile(clientPath)
-	if err != nil {
-		return fmt.Errorf("failed to read client data: %v", err)
-	}
-
-	var clientData map[string]interface{}
-	if err := json.Unmarshal(data, &clientData); err != nil {
-		return fmt.Errorf("failed to parse client data: %v", err)
-	}
-
-	clientData["active"] = false
-	clientData["status"] = "Inactive"
-
-	newData, err := json.MarshalIndent(clientData, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal client data: %v", err)
-	}
-
-	if err := os.WriteFile(clientPath, newData, 0644); err != nil {
-		return fmt.Errorf("failed to save client data: %v", err)
-	}
-
-	return nil
+	return setManualClientAccess(clientName, false)
 }
 
 func ActivateClient(clientName string) error {
-	dataDir := os.Getenv("IRANGATE_DATA_DIR")
-	if dataDir == "" {
-		dataDir = "/opt/irangate"
-	}
-
-	clientPath := filepath.Join(dataDir, "database", "clients", clientName+".json")
-
-	data, err := os.ReadFile(clientPath)
-	if err != nil {
-		return fmt.Errorf("failed to read client data: %v", err)
-	}
-
-	var clientData map[string]interface{}
-	if err := json.Unmarshal(data, &clientData); err != nil {
-		return fmt.Errorf("failed to parse client data: %v", err)
-	}
-
-	clientData["active"] = true
-	clientData["status"] = "Active"
-
-	newData, err := json.MarshalIndent(clientData, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal client data: %v", err)
-	}
-
-	if err := os.WriteFile(clientPath, newData, 0644); err != nil {
-		return fmt.Errorf("failed to save client data: %v", err)
-	}
-
-	return nil
+	return setManualClientAccess(clientName, true)
 }
 
 type localOpenVPNSession struct {
@@ -294,7 +272,7 @@ func fastEnforceStopClient(
 	if err := os.WriteFile(
 		tempPath,
 		newData,
-		0644,
+		0600,
 	); err != nil {
 		return err
 	}
@@ -308,6 +286,9 @@ func fastEnforceStopClient(
 
 	// جلوگیری از اتصال مجدد روی مستر
 	blockLocalClient(clientName)
+	if _, err := runMasterWireGuardOptional("block", clientName); err != nil {
+		log.Printf("WireGuard block failed for %s", clientName)
+	}
 
 	// قطع فوری تمام sessionهای فعال روی مستر
 	killLocalOpenVPNClient(clientName)
@@ -685,11 +666,16 @@ func connectionLimitExcessSessions(
 
 	return append(
 		[]localOpenVPNSession(nil),
-		ordered[limit:]...,
+		ordered[:len(ordered)-limit]...,
 	)
 }
 
 func CheckConnectionLimits() error {
+	// PostgreSQL owns the shared session inventory when accounting is configured.
+	if postgresClientPolicyConfigured() {
+		return nil
+	}
+
 	sessions, err := fastEnforceLoadLocalSessions()
 	if err != nil {
 		return fmt.Errorf(
@@ -767,7 +753,7 @@ func CheckConnectionLimits() error {
 			limit = 1
 		}
 
-		limits[strings.ToLower(name)] = limit
+		limits[name] = limit
 	}
 
 	grouped := make(
@@ -775,9 +761,7 @@ func CheckConnectionLimits() error {
 	)
 
 	for _, session := range sessions {
-		key := strings.ToLower(
-			session.ClientName,
-		)
+		key := session.ClientName
 
 		grouped[key] = append(
 			grouped[key],
@@ -818,7 +802,7 @@ func CheckConnectionLimits() error {
 			}
 
 			log.Printf(
-				"Connection limit enforced for %s: killed excess newest session %s, active=%d, limit=%d",
+				"Connection limit enforced for %s: killed excess oldest session %s, active=%d, limit=%d",
 				session.ClientName,
 				session.RealAddress,
 				len(clientSessions),
@@ -858,7 +842,7 @@ func syncBlockedIKEv2Clients(blockedNames []string) {
 		status := strings.TrimSpace(parts[3])
 
 		if name != "" && strings.EqualFold(status, "active") {
-			active[strings.ToLower(name)] = true
+			active[name] = true
 		}
 	}
 
@@ -869,11 +853,17 @@ func syncBlockedIKEv2Clients(blockedNames []string) {
 
 	for _, blockedName := range blockedNames {
 		blockedName = strings.TrimSpace(blockedName)
-		if blockedName == "" || !active[strings.ToLower(blockedName)] {
+		if blockedName == "" || !active[blockedName] {
 			continue
 		}
 
+		clientWriteGate.RLock()
+		if _, err := os.Stat(filepath.Join("/etc/openvpn/blocked-clients", blockedName)); err != nil {
+			clientWriteGate.RUnlock()
+			continue
+		}
 		out, err := ikev2Run("block", blockedName)
+		clientWriteGate.RUnlock()
 		if err != nil {
 			log.Printf(
 				"IKEv2 blocked-client sync failed for %s: %v (%s)",
@@ -967,6 +957,8 @@ func StartBlockedClientRemoteSync(
 			_ = conn.Close()
 
 			var waitGroup sync.WaitGroup
+			var countsMu sync.Mutex
+			confirmed := 0
 			semaphore := make(chan struct{}, 8)
 
 			for _, blockedName := range blockedNames {
@@ -983,18 +975,25 @@ func StartBlockedClientRemoteSync(
 						<-semaphore
 					}()
 
-					callResetNode(
-						node,
-						"/block-client",
-						name,
-					)
+					// The initial directory listing may be stale after a renewal.
+					clientWriteGate.RLock()
+					defer clientWriteGate.RUnlock()
+					if _, err := os.Stat(filepath.Join("/etc/openvpn/blocked-clients", name)); err != nil {
+						return
+					}
+					if callResetNode(node, "/block-client", name) {
+						countsMu.Lock()
+						confirmed++
+						countsMu.Unlock()
+					}
 				}()
 			}
 
 			waitGroup.Wait()
 
 			log.Printf(
-				"Synced %d blocked clients to node %s",
+				"Confirmed %d/%d blocked clients on node %s",
+				confirmed,
 				len(blockedNames),
 				node.Name,
 			)
@@ -1066,6 +1065,11 @@ func CheckExpiredClients() error {
 			data,
 			&clientData,
 		) != nil {
+			continue
+		}
+
+		if clientData[clientAccessPendingKey] == true {
+			queueClientAccessRetry(strings.TrimSuffix(entry.Name(), ".json"))
 			continue
 		}
 
@@ -1160,6 +1164,9 @@ func CheckTrafficLimits() error {
 	}
 
 	exceededCount := 0
+	// Load the authoritative global mirror once per cycle, not once per user.
+	globalTotals := delegatedGlobalUsageMap()
+	legacyTotals := NewTrafficDatabase().loadCumulativeTotalsMap()
 
 	for _, entry := range entries {
 		if entry.IsDir() ||
@@ -1209,9 +1216,12 @@ func CheckTrafficLimits() error {
 			continue
 		}
 
-		totalBytes := fastEnforceGlobalUsage(
-			clientName,
-		)
+		totalBytes, exists := globalTotals[clientName]
+		if !exists {
+			if t, ok := legacyTotals[clientName]; ok {
+				totalBytes = t.TotalReceived + t.TotalSent + t.LastSessionReceived + t.LastSessionSent
+			}
+		}
 
 		if totalBytes < trafficLimit {
 			continue

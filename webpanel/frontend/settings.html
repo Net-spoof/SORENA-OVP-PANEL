@@ -142,6 +142,28 @@
                     Save Server Settings
                 </button>
             </form>
+            <form id="wireguardSettingsForm" class="space-y-4 mt-6 border-t pt-4">
+                <h3 class="font-semibold text-gray-800">Master WireGuard</h3>
+                <p id="wireguardStatusText" class="text-sm text-gray-500">Checking WireGuard...</p>
+                <label for="wireguardServerHost" class="block text-sm font-medium">WireGuard Server IP / Domain</label>
+                <input id="wireguardServerHost" type="text" required disabled class="w-full px-4 py-2 border rounded-lg" placeholder="wg.example.com">
+                <label for="wireguardFlag" class="block text-sm font-medium">WireGuard Location Flag</label>
+                <input id="wireguardFlag" type="text" disabled maxlength="4" dir="ltr" class="w-full px-4 py-2 border rounded-lg" placeholder="🇩🇪">
+                <p class="text-xs text-gray-500">Enter a country flag emoji (e.g. 🇩🇪 🇫🇮 🇹🇷). It appears on the subscription download button. Leave empty to hide it.</p>
+                <label for="wireguardPort" class="block text-sm font-medium">WireGuard UDP Port</label>
+                <input id="wireguardPort" type="number" required disabled min="1" max="65535" step="1" class="w-full px-4 py-2 border rounded-lg" placeholder="51820">
+                <p class="text-xs text-gray-500">Changing the UDP port requires clients to download updated profiles. Existing keys, IPs and usage are retained.</p>
+                <label for="wireguardDNS" class="block text-sm font-medium">WireGuard Client DNS Servers</label>
+                <textarea id="wireguardDNS" required disabled rows="3" class="w-full px-4 py-2 border rounded-lg" placeholder="1.1.1.1, 8.8.8.8"></textarea>
+                <p class="text-xs text-gray-500">Enter 1–8 IPv4 DNS addresses, separated by commas, spaces or new lines.</p>
+                <label for="wireguardMTU" class="block text-sm font-medium">WireGuard Client MTU</label>
+                <input id="wireguardMTU" type="number" required disabled min="576" max="1500" step="1" class="w-full px-4 py-2 border rounded-lg" placeholder="1420">
+                <label for="wireguardAddress" class="block text-sm font-medium">WireGuard Server Address / CIDR</label>
+                <input id="wireguardAddress" type="text" required disabled class="w-full px-4 py-2 border rounded-lg" placeholder="10.0.0.1/16">
+                <p class="text-xs text-gray-500">Changing the address pool can disconnect existing WireGuard users and require downloading new configurations. Keys and usage are retained.</p>
+                <button id="wireguardSave" type="submit" disabled class="bg-blue-600 text-white px-6 py-2 rounded-lg">Save WireGuard Settings</button>
+                <p class="text-xs text-gray-500">Existing client files do not update automatically. Download the updated configuration after changing settings.</p>
+            </form>
         </div>
         </div>
 
@@ -398,8 +420,11 @@
                 <div>
                     <label class="block text-sm font-medium text-gray-700 mb-2">Import Backup (manual or Telegram)</label>
                     <input type="file" id="backupFile" multiple onchange="resetBackupImportPreview()" class="w-full border rounded-lg p-2">
+                    <label class="block text-sm mt-2">Backup password (encrypted archives only)</label>
+                    <input type="password" id="backupPassword" autocomplete="off" class="w-full border rounded-lg p-2" placeholder="Enter backup password">
+                    <label class="block text-sm mt-2"><input type="checkbox" id="allowLegacyRawBackup"> I explicitly authorize importing a legacy unencrypted backup.</label>
                     <p class="text-xs text-gray-500 mt-2">
-                        Choose one .tar.gz archive, or select all Telegram .tar.gz.part001, .part002, ... files together.
+                        Choose a .tar.gz or encrypted .tar.gz.enc archive, or select all Telegram numbered parts together.
                         Validate before restoring. Restoring overwrites current clients, database, OpenVPN and node state.
                     </p>
                     <div id="backupImportValidationStatus" role="status" class="text-sm text-gray-700 mt-2" aria-live="polite">
@@ -560,7 +585,7 @@
             const options = {
                 method: method,
                 headers: {
-                    'Authorization': 'Bearer ' + localStorage.getItem('token')
+                    'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                 }
             };
 
@@ -702,6 +727,71 @@
                 showToast('Failed to change password', 'error');
             }
         });
+
+        let wireguardLoadedAddress = "";
+        let wireguardLoadedPort = 0;
+        let wireguardPeerCount = 0;
+        async function loadWireGuardSettings() {
+            const input = document.getElementById('wireguardServerHost');
+            const status = document.getElementById('wireguardStatusText');
+            const button = document.getElementById('wireguardSave');
+            const flag = document.getElementById("wireguardFlag");
+            const port = document.getElementById("wireguardPort");
+            const dns = document.getElementById("wireguardDNS");
+            const mtu = document.getElementById("wireguardMTU");
+            const address = document.getElementById("wireguardAddress");
+            input.disabled = button.disabled = flag.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = true;
+            try {
+                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + sessionStorage.getItem('token')}});
+                const result = await res.json();
+                if (!res.ok || !result.success) throw new Error('Unavailable');
+                const data = result.data;
+                status.textContent = data.enabled ? ('UDP ' + data.port + ' — ' + (data.running ? 'Running' : 'Stopped')) : 'Not configured';
+                if (data.enabled) {
+                    input.value = data.host;
+                    flag.value = data.flag || "";
+                    port.value = data.port;
+                    wireguardLoadedPort = Number(data.port);
+                    dns.value = (data.dns || ["1.1.1.1"]).join(", ");
+                    mtu.value = data.mtu || 1420;
+                    address.value = data.address || "10.77.0.1/16";
+                    wireguardLoadedAddress = address.value;
+                    wireguardPeerCount = data.peer_count || 0;
+                    input.disabled = button.disabled = flag.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = false;
+                }
+            } catch (_) { status.textContent = 'Unavailable'; }
+        }
+        document.getElementById('wireguardSettingsForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const button = document.getElementById('wireguardSave');
+            const address = document.getElementById('wireguardAddress').value.trim();
+            const changed = address !== wireguardLoadedAddress;
+            const port = Number(document.getElementById('wireguardPort').value);
+            const portChanged = port !== wireguardLoadedPort;
+            if (!Number.isInteger(port) || port < 1 || port > 65535) { showToast('Invalid WireGuard UDP port', 'error'); return; }
+            if (changed && portChanged) { showToast('Save the port and address changes separately', 'error'); return; }
+            if (portChanged && !window.confirm('Change WireGuard UDP port to ' + port + '? Existing clients (' + wireguardPeerCount + ' peers) need updated profiles. Continue?')) return;
+            if (changed && !window.confirm('Changing the WireGuard address pool can disconnect existing users (' + wireguardPeerCount + ' peers). They may need to download updated configurations. Continue?')) return;
+            const payload = {
+                host: document.getElementById('wireguardServerHost').value.trim(),
+                dns: document.getElementById('wireguardDNS').value.trim().split(/[\s,]+/).filter(Boolean),
+                mtu: Number(document.getElementById('wireguardMTU').value),
+                address,
+                port,
+                flag: document.getElementById('wireguardFlag').value.trim(),
+                confirm_port_change: portChanged,
+                confirm_readdress: changed
+            };
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/settings/wireguard', {method: 'PUT', headers: {'Authorization': 'Bearer ' + sessionStorage.getItem('token'), 'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error(result.message || 'Failed to save WireGuard domain');
+                showToast('WireGuard settings saved', 'success');
+            } catch (error) { showToast(error.message, 'error'); }
+            finally { await loadWireGuardSettings(); }
+        });
+        loadWireGuardSettings();
 
         // Save server settings
         document.getElementById('serverForm').addEventListener('submit', async (e) => {
@@ -1015,11 +1105,11 @@
 
             let archive;
             if (files.length === 1 &&
-                /\.(?:tar\.gz|tgz|gz)$/i.test(files[0].name)) {
+                /\.(?:tar\.gz(?:\.enc)?|tgz|gz)$/i.test(files[0].name)) {
                 archive = files[0];
             } else {
                 const entries = files.map(file => {
-                    const match = /^(.*\.tar\.gz)\.part(\d{3,})$/i.exec(file.name);
+                    const match = /^(.*\.tar\.gz(?:\.enc)?)\.part(\d{3,})$/i.exec(file.name);
                     if (!match) {
                         throw new Error('Select one archive or all Telegram .part001, .part002, ... files.');
                     }
@@ -1043,8 +1133,8 @@
                 );
             }
 
-            if (archive.size === 0 || archive.size > 512 * 1024 * 1024) {
-                throw new Error('Archive must be non-empty and at most 512 MiB.');
+            if (archive.size === 0 || archive.size > 4 * 1024 * 1024 * 1024) {
+                throw new Error('Archive must be non-empty and at most 4 GiB.');
             }
             return archive;
         }
@@ -1066,7 +1156,7 @@
             try {
                 const archive = selectedBackupArchive();
                 status.textContent = 'Validating ' + archive.name + ' (no restore)...';
-                const result = await api.validateBackup(archive);
+                const result = await api.validateBackup(archive, document.getElementById('backupPassword').value, document.getElementById('allowLegacyRawBackup').checked);
                 const details = result.data || {};
                 const counts = [
                     details.client_json_count != null ? 'Clients: ' + details.client_json_count : null,
@@ -1154,14 +1244,14 @@
             }
 
             try {
-                const validated = await api.validateBackup(archive);
+                const validated = await api.validateBackup(archive, document.getElementById('backupPassword').value, document.getElementById('allowLegacyRawBackup').checked);
                 const details = validated.data || {};
                 status.textContent = '✅ Validated: ' + archive.name +
                     ' | Clients: ' + (details.client_json_count ?? '?') +
                     ' | Nodes: ' + (details.node_count ?? '?');
 
                 if (!confirm(
-                    'RESTORE WILL OVERWRITE LIVE DATABASE, CLIENTS, VPN KEYS, NODE SETTINGS AND USAGE STATE. ' +
+                    'EXACT-CLONE RESTORE WILL OVERWRITE LIVE DATABASE, CLIENTS, VPN KEYS, NODE SETTINGS, USAGE STATE AND THE ORIGINAL IP/DOMAIN SETTINGS. No new IP/domain is required. Shut down the old server before using this clone to avoid duplicate panel/node/Telegram identity. ' +
                     'A pre-restore safety backup will be attempted. Continue?'
                 )) {
                     return;
@@ -1176,7 +1266,8 @@
                 status.textContent = 'Restoring ' + archive.name +
                     '. Do not close this page; VPN and panel access may briefly disconnect.';
 
-                const started = await api.startBackupRestore(archive);
+                const started = await api.startBackupRestore(archive, document.getElementById('backupPassword').value, document.getElementById('allowLegacyRawBackup').checked);
+                document.getElementById('backupPassword').value = '';
                 const jobID = started.job_id;
                 localStorage.setItem(backupRestoreJobStorageKey, jobID);
                 status.textContent = '⏳ Restore started (job ' +
@@ -1347,11 +1438,11 @@
 
 
         function panelProxyToken() {
-            return localStorage.getItem('token') ||
+            return sessionStorage.getItem('token') ||
                    sessionStorage.getItem('token') ||
-                   localStorage.getItem('authToken') ||
                    sessionStorage.getItem('authToken') ||
-                   localStorage.getItem('jwt') ||
+                   sessionStorage.getItem('authToken') ||
+                   sessionStorage.getItem('jwt') ||
                    sessionStorage.getItem('jwt') ||
                    '';
         }

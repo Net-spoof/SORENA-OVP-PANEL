@@ -48,6 +48,12 @@
         <div class="clients-page-header flex justify-between items-center mb-8">
             <div>
                 <h1 class="text-3xl font-bold text-gray-800">Client Management</h1>
+                <div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="note">
+                    <strong>Capacity:</strong> up to 5,000 <em>registered</em> clients — this is not 5,000 simultaneous connections.
+                    Address ceilings after /16 widening: OpenVPN Master main 8,192 (max-clients; per extra location ≈63), per Node 4,096 (max-clients), IKEv2 Master pool ≈65,521 — but 5,000 simultaneous tunnels are not yet load-tested/supported (CPU/NAT/conntrack/accounting); WireGuard Master 5,000 peers is also untested.
+                    <strong>Unsupported:</strong> WireGuard on Node, IKEv2 on Node and L2TP/IPsec are not supported and must not be enabled manually (no quota accounting/enforcement).
+                    <span id="capacitySummary"></span>
+                </div>
                 <p class="text-gray-600 mt-2">Manage access, quota, validity and client configs from one workspace.</p>
                 <span id="clientWorkspaceRole" class="client-workspace-role">Workspace</span>
             </div>
@@ -84,7 +90,7 @@
         <div class="clients-toolbar bg-white rounded-lg shadow p-4 mb-6">
             <div class="flex flex-col md:flex-row gap-4">
                 <div class="flex-1">
-                    <input type="text" id="searchInput" placeholder="Search clients..." 
+                    <input type="text" id="searchInput" placeholder="Search clients..."
                            class="w-full px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500">
                 </div>
                 <select id="filterStatus" class="px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500" onchange="filterClients()">
@@ -155,6 +161,8 @@
             <div class="client-quick-grid">
                 <button type="button" onclick="runClientExtraAction('details')">View details</button>
                 <button type="button" onclick="runClientExtraAction('download')">Download configs</button>
+                <button type="button" id="clientQuickActionsWireGuard" data-client-write="true"
+                        onclick="runClientExtraAction('wireguard')">Enable WireGuard</button>
                 <button type="button" id="clientQuickActionsToggle" data-client-write="true"
                         onclick="runClientExtraAction('toggle')">Activate / Deactivate</button>
                 <button type="button" data-client-write="true"
@@ -172,7 +180,7 @@
             <form id="addClientForm">
                 <div class="mb-4">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Client Name</label>
-                    <input type="text" id="clientName" 
+                    <input type="text" id="clientName"
                            class="w-full px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
                            placeholder="e.g., john_doe" required>
                     <p class="text-xs text-gray-500 mt-1">Use letters, numbers, underscore, and hyphen only</p>
@@ -180,14 +188,14 @@
 
                 <div class="mb-4">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Email (Optional)</label>
-                    <input type="email" id="clientEmail" 
+                    <input type="email" id="clientEmail"
                            class="w-full px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
                            placeholder="client@example.com">
                 </div>
 
                 <div class="mb-4">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Expiration (Days)</label>
-                    <input type="number" id="expirationDays" 
+                    <input type="number" id="expirationDays"
                            class="w-full px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
                            placeholder="30" value="30" min="1">
                     <p class="text-xs text-gray-500 mt-1">Number of days until client expires (default: 30)</p>
@@ -196,7 +204,7 @@
                 <div class="mb-4">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Traffic Limit (Optional)</label>
                     <div class="flex gap-2">
-                        <input type="number" id="trafficLimit" 
+                        <input type="number" id="trafficLimit"
                                class="flex-1 px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
                                placeholder="0" min="0" step="0.1">
                         <select id="trafficUnit" class="px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500">
@@ -218,7 +226,7 @@
 
                 <div class="mb-6">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Server Configuration</label>
-                    <select id="clientInbound" 
+                    <select id="clientInbound"
                             class="w-full px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
                             required>
                         <option value="">Select Inbound</option>
@@ -249,14 +257,19 @@
                         </div>
                     </div>
                     <p class="text-xs text-gray-500 mt-1">Selected nodes will also generate .ovpn configs and appear in subscription downloads.</p>
+                    <label class="flex items-center gap-2 mt-3">
+                        <input type="checkbox" id="clientWireGuard" disabled>
+                        <span id="clientWireGuardLabel">Master WireGuard (unavailable)</span>
+                    </label>
+                    <div id="clientWGLocations" class="space-y-2 mt-2"></div>
                 </div>
 
                 <div class="flex gap-4">
-                    <button type="button" onclick="hideAddModal()" 
+                    <button type="button" onclick="hideAddModal()"
                             class="flex-1 bg-gray-200 hover:bg-gray-300 text-gray-800 py-2 rounded-lg font-medium">
                         Cancel
                     </button>
-                    <button type="submit" 
+                    <button type="submit"
                             class="flex-1 bg-purple-600 hover:bg-purple-700 text-white py-2 rounded-lg font-medium">
                         Create Client
                     </button>
@@ -442,7 +455,7 @@
                 if (result.success) {
                     allClients = result.data || [];
                     renderClients(allClients);
-                    
+
                     // Update last connection and traffic data
                     updateClientConnections();
                 }
@@ -468,7 +481,7 @@
                         console.log(`Stats not available for ${client.name}`);
                     }
                 }
-                
+
                 // Re-render with updated data
                 renderClients(allClients);
             } catch (error) {
@@ -777,6 +790,8 @@
                     button.disabled = disableWrites;
                     button.title = disableWrites ? 'Panel is read-only until renewal' : '';
                 });
+            document.getElementById('clientQuickActionsWireGuard').hidden =
+                sessionStorage.getItem('role') === 'delegated_admin' || client.wireguard_enabled === true;
             document.getElementById('clientQuickActionsModal').classList.remove('hidden');
         }
 
@@ -799,7 +814,7 @@
         function runClientExtraAction(action) {
             const name = selectedClientActionsName;
             if (!name) return;
-            const writable = ['toggle', 'rework', 'remove'].includes(action);
+            const writable = ['toggle', 'rework', 'remove', 'wireguard'].includes(action);
             if (writable && window.surenaDelegatedReadOnly) {
                 showToast('Panel is read-only until renewal', 'error');
                 return;
@@ -808,11 +823,26 @@
             closeClientActions();
             if (action === 'details') showDetails(name);
             else if (action === 'download') window.downloadClientConfigs(name);
+            else if (action === 'wireguard') enableExistingWireGuard(name);
             else if (action === 'toggle') {
                 if (client && isClientAccountDisabled(client)) activateClient(name);
                 else deactivateClient(name);
             } else if (action === 'rework') reworkClient(name);
             else if (action === 'remove') removeClient(name);
+        }
+
+        async function enableExistingWireGuard(name) {
+            if (sessionStorage.getItem('role') === 'delegated_admin' || window.surenaDelegatedReadOnly) return;
+            if (!window.confirm('Enable WireGuard for this existing account? Traffic, expiry and current configs will not be reset.')) return;
+            try {
+                const result = await api.request('/clients/' + encodeURIComponent(name) + '/wireguard/enable','POST',{});
+                if (!result || result.success !== true) throw new Error(result?.message || 'WireGuard activation failed');
+                api.invalidateCache();
+                showToast('WireGuard enabled. Download it from the existing subscription link.', 'success');
+                await loadClients();
+            } catch (error) {
+                showToast(error.message || 'WireGuard activation failed', 'error');
+            }
         }
 
         const CLIENTS_PER_PAGE = 12;
@@ -893,7 +923,7 @@
 
             const roleNode = document.getElementById('clientWorkspaceRole');
             if (roleNode) {
-                const delegated = (localStorage.getItem('role') || 'root') === 'delegated_admin';
+                const delegated = (sessionStorage.getItem('role') || 'root') === 'delegated_admin';
                 roleNode.textContent = delegated ? 'Reseller workspace' : 'Root workspace';
             }
         }
@@ -1079,7 +1109,7 @@
             try {
                 const response = await fetch('/api/nodes', {
                     headers: {
-                        'Authorization': 'Bearer ' + localStorage.getItem('token')
+                        'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                     }
                 });
 
@@ -1097,9 +1127,9 @@
 
                 box.innerHTML = availableClientNodes.map(node => `
                     <label class="flex items-center gap-2">
-                        <input type="checkbox" class="client-node-checkbox" value="${node.id}">
-                        <span class="font-semibold text-gray-800">${node.name || node.id}</span>
-                        <span class="text-xs text-gray-500">(${node.location || node.id})</span>
+                        <input type="checkbox" class="client-node-checkbox" value="${escapeClientHTML(node.id)}">
+                        <span class="font-semibold text-gray-800">${escapeClientHTML(node.name || node.id)}</span>
+                        <span class="text-xs text-gray-500">(${escapeClientHTML(node.location || node.id)})</span>
                     </label>
                 `).join('');
             } catch (error) {
@@ -1184,6 +1214,27 @@
             document.getElementById('addModal').classList.remove('hidden');
             await loadInboundConfigurations();
             await loadClientNodeOptions();
+            const wg = document.getElementById('clientWireGuard');
+            wg.checked = false;
+            wg.disabled = true;
+            const wgLocations = document.getElementById('clientWGLocations');
+            wgLocations.replaceChildren();
+            const label = document.getElementById('clientWireGuardLabel');
+            label.textContent = 'Master WireGuard (unavailable)';
+            try {
+                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + sessionStorage.getItem('token')}});
+                const result = await res.json();
+                if (res.ok && result.success && result.data.enabled && result.data.running) {
+                    wg.disabled = false;
+                    label.textContent = 'Master WireGuard — UDP ' + result.data.port;
+                    for (const loc of (result.data.locations || [])) {
+                        if (!loc.enabled || !loc.running) continue;
+                        const row = document.createElement('label'); row.className='flex items-center gap-2';
+                        const check = document.createElement('input'); check.type='checkbox'; check.className='client-wg-location'; check.value=loc.id;
+                        row.append(check, document.createTextNode('WireGuard — '+loc.name+' — UDP '+loc.port)); wgLocations.append(row);
+                    }
+                }
+            } catch (_) {}
         }
 
         function hideAddModal() {
@@ -1195,22 +1246,22 @@
         // Load inbound configurations
         async function loadInboundConfigurations() {
             try {
-                const token = localStorage.getItem('token');
+                const token = sessionStorage.getItem('token');
                 if (!token) {
                     console.error('No auth token available');
                     return;
                 }
-                
+
                 const response = await fetch('/api/openvpn/configs', {
                     headers: {
                         'Authorization': `Bearer ${token}`
                     }
                 });
                 const result = await response.json();
-                
+
                 const select = document.getElementById('clientInbound');
                 select.innerHTML = '<option value="">Select Inbound</option>';
-                
+
                 if (result.success && result.data.configs) {
                     result.data.configs.forEach(config => {
                         const option = document.createElement('option');
@@ -1237,14 +1288,14 @@
         document.getElementById('clientInbound').addEventListener('change', function() {
             const selectedOption = this.options[this.selectedIndex];
             const inboundInfo = document.getElementById('inboundInfo');
-            
+
             if (selectedOption.value && selectedOption.dataset.config) {
                 const config = JSON.parse(selectedOption.dataset.config);
                 document.getElementById('inboundPort').textContent = config.port;
                 document.getElementById('inboundProtocol').textContent = config.protocol.toUpperCase();
                 document.getElementById('inboundCipher').textContent = config.cipher;
                 document.getElementById('inboundStatus').textContent = config.status;
-                
+
                 // Update status color
                 const statusElement = document.getElementById('inboundStatus');
                 statusElement.className = '';
@@ -1253,7 +1304,7 @@
                 } else if (config.status === 'error') {
                     statusElement.className = 'text-red-600 font-medium';
                 }
-                
+
                 inboundInfo.classList.remove('hidden');
             } else {
                 inboundInfo.classList.add('hidden');
@@ -1277,7 +1328,7 @@
                         headers: {
                             'Authorization':
                                 'Bearer ' +
-                                localStorage.getItem('token')
+                                sessionStorage.getItem('token')
                         }
                     }
                 );
@@ -1334,11 +1385,11 @@
                                 : '';
 
                         const flag =
-                            node.flag || '🌐';
+                            escapeClientHTML(node.flag || '🌐');
 
                         const location =
                             node.location
-                                ? ` (${node.location})`
+                                ? ` (${escapeClientHTML(node.location)})`
                                 : '';
 
                         return `
@@ -1346,13 +1397,13 @@
                                 <input
                                     type="checkbox"
                                     class="edit-client-node-checkbox"
-                                    value="${node.id}"
+                                    value="${escapeClientHTML(node.id)}"
                                     ${checked}
                                 >
 
                                 <span>
                                     ${flag}
-                                    ${node.name || node.id}
+                                    ${escapeClientHTML(node.name || node.id)}
                                     <span class="text-xs text-gray-500">
                                         ${location}
                                     </span>
@@ -1586,7 +1637,7 @@
                     method: 'PUT',
                     headers: {
                         'Content-Type': 'application/json',
-                        'Authorization': 'Bearer ' + localStorage.getItem('token')
+                        'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                     },
                     body: JSON.stringify(updates)
                 });
@@ -1658,7 +1709,7 @@
             const expirationDays = parseInt(document.getElementById('expirationDays').value) || 30;
             const trafficLimit = parseFloat(document.getElementById('trafficLimit').value) || 0;
             const trafficUnit = document.getElementById('trafficUnit').value;
-            
+
             let trafficLimitBytes = 0;
             if (trafficLimit > 0) {
                 switch(trafficUnit) {
@@ -1679,7 +1730,7 @@
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
-                        'Authorization': 'Bearer ' + localStorage.getItem('token')
+                        'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                     },
                     body: JSON.stringify({
                         name: name,
@@ -1688,10 +1739,12 @@
                         traffic_limit_bytes: trafficLimitBytes,
                         connection_limit: connectionLimit,
                         nodes: (selectedNodes && selectedNodes.length ? selectedNodes : ['local']),
-                        openvpn_port_locations: getSelectedClientPortLocations()
+                        openvpn_port_locations: getSelectedClientPortLocations(),
+                        wireguard_enabled: !document.getElementById("clientWireGuard").disabled && document.getElementById("clientWireGuard").checked,
+                        wireguard_locations: [...document.querySelectorAll(".client-wg-location:checked")].map(x=>x.value)
                     })
                 });
-                
+
                 const result = await response.json();
                 if (result.success) {
                     const nodeResults = Array.isArray(result.data?.nodes) ? result.data.nodes : [];
@@ -1721,10 +1774,10 @@
                 const response = await fetch(`/api/clients/${name}/activate`, {
                     method: 'POST',
                     headers: {
-                        'Authorization': 'Bearer ' + localStorage.getItem('token')
+                        'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                     }
                 });
-                
+
                 const result = await response.json();
                 if (result.success) {
                     showToast(`Client "${name}" activated!`, 'success');
@@ -1747,10 +1800,10 @@
                 const response = await fetch(`/api/clients/${name}/deactivate`, {
                     method: 'POST',
                     headers: {
-                        'Authorization': 'Bearer ' + localStorage.getItem('token')
+                        'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                     }
                 });
-                
+
                 const result = await response.json();
                 if (result.success) {
                     showToast(`Client "${name}" deactivated!`, 'warning');
@@ -1795,12 +1848,12 @@
                 const result = await api.getClientStatus(name);
                 if (result.success) {
                     const status = result.data.status;
-                    const statusClass = status.includes('Valid') ? 'text-green-600' : 
+                    const statusClass = status.includes('Valid') ? 'text-green-600' :
                                        status.includes('Revoked') ? 'text-red-600' : 'text-yellow-600';
-                    
+
                     alert(`Certificate Status for "${name}":\n\n${status}\n\n${
-                        status.includes('Valid') ? '✓ Client can connect' : 
-                        status.includes('Revoked') ? '✗ Client is blocked' : 
+                        status.includes('Valid') ? '✓ Client can connect' :
+                        status.includes('Revoked') ? '✗ Client is blocked' :
                         '⚠ Check certificate'
                     }`);
                 }
@@ -1831,7 +1884,7 @@
                 );
 
                 const token =
-                    localStorage.getItem('token') || '';
+                    sessionStorage.getItem('token') || '';
 
                 if (!token) {
                     throw new Error(
@@ -2056,7 +2109,7 @@
                 <div class="grid grid-cols-2 gap-4">
                     <div>
                         <p class="text-sm text-gray-600">Name</p>
-                        <p class="font-semibold">${client.name}</p>
+                        <p class="font-semibold">${escapeClientHTML(client.name)}</p>
                     </div>
                     <div>
                         <p class="text-sm text-gray-600">Status</p>
@@ -2075,11 +2128,11 @@
                     </div>
                     <div>
                         <p class="text-sm text-gray-600">IP Address</p>
-                        <p class="font-semibold">${client.ip || 'Not assigned'}</p>
+                        <p class="font-semibold">${escapeClientHTML(client.ip || 'Not assigned')}</p>
                     </div>
                     <div>
                         <p class="text-sm text-gray-600">Cipher</p>
-                        <p class="font-semibold">${client.cipher || 'AES-256-GCM'}</p>
+                        <p class="font-semibold">${escapeClientHTML(client.cipher || 'AES-256-GCM')}</p>
                     </div>
                     <div>
                         <p class="text-sm text-gray-600">Connection Limit</p>
@@ -2095,11 +2148,11 @@
                     </div>
                 </div>
                 <div class="mt-6 flex gap-2">
-                    <button onclick="exportClient('${client.name}')" 
+                    <button onclick="exportClient(decodeURIComponent('${encodeURIComponent(client.name).replace(/'/g, '%27')}'))"
                             class="flex-1 bg-green-500 hover:bg-green-600 text-white py-2 rounded-lg">
                         Download Config
                     </button>
-                    <button onclick="checkStatus('${client.name}')" 
+                    <button onclick="checkStatus(decodeURIComponent('${encodeURIComponent(client.name).replace(/'/g, '%27')}'))"
                             class="flex-1 bg-purple-500 hover:bg-purple-600 text-white py-2 rounded-lg">
                         Check Status
                     </button>
@@ -2118,7 +2171,7 @@
         let orphanedCertificateNames = [];
 
         async function checkOrphaned() {
-            if (localStorage.getItem('role') === 'delegated_admin') return;
+            if (sessionStorage.getItem('role') === 'delegated_admin') return;
             const label = document.getElementById('orphanedList');
             const toolbar = document.getElementById('clientSecurityToolbar');
             const review = document.getElementById('orphanedReviewButton');
@@ -2152,7 +2205,7 @@
         }
 
         async function reviewOrphanedCertificates() {
-            if (localStorage.getItem('role') === 'delegated_admin') return;
+            if (sessionStorage.getItem('role') === 'delegated_admin') return;
             if (!orphanedCertificateNames.length) return;
             const names = orphanedCertificateNames.join('\n');
             const confirmed = confirm(
@@ -2225,7 +2278,7 @@
 
         // Initial load
         loadClients();
-        if (localStorage.getItem('role') !== 'delegated_admin') checkOrphaned();
+        if (sessionStorage.getItem('role') !== 'delegated_admin') checkOrphaned();
 
         // Auto-refresh clients and their connection data every 30 seconds
         setInterval(() => {
@@ -2343,7 +2396,7 @@
         return {
             'Authorization':
                 'Bearer ' +
-                (localStorage.getItem('token') || '')
+                (sessionStorage.getItem('token') || '')
         };
     }
 

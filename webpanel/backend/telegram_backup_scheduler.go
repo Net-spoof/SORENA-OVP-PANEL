@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,9 +34,9 @@ type TelegramBackupScheduleConfig struct {
 	StoragePath        string     `json:"storage_path"`
 	CredentialsPresent bool       `json:"credentials_present"`
 	// Ephemeral run status, populated only by the GET handler (not persisted).
-	Running            bool       `json:"running,omitempty"`
-	RunID              string     `json:"run_id,omitempty"`
-	CompletedRunID     string     `json:"completed_run_id,omitempty"`
+	Running        bool   `json:"running,omitempty"`
+	RunID          string `json:"run_id,omitempty"`
+	CompletedRunID string `json:"completed_run_id,omitempty"`
 }
 
 type telegramBackupCredentials struct {
@@ -57,9 +59,9 @@ var (
 
 	telegramBackupBusy = errors.New("Telegram backup is already running")
 
-	telegramBackupStatusMu sync.RWMutex
-	telegramBackupRunning bool
-	telegramBackupRunID string
+	telegramBackupStatusMu       sync.RWMutex
+	telegramBackupRunning        bool
+	telegramBackupRunID          string
 	telegramBackupCompletedRunID string
 )
 
@@ -355,52 +357,18 @@ func createTelegramScheduledBackup() (
 	backupExecutionMu.Lock()
 	defer backupExecutionMu.Unlock()
 
-	sourceBackup, err := runBackupV2Export()
+	pass, err := readBackupPassphrase()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("backup encryption passphrase must be configured: %w", err)
 	}
-
-	if err := validateBackupV2(
-		sourceBackup,
-	); err != nil {
-
-		_ = os.Remove(sourceBackup)
-
-		return "", fmt.Errorf(
-			"Backup v2 validation failed: %w",
-			err,
-		)
-	}
-
 	backupDir := scheduledBackupDir()
-
-	if err := os.MkdirAll(
-		backupDir,
-		0700,
-	); err != nil {
-
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
 		return "", err
 	}
-
 	now := time.Now()
-
-	filename := fmt.Sprintf(
-		"backup_%s_%s_%d.tar.gz",
-		telegramBackupScheduleID,
-		now.Format("20060102_150405"),
-		now.UnixNano(),
-	)
-
-	destination := filepath.Join(
-		backupDir,
-		filename,
-	)
-
-	if err := moveBackupFile(
-		sourceBackup,
-		destination,
-	); err != nil {
-
+	filename := fmt.Sprintf("backup_%s_%s_%d.tar.gz.enc", telegramBackupScheduleID, now.Format("20060102_150405"), now.UnixNano())
+	destination, err := createProtectedBackup(filepath.Join(backupDir, filename), pass)
+	if err != nil {
 		return "", err
 	}
 
@@ -423,26 +391,26 @@ const telegramBackupMaxPartBytes int64 = 45 * 1024 * 1024
 // through proxies. A dry writer computes the exact framing bytes without
 // buffering the potentially large archive part in memory.
 func telegramBackupMultipartOverhead(
-    boundary, chatID, caption, uploadName string,
+	boundary, chatID, caption, uploadName string,
 ) (int64, error) {
-    var framing bytes.Buffer
-    probe := multipart.NewWriter(&framing)
-    if err := probe.SetBoundary(boundary); err != nil {
-        return 0, err
-    }
-    if err := probe.WriteField("chat_id", chatID); err != nil {
-        return 0, err
-    }
-    if err := probe.WriteField("caption", caption); err != nil {
-        return 0, err
-    }
-    if _, err := probe.CreateFormFile("document", uploadName); err != nil {
-        return 0, err
-    }
-    if err := probe.Close(); err != nil {
-        return 0, err
-    }
-    return int64(framing.Len()), nil
+	var framing bytes.Buffer
+	probe := multipart.NewWriter(&framing)
+	if err := probe.SetBoundary(boundary); err != nil {
+		return 0, err
+	}
+	if err := probe.WriteField("chat_id", chatID); err != nil {
+		return 0, err
+	}
+	if err := probe.WriteField("caption", caption); err != nil {
+		return 0, err
+	}
+	if _, err := probe.CreateFormFile("document", uploadName); err != nil {
+		return 0, err
+	}
+	if err := probe.Close(); err != nil {
+		return 0, err
+	}
+	return int64(framing.Len()), nil
 }
 
 func sendTelegramBackupPartOnce(
@@ -577,7 +545,7 @@ func sendTelegramBackupPartOnce(
 	var telegramResponse struct {
 		OK          bool   `json:"ok"`
 		Description string `json:"description"`
-		Parameters struct {
+		Parameters  struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
@@ -616,7 +584,7 @@ func sendTelegramBackupPartOnce(
 			response.StatusCode, description)
 		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
 			return &telegramBackupRetryableError{
-				err: apiErr,
+				err:        apiErr,
 				retryAfter: time.Duration(telegramResponse.Parameters.RetryAfter) * time.Second,
 			}
 		}
@@ -628,7 +596,7 @@ func sendTelegramBackupPartOnce(
 
 // Retry transient Telegram API failures without recreating the backup archive.
 type telegramBackupRetryableError struct {
-	err error
+	err        error
 	retryAfter time.Duration
 }
 
@@ -653,12 +621,12 @@ func sendTelegramBackupPart(
 		if !errors.As(err, &temporary) || attempt == 2 {
 			return err
 		}
-		delay := time.Duration(2 << attempt) * time.Second
+		delay := time.Duration(2<<attempt) * time.Second
 		if temporary.retryAfter > delay {
 			delay = temporary.retryAfter
 		}
 		if delay > 5*time.Minute {
-			delay = 5*time.Minute
+			delay = 5 * time.Minute
 		}
 		fmt.Printf("Telegram Backup: temporary send error, retry %d/2 after %s: %v\n",
 			attempt+1, delay, err)
@@ -685,10 +653,37 @@ func telegramBackupCaption(hostname, createdAt string, totalSizeMB float64, part
 }
 
 func telegramBackupReassemblyMessage(totalParts int, backupName string) string {
-	return fmt.Sprintf(
+	return telegramBackupReassemblyMessageSHA(totalParts, backupName, "")
+}
+
+func telegramBackupReassemblyMessageSHA(totalParts int, backupName, wholeSHA256 string) string {
+	message := fmt.Sprintf(
 		"✅ SURENA Backup V2 sent in %d parts.\n\nReassemble on Linux:\ncat '%s.part'* > '%s'",
 		totalParts, backupName, backupName,
 	)
+	if wholeSHA256 != "" {
+		message += fmt.Sprintf(
+			"\n\nVerify before import (must match exactly):\nsha256sum '%s'\nExpected SHA256: %s",
+			backupName, wholeSHA256,
+		)
+	}
+	message += "\n\n⚠️ The backup passphrase is NOT in this archive or chat. Save it separately (panel root admin: POST /api/backup/passphrase, file /etc/irangate/backup-encryption.passphrase); without it this backup cannot be restored."
+	return message
+}
+
+// telegramBackupPartSHA256 hashes one archive slice so a missing, duplicated
+// or corrupted Telegram part is identifiable before reassembly/import.
+func telegramBackupPartSHA256(backupPath string, offset, length int64) (string, error) {
+	file, err := os.Open(backupPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	digest := sha256.New()
+	if _, err := io.Copy(digest, io.NewSectionReader(file, offset, length)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func sendTelegramBackupDocument(
@@ -737,6 +732,12 @@ func sendTelegramBackupDocument(
 			totalParts,
 		)
 
+		if partSHA, err := telegramBackupPartSHA256(backupPath, offset, partLength); err == nil {
+			caption += "\nPart SHA256: " + partSHA
+		}
+		if strings.HasSuffix(backupName, ".enc") {
+			caption = strings.ReplaceAll(caption, "original .tar.gz archive", "original encrypted .tar.gz.enc archive") + "\nEncrypted backup: enter your backup password in the panel to import.\n⚠️ Passphrase is NOT in this archive/chat; save it separately or this backup cannot be restored."
+		}
 		if totalParts > 1 {
 			uploadName = fmt.Sprintf("%s.part%03d", backupName, partIndex+1)
 		}
@@ -767,7 +768,8 @@ func sendTelegramBackupDocument(
 	}
 
 	if totalParts > 1 {
-		instructions := telegramBackupReassemblyMessage(totalParts, backupName)
+		wholeSHA, _ := telegramBackupPartSHA256(backupPath, 0, totalSize)
+		instructions := telegramBackupReassemblyMessageSHA(totalParts, backupName, wholeSHA)
 
 		if err := sendTelegramMessage(
 			credentials.BotToken,
@@ -802,18 +804,12 @@ func executeTelegramBackupWithSlot(
 		return err
 	}
 
-	backupPath, err :=
-		createTelegramScheduledBackup()
-
+	backupPath, err := createTelegramScheduledBackup()
 	if err != nil {
 		setTelegramBackupResult(err)
 		return err
 	}
-
-	/*
-		حتی اگر Telegram خطا بدهد،
-		backupPath روی سرور باقی می‌ماند.
-	*/
+	// The retained local file is already authenticated and encrypted.
 	if err := sendTelegramBackupDocument(
 		credentials,
 		backupPath,
@@ -1159,5 +1155,8 @@ func runTelegramBackupNowHandler(
 }
 
 func init() {
+	if backupCommandMode() {
+		return
+	}
 	go telegramBackupSchedulerLoop()
 }

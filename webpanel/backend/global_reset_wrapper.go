@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -31,7 +32,7 @@ func updateClientWithGlobalResetHandler(w http.ResponseWriter, r *http.Request) 
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	rec := httptest.NewRecorder()
-	updateClientHandler(rec, r)
+	updateClientHandler(rec, r, resetRequested)
 
 	code := rec.Code
 	if code == 0 {
@@ -73,6 +74,37 @@ func updateClientWithGlobalResetHandler(w http.ResponseWriter, r *http.Request) 
 				"global reset done for %s",
 				clientName,
 			)
+			var requested struct {
+				Active *bool `json:"active"`
+			}
+			if json.Unmarshal(body, &requested) == nil && requested.Active == nil {
+				// Reset alone must reactivate a quota-blocked client
+				// immediately (and flip the panel back to active), while
+				// manual disable / admin suspension / retirement win.
+				if data, err := readDelegatedClientData(clientName); err == nil &&
+					!delegatedBool(data["admin_suspended"]) &&
+					!delegatedBool(data["wireguard_manual_disabled"]) &&
+					data[clientRetirementPendingKey] != true {
+					data[clientAccessPendingKey] = true
+					if err := writeDelegatedClientData(clientName, data); err == nil {
+						if err := reconcileClientAccess(clientName, data); err != nil {
+							log.Printf("reset reactivation pending for %s: %v", clientName, err)
+							queueClientAccessRetry(clientName)
+						}
+					}
+				}
+			}
+			if json.Unmarshal(body, &requested) == nil && requested.Active != nil && *requested.Active {
+				rec = httptest.NewRecorder()
+				if err := ActivateClient(clientName); err != nil {
+					sendClientAccessError(rec, err)
+				} else if data, err := readDelegatedClientData(clientName); err != nil {
+					sendClientAccessError(rec, err)
+				} else {
+					sendSuccess(rec, "Client updated successfully", data)
+				}
+				code = rec.Code
+			}
 		}
 
 		// updateClientHandler invalidates before the PostgreSQL reset. A GET
@@ -81,6 +113,7 @@ func updateClientWithGlobalResetHandler(w http.ResponseWriter, r *http.Request) 
 		// client.json may already have changed). In-flight GETs cannot
 		// repopulate this cache due to its generation check.
 		invalidateClientsCache()
+		requestClientPolicySync()
 	}
 
 	for k, vals := range rec.Header() {
@@ -339,7 +372,7 @@ func writeJSONFile(path string, data interface{}) error {
 	}
 
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
 		return err
 	}
 
@@ -391,7 +424,7 @@ func resetNum(m map[string]interface{}, keys ...string) float64 {
 
 func blockLocalClient(name string) {
 	_ = os.MkdirAll("/etc/openvpn/blocked-clients", 0755)
-	_ = os.WriteFile(filepath.Join("/etc/openvpn/blocked-clients", name), []byte("blocked\n"), 0644)
+	_ = os.WriteFile(filepath.Join("/etc/openvpn/blocked-clients", name), []byte("blocked\n"), 0600)
 }
 
 func unblockLocalClient(name string) {
@@ -399,34 +432,9 @@ func unblockLocalClient(name string) {
 }
 
 func killLocalOpenVPNClient(name string) {
-	if err :=
-		killOpenVPNClientEverywhere(
-			name,
-		); err == nil {
-
-		return
+	if err := killOpenVPNClientEverywhere(name); err != nil {
+		log.Printf("local OpenVPN disconnect incomplete for %s: %v", name, err)
 	}
-
-	// Fallback for installations that only have
-	// the original management endpoint.
-	conn, err := net.DialTimeout(
-		"tcp",
-		"127.0.0.1:7505",
-		2*time.Second,
-	)
-	if err != nil {
-		return
-	}
-
-	defer conn.Close()
-
-	_, _ = conn.Write(
-		[]byte(
-			"kill " +
-				name +
-				"\nquit\n",
-		),
-	)
 }
 
 type resetNode struct {
@@ -435,6 +443,18 @@ type resetNode struct {
 	AgentURL string `json:"agent_url"`
 	Token    string `json:"token"`
 	IsLocal  bool   `json:"is_local"`
+}
+
+// Node control requests use a direct connection to the configured endpoint.
+var resetNodeHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+		ForceAttemptHTTP2: true,
+	},
+	Timeout: 4 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
 func loadResetNodes() []resetNode {
@@ -458,45 +478,82 @@ func loadResetNodes() []resetNode {
 	return nil
 }
 
-func blockRemoteNodes(name string) {
+func blockRemoteNodes(name string) { _ = blockRemoteNodesAck(name) }
+
+func unblockRemoteNodes(name string) { _ = unblockRemoteNodesAck(name) }
+
+// Ack-aware variants: a node that does not acknowledge is an error, so
+// callers with a retry state machine can keep the operation pending
+// instead of believing the client is blocked everywhere.
+func blockRemoteNodesAck(name string) error {
+	failed := []string{}
 	for _, node := range loadResetNodes() {
 		if node.IsLocal {
 			continue
 		}
-		callResetNode(node, "/block-client", name)
+		if !callResetNode(node, "/block-client", name) {
+			failed = append(failed, node.ID)
+		}
 	}
+	if len(failed) > 0 {
+		return fmt.Errorf("node block not acknowledged by: %s", strings.Join(failed, ","))
+	}
+	return nil
 }
 
-func unblockRemoteNodes(name string) {
+func unblockRemoteNodesAck(name string) error {
+	failed := []string{}
 	for _, node := range loadResetNodes() {
 		if node.IsLocal {
 			continue
 		}
-		callResetNode(node, "/unblock-client", name)
+		if !callResetNode(node, "/unblock-client", name) {
+			failed = append(failed, node.ID)
+		}
 	}
+	if len(failed) > 0 {
+		return fmt.Errorf("node unblock not acknowledged by: %s", strings.Join(failed, ","))
+	}
+	return nil
 }
 
-func callResetNode(node resetNode, path string, name string) {
+func callResetNode(node resetNode, path string, name string) bool {
 	u, err := url.Parse(node.AgentURL)
-	if err != nil || u.Hostname() == "" {
-		return
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || node.Token == "" {
+		log.Printf("node enforcement configuration invalid: %s", node.ID)
+		return false
+	}
+	if path != "/block-client" && path != "/unblock-client" {
+		return false
 	}
 
-	target := u.Scheme + "://" + u.Hostname() + ":5024" + path + "?name=" + url.QueryEscape(name)
-
-	req, err := http.NewRequest("GET", target, nil)
+	target := u.Scheme + "://" + net.JoinHostPort(u.Hostname(), "5024") + path + "?name=" + url.QueryEscape(name)
+	req, err := http.NewRequest(http.MethodPost, target, nil)
 	if err != nil {
-		return
+		return false
 	}
-
 	req.Header.Set("Authorization", "Bearer "+node.Token)
-
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := resetNodeHTTPClient.Do(req)
 	if err != nil {
-		log.Printf("node reset call failed %s %s: %v", node.ID, path, err)
-		return
+		log.Printf("node enforcement call failed %s %s: %v", node.ID, path, err)
+		return false
 	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil || len(body) > 8192 || resp.StatusCode < 200 || resp.StatusCode >= 300 || validateNodeBlockAck(body, name) != nil {
+		log.Printf("node enforcement acknowledgement failed %s %s HTTP %d", node.ID, path, resp.StatusCode)
+		return false
+	}
+	return true
+}
 
-	_ = resp.Body.Close()
+func validateNodeBlockAck(body []byte, name string) error {
+	var ack struct {
+		Success bool   `json:"success"`
+		Name    string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &ack); err != nil || !ack.Success || ack.Name != name {
+		return fmt.Errorf("missing or mismatched block acknowledgement")
+	}
+	return nil
 }

@@ -9,6 +9,7 @@ key /etc/openvpn/server/server.key
 dh /etc/openvpn/server/dh.pem
 tls-crypt /etc/openvpn/server/tc.key
 crl-verify /etc/openvpn/server/crl.pem
+topology subnet
 server {{.Network}} {{.Netmask}}
 ifconfig-pool-persist /var/log/openvpn/ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
@@ -38,11 +39,11 @@ var DefaultServerSettings = map[string]interface{}{
 	"Port":              1194,
 	"Protocol":          "udp",
 	"Network":           "10.8.0.0",
-	"Netmask":           "255.255.255.0",
+	"Netmask":           "255.255.0.0",
 	"DNS1":              "8.8.8.8",
 	"DNS2":              "8.8.4.4",
 	"ManagementPort":    7505,
-	"MaxClients":        100,
+	"MaxClients":        8192,
 	"SendBufferSize":    393216,
 	"ReceiveBufferSize": 393216,
 }

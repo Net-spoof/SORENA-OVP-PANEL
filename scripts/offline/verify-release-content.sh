@@ -36,7 +36,22 @@ require_file webpanel/frontend/css/control-ui.css
 require_file webpanel/frontend/js/delegated-portal.js
 require_file webpanel/frontend/js/api.js
 require_file scripts/apply-panel-extras.sh
+require_file deploy/master/scripts/irangate-install-logrotate-access
+require_file scripts/test-logrotate-access.py
+require_file scripts/check-master-web-access.py
+require_file scripts/repair-local-web-access.py
+require_file scripts/upgrade-data-guard.py
+require_file scripts/test-master-upgrade-safety.py
+require_file scripts/check-node-uuid-upgrade-lab.py
+require_file scripts/node-uuid-persistent-lab.sql
+require_file deploy/master/scripts/irangate_uuid_maintenance.py
+require_text install.sh "check-master-web-access.py"
+require_text scripts/upgrade-surena-master-safe.sh "upgrade-data-guard.py"
+require_text deploy/master/scripts/irangate-install-maintenance-guards 'irangate-install-logrotate-access'
+require_text scripts/apply-panel-extras.sh 'irangate-install-logrotate-access'
+require_text scripts/upgrade-surena-master-safe.sh 'irangate-install-logrotate-access'
 require_file scripts/offline/install-master-from-bundle.sh
+require_file scripts/fresh-install-release.sh
 require_file pkg/cmd/root.go
 require_file webpanel/backend/api.go
 require_file node/install-node.sh
@@ -44,6 +59,7 @@ require_file node/easyrsa-compat.py
 require_text node/install-node.sh 'irangate-node-pki-compat'
 require_file node/upgrade-pki-safe.py
 require_text scripts/offline/install-master-from-bundle.sh 'node/install-node.sh" --offline'
+require_text scripts/offline/install-master-from-bundle.sh 'register_readiness_master "$READINESS_REVISION"'
 
 # Correct Sanaei-inspired responsive layout + no dependence on cached CSS.
 require_text webpanel/frontend/clients.html 'css/clients-panel-v3.css?v=sanaei-20261025-v1'
@@ -96,6 +112,7 @@ require_file deploy/master/scripts/irangate-local-status-snapshot.py
 require_file deploy/master/scripts/irangate-pg-usage-tick.py
 require_file deploy/master/scripts/irangate-pg-sync-sessions.py
 require_file deploy/master/systemd/irangate-pg-usage-tick.service
+require_file deploy/master/systemd/irangate-ikev2-final-accounting.service
 require_file scripts/repair/surena-migrated-local-baseline.py
 require_text deploy/master/scripts/irangate_local_snapshot.py 'COUNTER_KIND = "openvpn_session"'
 require_text deploy/master/scripts/irangate_local_snapshot.py 'openvpn_session_stats.json'
@@ -103,7 +120,7 @@ require_text deploy/master/scripts/irangate-local-status-snapshot.py "echo 'stat
 require_text deploy/master/scripts/irangate-local-status-snapshot.py 'choose_snapshot(read_status_files())'
 require_text deploy/master/scripts/irangate-pg-usage-tick.py 'from irangate_local_snapshot import read_snapshot, session_key, valid_session'
 require_text deploy/master/scripts/irangate-pg-usage-tick.py 'ACCOUNTING_V6_MARKER'
-require_text deploy/master/scripts/irangate-pg-sync-sessions.py 'from irangate_local_snapshot import'
+require_text deploy/master/scripts/irangate-pg-sync-sessions.py 'os.execv(str(tool), [str(tool), "--apply"])'
 require_text deploy/master/systemd/irangate-pg-usage-tick.service 'irangate-local-status-snapshot.py && /usr/local/bin/irangate-pg-usage-tick.py --apply'
 require_text scripts/repair/surena-migrated-local-baseline.py 'openvpn_session_stats.json'
 require_text scripts/repair/surena-migrated-local-baseline.py 'mod.session_key'
@@ -114,6 +131,14 @@ require_text install.sh 'for script in "$deploy_dir"/scripts/*.py; do'
 # here: doing so can overwrite cached .pyc files and invalidate the payload
 # checksums. Python compilation/self-tests run separately in GitHub Actions.
 
+require_file deploy/master/wireguard/irangate-wireguard
+require_file deploy/master/wireguard/irangate-wireguard.service
+require_file scripts/install-wireguard-master.sh
+require_file webpanel/backend/wireguard.go
+require_text webpanel/frontend/clients.html 'id="clientWireGuard"'
+require_text webpanel/frontend/settings.html 'id="wireguardServerHost"'
+require_text deploy/master/scripts/irangate-pg-usage-tick.py 'WIREGUARD_TOOL'
+bash -n "$ROOT/scripts/install-wireguard-master.sh"
 bash -n "$ROOT/scripts/apply-panel-extras.sh"
 bash -n "$ROOT/scripts/offline/install-master-from-bundle.sh"
 if command -v node >/dev/null 2>&1; then

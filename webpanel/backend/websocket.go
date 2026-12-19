@@ -1,16 +1,46 @@
 package main
+
 import (
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
+
 	"github.com/gorilla/websocket"
 )
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
+
+const panelWSProtocol = "surena-v1"
+
+func panelWSOrigin(r *http.Request) bool {
+	values := r.Header.Values("Origin")
+	if len(values)!=1 || len(values[0])>2048 { return false }
+	origin,err:=url.Parse(values[0])
+	if err!=nil || origin.User!=nil || origin.Path!="" || origin.RawQuery!="" || origin.Fragment!="" || !strings.EqualFold(origin.Host,r.Host) { return false }
+	if origin.Scheme=="https" { return true }
+	host:=origin.Hostname()
+	ip:=net.ParseIP(host)
+	return origin.Scheme=="http" && (strings.EqualFold(host,"localhost") || (ip!=nil && ip.IsLoopback()))
 }
+
+var upgrader = websocket.Upgrader{
+	HandshakeTimeout: 5*time.Second,
+	Subprotocols: []string{panelWSProtocol},
+	CheckOrigin: panelWSOrigin,
+}
+
+func panelWSClaims(r *http.Request) (*Claims, error) {
+	// Browser WebSocket cannot set Authorization. Send a credential as an
+	// offered subprotocol, never as a URL parameter or an echoed protocol.
+	header:=r.Header.Get("Sec-WebSocket-Protocol")
+	if len(header)>panelJWTMaxBytes+128 { return parsePanelJWT("") }
+	protocols:=websocket.Subprotocols(r)
+	if len(protocols)!=2 || protocols[0]!=panelWSProtocol || !strings.HasPrefix(protocols[1],"bearer.") { return parsePanelJWT("") }
+	return parsePanelJWT(strings.TrimPrefix(protocols[1],"bearer."))
+}
+
 type WSEventType string
 const (
 	EventClientConnected       WSEventType = "client_connected"
@@ -27,110 +57,115 @@ type WSMessage struct {
 	Timestamp time.Time   `json:"timestamp"`
 	Data      interface{} `json:"data"`
 }
+type panelWSClient struct {
+	conn *websocket.Conn
+	send chan interface{}
+	done chan struct{}
+	once sync.Once
+	expires time.Time
+}
+
+func (c *panelWSClient) stop() {
+	c.once.Do(func(){ close(c.done); _=c.conn.Close() })
+}
+
+func (c *panelWSClient) enqueue(message interface{}) bool {
+	select { case <-c.done: return false; default: }
+	select { case c.send<-message: return true; case <-c.done: return false; default: return false }
+}
+
+// Exactly one goroutine writes data frames. A slow reader cannot block
+// the hub; its bounded queue is disconnected instead.
+func (c *panelWSClient) writeLoop() {
+	defer c.stop()
+	ping:=time.NewTicker(30*time.Second)
+	defer ping.Stop()
+	expiry:=time.NewTimer(time.Until(c.expires))
+	defer expiry.Stop()
+	for {
+		select {
+		case <-c.done: return
+		case <-expiry.C: return
+		case message:=<-c.send:
+			if time.Now().After(c.expires) { return }
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5*time.Second))
+			if c.conn.WriteJSON(message)!=nil { return }
+		case <-ping.C:
+			if c.conn.WriteControl(websocket.PingMessage,nil,time.Now().Add(5*time.Second))!=nil { return }
+		}
+	}
+}
+
 type Hub struct {
-	clients    map[*websocket.Conn]bool
-	broadcast  chan WSMessage
-	register   chan *websocket.Conn
-	unregister chan *websocket.Conn
-	mutex      sync.RWMutex
+	clients map[*panelWSClient]bool
+	broadcast chan WSMessage
+	register chan *panelWSClient
+	unregister chan *panelWSClient
 }
-var hub = &Hub{
-	clients:    make(map[*websocket.Conn]bool),
-	broadcast:  make(chan WSMessage, 256),
-	register:   make(chan *websocket.Conn),
-	unregister: make(chan *websocket.Conn),
+
+func newPanelHub() *Hub {
+	return &Hub{clients:make(map[*panelWSClient]bool),broadcast:make(chan WSMessage,256),register:make(chan *panelWSClient),unregister:make(chan *panelWSClient)}
 }
+
+var hub=newPanelHub()
+
 func (h *Hub) run() {
 	for {
 		select {
-		case conn := <-h.register:
-			h.mutex.Lock()
-			h.clients[conn] = true
-			h.mutex.Unlock()
-			log.Printf("WebSocket client connected. Total: %d", len(h.clients))
-		case conn := <-h.unregister:
-			h.mutex.Lock()
-			if _, ok := h.clients[conn]; ok {
-				delete(h.clients, conn)
-				conn.Close()
+		case c:=<-h.register:
+			h.clients[c]=true
+		case c:=<-h.unregister:
+			delete(h.clients,c)
+			c.stop()
+		case message:=<-h.broadcast:
+			for c:=range h.clients {
+				if !c.enqueue(message) { delete(h.clients,c);c.stop() }
 			}
-			h.mutex.Unlock()
-			log.Printf("WebSocket client disconnected. Total: %d", len(h.clients))
-		case message := <-h.broadcast:
-			h.mutex.RLock()
-			for conn := range h.clients {
-				err := conn.WriteJSON(message)
-				if err != nil {
-					log.Printf("Error sending to client: %v", err)
-					conn.Close()
-					delete(h.clients, conn)
-				}
-			}
-			h.mutex.RUnlock()
 		}
 	}
 }
+
 func BroadcastEvent(eventType WSEventType, data interface{}) {
-	message := WSMessage{
-		Type:      eventType,
-		Timestamp: time.Now(),
-		Data:      data,
-	}
-	select {
-	case hub.broadcast <- message:
-	default:
-		log.Println("Broadcast channel full, message dropped")
-	}
+	message:=WSMessage{Type:eventType,Timestamp:time.Now(),Data:data}
+	select { case hub.broadcast<-message: default: log.Println("Broadcast channel full, message dropped") }
 }
-func wsHandler(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Println("WebSocket upgrade error:", err)
-		return
+
+func wsHandler(w http.ResponseWriter,r *http.Request) {
+	servePanelWS(hub,w,r)
+}
+
+func servePanelWS(h *Hub,w http.ResponseWriter,r *http.Request) {
+	if !panelWSOrigin(r) { sendError(w,"WebSocket origin denied",http.StatusForbidden);return }
+	claims,err:=panelWSClaims(r)
+	if err!=nil { sendError(w,"Invalid or expired token",http.StatusUnauthorized);return }
+	root,err:=loadRootAdmin()
+	if err!=nil || root.Username!=claims.Username {
+		// Global events contain data belonging to other accounts. Delegated
+		// users must use their existing authorized polling endpoints.
+		sendError(w,"WebSocket requires root administrator",http.StatusForbidden);return
 	}
-	hub.register <- conn
-	welcome := WSMessage{
-		Type:      "connected",
-		Timestamp: time.Now(),
-		Data: map[string]string{
-			"message": "Connected to IranGate WebSocket",
-		},
+	conn,err:=upgrader.Upgrade(w,r,nil)
+	if err!=nil { return }
+	c:=&panelWSClient{conn:conn,send:make(chan interface{},64),done:make(chan struct{}),expires:claims.ExpiresAt.Time}
+	conn.SetReadLimit(16<<10)
+	refresh:=func() error {
+		deadline:=time.Now().Add(70*time.Second)
+		if c.expires.Before(deadline) { deadline=c.expires }
+		return conn.SetReadDeadline(deadline)
 	}
-	conn.WriteJSON(welcome)
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				hub.unregister <- conn
-				return
-			}
-		}
-	}()
+	_ = refresh()
+	conn.SetPongHandler(func(string)error{return refresh()})
+	c.enqueue(WSMessage{Type:"connected",Timestamp:time.Now(),Data:map[string]string{"message":"Connected to SURENA WebSocket"}})
+	h.register<-c
+	defer func(){ c.stop();h.unregister<-c }()
+	go c.writeLoop()
 	for {
 		var msg map[string]interface{}
-		err := conn.ReadJSON(&msg)
-		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("WebSocket error: %v", err)
-			}
-			hub.unregister <- conn
-			break
-		}
-		handleClientMessage(conn, msg)
+		if conn.ReadJSON(&msg)!=nil { return }
+		if msg["type"]=="ping" && !c.enqueue(map[string]string{"type":"pong"}) { return }
 	}
 }
-func handleClientMessage(conn *websocket.Conn, msg map[string]interface{}) {
-	msgType, ok := msg["type"].(string)
-	if !ok {
-		return
-	}
-	switch msgType {
-	case "ping":
-		conn.WriteJSON(map[string]string{"type": "pong"})
-	case "subscribe":
-	}
-}
+
 func startStatsBroadcaster() {
 	ticker := time.NewTicker(5 * time.Second)
 	go func() {

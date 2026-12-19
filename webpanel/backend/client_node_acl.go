@@ -1,13 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -89,35 +89,6 @@ func validNodeACLClientName(
 	return true
 }
 
-func killLocalNodeClient(
-	name string,
-) {
-	if err :=
-		killOpenVPNClientEverywhere(
-			name,
-		); err == nil {
-
-		return
-	}
-
-	// Legacy fallback.
-	cmd := exec.Command(
-		"nc",
-		"-w",
-		"2",
-		"127.0.0.1",
-		"7505",
-	)
-
-	cmd.Stdin = strings.NewReader(
-		"kill " +
-			name +
-			"\nquit\n",
-	)
-
-	_ = cmd.Run()
-}
-
 func setLocalNodeAccess(
 	name string,
 	allowed bool,
@@ -159,9 +130,7 @@ func setLocalNodeAccess(
 		return err
 	}
 
-	killLocalNodeClient(name)
-
-	return nil
+	return killOpenVPNClientEverywhere(name)
 }
 
 func nodeControlEndpoint(
@@ -176,16 +145,18 @@ func nodeControlEndpoint(
 		node.PublicIP,
 	)
 
-	if host == "" {
-		parsed, err := url.Parse(
-			node.AgentURL,
-		)
-
-		if err != nil {
-			return "", err
-		}
-
-		host = parsed.Hostname()
+	// An explicitly loopback AgentURL means the management transport is a
+	// local tunnel. Never send its bearer token to the public VPN endpoint.
+	// Preserve legacy PublicIP routing for ordinary non-loopback nodes.
+	parsed, err := url.Parse(node.AgentURL)
+	if err != nil {
+		return "", err
+	}
+	agentHost := parsed.Hostname()
+	if ip := net.ParseIP(agentHost); strings.EqualFold(agentHost, "localhost") || (ip != nil && ip.IsLoopback()) {
+		host = agentHost
+	} else if host == "" {
+		host = agentHost
 	}
 
 	if host == "" {
@@ -240,7 +211,7 @@ func setRemoteNodeAccess(
 	}
 
 	request, err := http.NewRequest(
-		http.MethodGet,
+		http.MethodPost,
 		endpoint,
 		nil,
 	)
@@ -256,9 +227,8 @@ func setRemoteNodeAccess(
 		)
 	}
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
+	client := *resetNodeHTTPClient
+	client.Timeout = 10 * time.Second
 
 	response, err := client.Do(
 		request,
@@ -274,26 +244,39 @@ func setRemoteNodeAccess(
 
 	defer response.Body.Close()
 
-	body, _ := io.ReadAll(
-		io.LimitReader(
-			response.Body,
-			8192,
-		),
-	)
+	body, err := io.ReadAll(io.LimitReader(response.Body, 8193))
+	if err != nil || len(body) > 8192 {
+		return fmt.Errorf("node %s ACL acknowledgement unreadable", node.ID)
+	}
 
 	if response.StatusCode < 200 ||
 		response.StatusCode >= 300 {
 
 		return fmt.Errorf(
-			"node %s ACL HTTP %d: %s",
+			"node %s ACL HTTP %d",
 			node.ID,
 			response.StatusCode,
-			strings.TrimSpace(
-				string(body),
-			),
 		)
 	}
 
+	if err := validateNodeACLAcknowledgement(body, name, !allowed); err != nil {
+		return fmt.Errorf("node %s ACL: %w", node.ID, err)
+	}
+	return nil
+}
+
+// A successful HTTP status alone does not establish that the node applied the
+// requested access policy to the correct account. Require the control-agent
+// acknowledgement before deletion or any other ACL-dependent operation.
+func validateNodeACLAcknowledgement(body []byte, name string, denied bool) error {
+	var ack struct {
+		Success bool   `json:"success"`
+		Name    string `json:"name"`
+		Denied  *bool  `json:"denied"`
+	}
+	if err := json.Unmarshal(body, &ack); err != nil || !ack.Success || ack.Name != name || ack.Denied == nil || *ack.Denied != denied {
+		return fmt.Errorf("missing or mismatched access acknowledgement")
+	}
 	return nil
 }
 

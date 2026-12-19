@@ -15,7 +15,9 @@ class WebSocketClient {
         const wsUrl = `${protocol}//${window.location.host}/ws`;
 
         try {
-            this.ws = new WebSocket(wsUrl);
+            const token = sessionStorage.getItem('token');
+            if (!token || (sessionStorage.getItem('role') || 'root') !== 'root') return;
+            this.ws = new WebSocket(wsUrl, ['surena-v1', 'bearer.' + token]);
 
             this.ws.onopen = () => {
                 this.isConnected = true;
@@ -67,7 +69,8 @@ class WebSocketClient {
         if (this.reconnectTimer) return;
 
         this.reconnectTimer = setTimeout(() => {
-            this.connect();
+            this.reconnectTimer = null;
+            if (this.autoReconnect && sessionStorage.getItem('token')) this.connect();
         }, this.reconnectInterval);
     }
 
@@ -211,7 +214,7 @@ const wsClient = new WebSocketClient();
 // Auto-connect when page loads (if authenticated)
 if (typeof checkAuth === 'function') {
     document.addEventListener('DOMContentLoaded', () => {
-        if (localStorage.getItem('token')) {
+        if (sessionStorage.getItem('token')) {
             setTimeout(() => wsClient.connect(), 1000);
         }
     });

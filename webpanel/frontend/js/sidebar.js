@@ -37,8 +37,8 @@
 
 // Authoritative auth-role bootstrap v3
 (function bootstrapAuthoritativeRole() {
-    const token = localStorage.getItem('token');
-    const cachedRole = localStorage.getItem('role') || 'root';
+    const token = sessionStorage.getItem('token');
+    const cachedRole = sessionStorage.getItem('role') || 'root';
 
     // Hide protected pages briefly while /api/me resolves so a stale cached role
     // cannot render root navigation for a delegated admin.
@@ -66,7 +66,7 @@
             });
 
             if (response.status === 401) {
-                localStorage.clear();
+                sessionStorage.clear();
                 window.location.replace('index.html');
                 return { role: null, redirected: true };
             }
@@ -82,8 +82,8 @@
 
             const role = String(payload.data.role);
             const username = payload.data.username ? String(payload.data.username) : '';
-            localStorage.setItem('role', role);
-            if (username) localStorage.setItem('username', username);
+            sessionStorage.setItem('role', role);
+            if (username) sessionStorage.setItem('username', username);
 
             const page = (window.location.pathname.split('/').pop() || '').split('?')[0];
             if (role === 'delegated_admin' && !allowedDelegatedPages.has(page)) {
@@ -108,8 +108,8 @@
 })();
 
 function createSidebar(activePage) {
-    const username = localStorage.getItem('username') || 'Admin';
-    const role = localStorage.getItem('role') || 'root';
+    const username = sessionStorage.getItem('username') || 'Admin';
+    const role = sessionStorage.getItem('role') || 'root';
 
     if (role === 'delegated_admin') {
         return `
@@ -307,7 +307,7 @@ function closeSidebar() {
 async function initSidebar(activePage) {
     const authState = window.irangateAuthState
         ? await window.irangateAuthState
-        : { role: localStorage.getItem('role') || 'root', redirected: false };
+        : { role: sessionStorage.getItem('role') || 'root', redirected: false };
 
     if (authState && authState.redirected) return;
 

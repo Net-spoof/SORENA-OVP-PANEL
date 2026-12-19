@@ -236,7 +236,7 @@ Get the current OpenVPN server configuration.
     "cipher": "AES-256-GCM",
     "auth": "SHA256",
     "dh_bits": 2048,
-    "server_network": "10.8.0.0/24"
+    "server_network": "10.8.0.0/16"
   }
 }
 ```
@@ -255,7 +255,7 @@ Update the OpenVPN server configuration.
   "cipher": "AES-256-GCM",
   "auth": "SHA256",
   "dh_bits": 2048,
-  "server_network": "10.8.0.0/24"
+  "server_network": "10.8.0.0/16"
 }
 ```
 

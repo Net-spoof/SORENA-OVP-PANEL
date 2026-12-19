@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 )
 
@@ -54,26 +53,11 @@ func getClientsWithNodeStatsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func loadGlobalUsageTotals() map[string]GlobalUsageItem {
-	data, err := os.ReadFile("/opt/irangate/traffic/global_usage_totals.json")
-	if err != nil {
-		return map[string]GlobalUsageItem{}
-	}
-
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return map[string]GlobalUsageItem{}
-	}
-
-	totals, ok := raw["totals"].(map[string]interface{})
-	if !ok {
-		return map[string]GlobalUsageItem{}
-	}
-
-	out := map[string]GlobalUsageItem{}
-
-	for name, val := range totals {
-		m, ok := val.(map[string]interface{})
-		if !ok {
+	totals := globalUsageRawTotals()
+	out := make(map[string]GlobalUsageItem, len(totals))
+	for name, raw := range totals {
+		var m map[string]interface{}
+		if json.Unmarshal(raw, &m) != nil || m == nil {
 			continue
 		}
 

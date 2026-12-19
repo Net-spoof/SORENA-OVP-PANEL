@@ -6,6 +6,10 @@ umask 077
 MODE="$(printf '%s' "$1")"
 [[ "$MODE" == "--audit" || "$MODE" == "--apply" ]] || { echo "Usage: --audit|--apply"; exit 2; }
 [[ "$EUID" == 0 ]] || { echo "Run as root"; exit 1; }
+if [[ "$MODE" == "--apply" ]]; then
+    echo "Historical offline repair release retired: use upgrade-surena-master-safe.sh with a reviewed current commit. No changes made." >&2
+    exit 1
+fi
 COMMIT="4b928bcd8c510aaf3d51eb05cf21d714afc14402"
 RELEASE="offline-4b928bcd8c51"
 FRONT="/opt/irangate/webpanel/frontend"
@@ -141,79 +145,4 @@ python3 "$SOURCE/deploy/master/scripts/irangate-pg-enforcer.py" --self-test |
 python3 "$SOURCE/deploy/master/scripts/irangate-pg-sync-clients.py" --self-test |
     grep -Fxq "pg_sync_guarded_self_test = PASS" || stop "Sync tests failed"
 msg "SOURCE_TESTS=PASS"
-BACK="/root/surena-pre-github-sync.$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BACK/bin" "$BACK/sbin"
-cp -a "$FRONT" "$BACK/frontend"
-[[ ! -f "$SOURCE_POINTER" ]] || cp -a "$SOURCE_POINTER" "$BACK/source_dir"
-for n in irangate-webpanel irangate ovp-panel irangate-routing irangate-pg-enforcer.py irangate-pg-sync-clients.py irangate-pg-usage-tick.py irangate-node-usage-sync.py irangate-local-status-snapshot.py irangate-backup-v2-export.py irangate-backup-v2-import.py irangate-backup-v2-export irangate-backup-v2-import; do
-    [[ ! -f "/usr/local/bin/$n" ]] || cp -a "/usr/local/bin/$n" "$BACK/bin/"
-done
-[[ ! -f /usr/local/sbin/irangate-ikev2-stats-snapshot ]] ||
-    cp -a /usr/local/sbin/irangate-ikev2-stats-snapshot "$BACK/sbin/"
-python3 - "$BACK/postgresql.dump" <<'PY'
-import os,subprocess,sys
-from pathlib import Path
-from psycopg2.extensions import parse_dsn,make_dsn
-dsn=None
-for line in Path('/etc/irangate-db.env').read_text().splitlines():
-    if line.startswith('IRANGATE_DB_DSN='):
-        dsn=parse_dsn(line.split('=',1)[1].strip().strip('"').strip("'"))
-        break
-if dsn is None: raise RuntimeError('IRANGATE_DB_DSN missing')
-env=os.environ.copy()
-pwd=dsn.pop('password',None)
-if pwd:env['PGPASSWORD']=pwd
-subprocess.run(['pg_dump','-Fc','--dbname',make_dsn(**dsn),'-f',sys.argv[1]],env=env,check=True,timeout=360)
-assert Path(sys.argv[1]).stat().st_size>0
-print('POSTGRES_BACKUP=PASS')
-PY
-NODES_SHA="$(sha256sum /opt/irangate/webpanel/nodes.json | awk '{print $1}')"
-REV_DIR="/opt/surena-releases/$COMMIT"
-mkdir -p "$REV_DIR"
-rsync -a --exclude='/offline-assets' "$SOURCE/" "$REV_DIR/"
-msg "Applying release code only (no database, CA, user JSON or nodes writes)"
-MODIFIED=1
-systemctl stop irangate-webpanel
-install -m 0755 "$SOURCE/offline-assets/irangate-webpanel" /usr/local/bin/irangate-webpanel
-install -m 0755 "$SOURCE/offline-assets/irangate-cli" /usr/local/bin/irangate
-for p in "$SOURCE"/deploy/master/scripts/*.py; do
-    install -m 0755 "$p" "/usr/local/bin/$(basename "$p")"
-done
-install -m 0755 "$SOURCE/scripts/ovp-panel" /usr/local/bin/ovp-panel
-install -m 0755 "$SOURCE/scripts/backup-v2/irangate-backup-v2-export-wrapper" /usr/local/bin/irangate-backup-v2-export
-install -m 0755 "$SOURCE/scripts/backup-v2/irangate-backup-v2-import-wrapper" /usr/local/bin/irangate-backup-v2-import
-[[ ! -s "$SOURCE/scripts/irangate-routing" ]] ||
-    install -m 0755 "$SOURCE/scripts/irangate-routing" /usr/local/bin/irangate-routing
-[[ ! -s "$SOURCE/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" ]] ||
-    install -m 0755 "$SOURCE/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" /usr/local/sbin/irangate-ikev2-stats-snapshot
-rsync -a "$SOURCE/webpanel/frontend/" "$FRONT/"
-printf '%s\n' "$REV_DIR" > "$SOURCE_POINTER"
-chmod 600 "$SOURCE_POINTER"
-ln -sfn /usr/local/bin/ovp-panel /usr/local/bin/surena-panel
-for p in "$SOURCE"/deploy/master/systemd/*.timer "$SOURCE"/deploy/master/systemd/*.service; do
-    target="/etc/systemd/system/$(basename "$p")"
-    if [[ ! -e "$target" ]]; then
-        install -m 0644 "$p" "$target"
-        msg "ADDED_MISSING_UNIT=$(basename "$p") (NOT automatically enabled)"
-    fi
-done
-systemctl daemon-reload
-systemctl start irangate-webpanel
-GOOD=0
-for i in $(seq 1 45); do
-    if healthy; then GOOD=1; break; fi
-    sleep 1
-done
-[[ "$GOOD" == 1 ]] || stop "New panel failed health."
-[[ "$(find /opt/irangate/database/clients -maxdepth 1 -type f -name '*.json' | wc -l)" == "$CLIENTS" ]] ||
-    stop "Client file count unexpectedly changed."
-[[ "$(sha256sum /opt/irangate/webpanel/nodes.json | awk '{print $1}')" == "$NODES_SHA" ]] ||
-    stop "Node registry changed unexpectedly."
-printf '%s\n' "$COMMIT" > /opt/surena-releases/CURRENT
-SUCCESS=1
-msg "UPGRADE_SUCCESS=YES"
-msg "GITHUB_COMMIT=$COMMIT"
-msg "QUOTAS_OR_USAGE_RESET=NO"
-msg "PKI_CHANGED=NO"
-msg "VPN_SERVICES_NOT_RESTARTED=YES"
-msg "Now verify migrated IP, node routes, and timer status. Missing private data needs original Backup V2."
+stop "Historical release is audit-only; use the current pinned secure upgrader."

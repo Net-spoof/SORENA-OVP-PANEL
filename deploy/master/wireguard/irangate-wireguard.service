@@ -1,0 +1,17 @@
+[Unit]
+Description=SURENA master WireGuard VPN (metered)
+Wants=network-online.target
+After=network-online.target postgresql.service irangate-pg-usage-tick.timer
+BindsTo=irangate-pg-usage-tick.timer
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/local/sbin/irangate-wireguard start
+ExecStop=/usr/local/sbin/irangate-wireguard stop
+TimeoutStartSec=90
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

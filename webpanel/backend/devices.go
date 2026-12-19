@@ -1,15 +1,17 @@
 package main
+
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/amiridev-org/irangate-ov/pkg/database"
+	"github.com/gorilla/mux"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
-	"github.com/amiridev-org/irangate-ov/pkg/database"
-	"github.com/gorilla/mux"
 )
+
 type DeviceRequest struct {
 	DeviceName string `json:"device_name"`
 	DeviceType string `json:"device_type"`
@@ -26,7 +28,9 @@ type DeviceResponse struct {
 	IsActive   bool      `json:"is_active"`
 	CreatedAt  time.Time `json:"created_at"`
 }
+
 const DevicesDataDir = "/opt/irangate/webpanel/devices"
+
 func initDevicesDir() error {
 	return os.MkdirAll(DevicesDataDir, 0755)
 }
@@ -261,7 +265,7 @@ func saveDevice(device *database.Device) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(deviceFile, data, 0644)
+	return os.WriteFile(deviceFile, data, 0600)
 }
 func loadDevice(clientName, deviceID string) (*database.Device, error) {
 	deviceFile := filepath.Join(DevicesDataDir, deviceID+".json")

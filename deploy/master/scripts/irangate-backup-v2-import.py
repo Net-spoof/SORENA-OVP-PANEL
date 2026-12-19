@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import fcntl
+import ipaddress
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -126,6 +130,18 @@ def read_env_file(path: Path) -> dict[str, str]:
         )
 
     return result
+
+
+def validate_destination_panel_env(path=Path("/etc/irangate/webpanel.env")):
+    # A backup contains the source deployment identity, not a license to
+    # replace the destination TLS/domain/listener settings or JWT signing key.
+    if not path.is_file():
+        fail("Install and configure the secure destination panel before restore")
+    data = read_env_file(path)
+    secret = data.get("JWT_SECRET", "")
+    if len(secret.encode()) < 32 or secret == "your-secret-key-change-this-in-production" or len(set(secret.encode())) < 8:
+        fail("Destination JWT_SECRET is missing or insecure")
+    return data
 
 
 def db_settings() -> dict[str, str]:
@@ -1265,6 +1281,21 @@ def save_pending_node_restore(
     return destination
 
 
+# Node index statuses that need no snapshot restore. Anything else that was
+# not captured (failed capture, unknown status) makes the restore partial:
+# a partial node backup must never be reported as a complete exact clone.
+NODE_STATUSES_NO_RESTORE = {"skipped-disabled", "local-covered-by-master"}
+
+
+def node_restore_incomplete(node_restore: dict) -> list:
+    """All reasons a node restore is not a complete success."""
+    incomplete = []
+    for key in ("pending", "failed", "not_captured"):
+        for item in node_restore.get(key) or []:
+            incomplete.append({"kind": key, **(item if isinstance(item, dict) else {"id": str(item)})})
+    return incomplete
+
+
 def restore_node_snapshots(
     root: Path,
 ) -> dict:
@@ -1276,7 +1307,8 @@ def restore_node_snapshots(
             "attempted": 0,
             "restored": [],
             "pending": [],
-            "failed": [],
+            "failed": [{"id": "*", "error": "node snapshot index missing from archive"}],
+            "not_captured": [],
         }
 
     index = json.loads(
@@ -1304,13 +1336,28 @@ def restore_node_snapshots(
         "restored": [],
         "pending": [],
         "failed": [],
+        "not_captured": [],
     }
 
     for entry in index.get("nodes", []):
         if not isinstance(entry, dict):
+            result["not_captured"].append(
+                {"id": "", "status": "invalid", "error": "invalid node index entry"}
+            )
             continue
 
         if entry.get("status") != "captured":
+            if entry.get("status") not in NODE_STATUSES_NO_RESTORE:
+                result["not_captured"].append(
+                    {
+                        "id": str(entry.get("id") or ""),
+                        "status": str(entry.get("status") or "unknown"),
+                        "error": str(
+                            entry.get("error")
+                            or "node snapshot was not captured in this backup"
+                        ),
+                    }
+                )
             continue
 
         node_id = str(entry.get("id") or "").strip()
@@ -1393,6 +1440,8 @@ def restore_node_snapshots(
 
 
 def restore_pending_nodes() -> dict:
+    from irangate_uuid_maintenance import require_legacy_restore_safe
+    require_legacy_restore_safe()
     target_nodes = nodes_by_id(
         load_node_records(
             Path(
@@ -1727,6 +1776,93 @@ def validate_pg_dump(
     )
 
 
+def validate_wireguard_archive(root: Path) -> None:
+    path = root / "config/wireguard-master.json"
+    selected = {}
+    for client_path in (root / "runtime/database/clients").glob("*.json"):
+        client = json.loads(client_path.read_text())
+        if client.get("wireguard_enabled") is True:
+            selected[client_path.stem] = client
+    manifest = json.loads((root/"manifest.json").read_text()) if (root/"manifest.json").is_file() else {}
+    declared = "master-wireguard" in manifest.get("components",[])
+    if not path.is_file():
+        if selected or declared:
+            fail("WireGuard backup lacks credential store")
+        return
+    try:
+        state = json.loads(path.read_text())
+        primary = state
+        locations = primary.get("locations", {})
+        if not isinstance(locations, dict) or "primary" in locations or sum(not x.get("retired", False) for x in locations.values()) > 8:
+            raise ValueError("locations")
+        ports, networks, tproxies = set(), [], set()
+        for loc_id, state in [("primary", primary)] + list(locations.items()):
+            retired = loc_id != "primary" and state.get("retired", False) is True
+            if retired and state.get("enabled") is not False:
+                raise ValueError("retired location enabled")
+            if loc_id != "primary":
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,10}", loc_id) or type(state.get("enabled")) is not bool or not isinstance(state.get("name"),str):
+                    raise ValueError("location")
+                proxy = state["tproxy_port"]
+                if type(proxy) is not int or proxy not in range(12601,12609) or (not retired and proxy in tproxies):
+                    raise ValueError("TPROXY port")
+                if not retired:
+                    tproxies.add(proxy)
+            if not retired:
+                if state["port"] in ports:
+                    raise ValueError("duplicate port")
+                ports.add(state["port"])
+            if not (1 <= state["port"] <= 65535 and state["port"] not in (500,4500)):
+                raise ValueError("port")
+            if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", state["host"]):
+                raise ValueError("host")
+            def key(value):
+                return len(base64.b64decode(value, validate=True)) == 32
+            if not key(state["private"]) or not key(state["public"]):
+                raise ValueError("server key")
+            address = ipaddress.IPv4Interface(state.get("address", "10.77.0.1/16"))
+            network = address.network
+            private_networks = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+            if not 8 <= network.prefixlen <= 30 or not any(network.subnet_of(x) for x in private_networks) or address.ip in (network.network_address, network.broadcast_address):
+                raise ValueError("address pool")
+            dns = state.get("dns", ["1.1.1.1"])
+            mtu = state.get("mtu", 1420)
+            if not isinstance(dns, list) or not 1 <= len(dns) <= 8 or type(mtu) is not int or not 576 <= mtu <= 1500:
+                raise ValueError("DNS or MTU")
+            for resolver in dns:
+                if not isinstance(resolver, str): raise ValueError("DNS")
+                ip = ipaddress.IPv4Address(resolver)
+                if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+                    raise ValueError("DNS")
+            ids, ips, keys = set(), set(), set()
+            for name, peer in state["peers"].items():
+                ip = ipaddress.ip_address(peer["ip"])
+                if not re.fullmatch(r"[A-Za-z0-9_-]{3,50}", name) or not re.fullmatch(r"[0-9a-f]{32}", peer["id"]):
+                    raise ValueError("identity")
+                if not key(peer["private"]) or not key(peer["public"]) or peer["public"] in keys or peer["id"] in ids or ip in ips:
+                    raise ValueError("duplicate or malformed peer")
+                if ip not in network or ip in (network.network_address, address.ip, network.broadcast_address):
+                    raise ValueError("address")
+                if any(type(peer[k]) is not int or peer[k] < 0 for k in ("rx","tx","raw_rx","raw_tx")):
+                    raise ValueError("counters")
+                ids.add(peer["id"]); ips.add(ip); keys.add(peer["public"])
+            if not retired:
+                if any(network.overlaps(existing) for existing in networks):
+                    raise ValueError("overlapping WireGuard networks")
+                networks.append(network)
+        for name, client in selected.items():
+            ident = client.get("wireguard_credential_id")
+            stores = [primary] if client.get("wireguard_primary",True) else []
+            choices = client.get("wireguard_locations") or []
+            if not isinstance(choices,list) or len(set(choices)) != len(choices):
+                raise ValueError("invalid location selection")
+            stores.extend(locations[x] for x in choices)
+            if not stores or not ident or any(store["peers"].get(name,{}).get("id") != ident for store in stores):
+                raise ValueError("credential mapping")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        fail("WireGuard backup credential or ledger validation failed")
+
+
 def validate_extracted(
     root: Path,
 ) -> dict:
@@ -1750,6 +1886,10 @@ def validate_extracted(
     ) = validate_runtime(
         root
     )
+
+    validate_wireguard_archive(root)
+    validate_final_accounting_archive(root)
+    validate_ikev2_final_accounting_archive(root, manifest)
 
     pg_objects = validate_pg_dump(
         root
@@ -1780,6 +1920,7 @@ def validate_extracted(
         "client_json_count": client_count,
         "subscription_token_count": token_count,
         "node_count": node_count,
+        "wireguard_present": (root/"config/wireguard-master.json").is_file(),
         "node_snapshots_present": (
             node_snapshots["present"]
         ),
@@ -1916,6 +2057,23 @@ def restore_postgres(
         )
 
 
+def migrate_restored_hourly_audit() -> str:
+    """Migrate the restored destination only; never modify the safety archive."""
+    import psycopg2
+    path = Path(__file__).resolve().with_name("irangate-pg-hourly-audit.py")
+    spec = importlib.util.spec_from_file_location("surena_hourly_audit", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    db = db_settings()
+    with psycopg2.connect(host=db["IRANGATE_DB_HOST"], port=db["IRANGATE_DB_PORT"],
+                          dbname=db["IRANGATE_DB_NAME"], user=db["IRANGATE_DB_USER"],
+                          password=db["IRANGATE_DB_PASSWORD"], connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            status = migration.migrate(cur)
+    log("HOURLY_AUDIT_MIGRATION_" + status)
+    return status
+
+
 def remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink(
@@ -2046,10 +2204,88 @@ def restore_optional_file(
         )
 
 
-def restore_filesystem(
-    root: Path,
-) -> None:
+def restore_wireguard_store(root, wg_dest=Path("/etc/irangate/wireguard-master.json"),
+                            lock_path=Path("/run/lock/irangate-wireguard.lock"),
+                            stats_path=Path("/opt/irangate/traffic/wireguard_current_stats.json")):
+    wg_source = root / "config/wireguard-master.json"
+    if wg_source.is_file() or wg_dest.is_file():
+        with lock_path.open("a") as wg_lock:
+            fcntl.flock(wg_lock.fileno(), fcntl.LOCK_EX)
+            if wg_source.is_file():
+                state = json.loads(wg_source.read_text())
+                for listener in [state] + list(state.get("locations", {}).values()):
+                    for peer in listener["peers"].values():
+                        peer.update(interface=None, raw_rx=0, raw_tx=0, last_handshake=0, session_started_at=0)
+                fd, temporary = tempfile.mkstemp(dir=wg_dest.parent, prefix=".wg-restore-")
+                try:
+                    with os.fdopen(fd, "w") as out:
+                        os.fchmod(out.fileno(), 0o600)
+                        json.dump(state, out)
+                    os.replace(temporary, wg_dest)
+                finally:
+                    if os.path.exists(temporary): os.unlink(temporary)
+            else:
+                wg_dest.unlink(missing_ok=True)
+            stats_path.unlink(missing_ok=True)
 
+
+EXACT_CLONE_EXTRA_PATHS = (
+    "etc/swanctl/conf.d/irangate-ikev2-mschapv2.conf",
+    "etc/swanctl/private/irangate-ca-key.pem",
+    "etc/swanctl/private/irangate-server-key.pem",
+    "etc/swanctl/x509ca/irangate-ca-cert.pem",
+    "etc/swanctl/x509/irangate-server-cert.pem",
+    "etc/sysctl.d/99-irangate-ikev2.conf",
+    "opt/irangate/ikev2/users.tsv",
+    "opt/irangate/traffic/ikev2_current_stats.json",
+    "opt/irangate/traffic/ikev2_last_seen.json",
+    "opt/irangate/traffic/global_usage_totals.json",
+    "opt/irangate/webpanel/server.json",
+    "etc/sing-box/irangate-routing.json",
+    "opt/irangate/panel-proxy.env",
+    "etc/systemd/system/irangate-webpanel.service.d/proxy.conf",
+)
+EXACT_CLONE_EXTRA_TREES = ("opt/irangate/routing",)
+
+
+def restore_runtime_extras(root: Path, dest_root: Path = Path("/")) -> bool:
+    """Restore runtime extras inside the core transaction/rollback.
+
+    Only data/config/credential paths are restored. Installed executables and
+    systemd units are never downgraded from an archive. For exact-clone
+    archives, a managed path absent from the archive is absent after restore;
+    legacy archives preserve destination files they never captured.
+    """
+    extras = root / "extras" / "runtime"
+    if not extras.is_dir():
+        return False
+    exact = False
+    try:
+        manifest = json.loads((root / "manifest.json").read_text())
+        exact = bool(manifest.get("exact_clone"))
+    except Exception:
+        exact = False
+    for rel in EXACT_CLONE_EXTRA_PATHS:
+        source = extras / rel
+        destination = dest_root / rel
+        if source.is_file() and not source.is_symlink():
+            atomic_restore_file(source, destination)
+            if "private" in rel or rel.endswith("users.tsv") or rel.endswith(".env"):
+                destination.chmod(0o600)
+        elif exact:
+            remove_path(destination)
+    for rel in EXACT_CLONE_EXTRA_TREES:
+        source = extras / rel
+        destination = dest_root / rel
+        if source.is_dir():
+            atomic_restore_tree(source, destination)
+        elif exact:
+            remove_path(destination)
+    return True
+
+
+def restore_filesystem(root: Path) -> None:
+    restore_wireguard_store(root)
     log(
         "restoring client database directory"
     )
@@ -2115,12 +2351,20 @@ def restore_filesystem(
     for name in (
         "telegram_config.json",
         "telegram_backup_schedule.json",
+        "notification_settings.json",
+        "data_limits.json",
+        "backup_schedule.json",
     ):
         restore_optional_file(
             webpanel_source / name,
             webpanel_destination / name,
             remove_if_missing=False,
         )
+
+    for name in ("analytics", "autoactions", "devices"):
+        source = webpanel_source / name
+        if source.is_dir():
+            atomic_restore_tree(source, webpanel_destination / name)
 
     templates_source = (
         webpanel_source
@@ -2210,6 +2454,10 @@ def restore_filesystem(
         "*.json"
     ):
         path.unlink()
+    # A destination marker must not override a source accounting epoch.
+    if (traffic_source/"accounting-markers-present.json").is_file():
+        for marker in traffic_destination.glob("pg_usage_accounting_v*.marker"):
+            marker.unlink()
 
     for source in sorted(
         traffic_source.iterdir()
@@ -2242,26 +2490,21 @@ def restore_filesystem(
     )
 
 
-    log(
-        "restoring webpanel.env"
-    )
-
-    restore_optional_file(
-        root
-        / "config"
-        / "webpanel.env",
-        Path(
-            "/etc/irangate/webpanel.env"
-        ),
-        remove_if_missing=False,
-    )
-
-    webpanel_env = Path(
-        "/etc/irangate/webpanel.env"
-    )
-
-    if webpanel_env.is_file():
-        webpanel_env.chmod(0o600)
+    # Exact-clone restore: the archived panel identity (IP/domain/host,
+    # listener and JWT settings) is the identity the operator asked to move
+    # to the new server. No replacement IP/domain is requested. A weak or
+    # missing archived JWT is still refused, and the pre-restore safety
+    # archive makes this reversible through rollback.
+    archived_env = root / "config" / "webpanel.env"
+    if archived_env.is_file():
+        validate_destination_panel_env(archived_env)
+        atomic_restore_file(archived_env, Path("/etc/irangate/webpanel.env"))
+        Path("/etc/irangate/webpanel.env").chmod(0o600)
+        log("restored exact archived webpanel.env identity")
+    else:
+        validate_destination_panel_env()
+        Path("/etc/irangate/webpanel.env").chmod(0o600)
+        log("legacy archive has no webpanel.env; preserved destination env")
 
 
     log(
@@ -2276,6 +2519,8 @@ def restore_filesystem(
         ),
     )
 
+    restore_final_accounting_spool(root)
+    restore_ikev2_final_accounting_spool(root)
     normalize_restored_openvpn_runtime()
 
 
@@ -2380,9 +2625,10 @@ def normalize_restored_openvpn_runtime() -> None:
             "script-security 2"
         )
 
-    normalized.append(
-        current_directive
-    )
+    # A tracked connect command wraps the quota/ACL guard; do not append a
+    # second client-connect directive or silently remove final accounting.
+    if not any(line.strip().startswith('client-connect "/usr/local/bin/irangate-openvpn-accounting-hook.py connect ') for line in normalized):
+        normalized.append(current_directive)
 
     config.write_text(
         "\n".join(normalized)
@@ -2609,18 +2855,173 @@ def rebuild_restored_web_access() -> None:
         )
 
 
+def validate_final_accounting_archive(root):
+    import irangate_local_snapshot as journal
+    source=root/"config/openvpn-final-accounting"
+    conf=root/"openvpn/server.conf"
+    tracked=conf.is_file() and "irangate-openvpn-accounting-hook.py" in conf.read_text()
+    if not source.is_dir():
+        if tracked:
+            fail("OpenVPN final accounting backup lacks journal configuration")
+        return
+    for entry in source.rglob("*"):
+        if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+            fail("Invalid OpenVPN journal archive entry")
+    for name in ("enabled","listener-map.json"):
+        if not (source/name).is_file():
+            fail("OpenVPN journal configuration incomplete")
+    if not (source/"starts").is_dir() or not (source/"finals").is_dir():
+        fail("OpenVPN journal directories missing")
+    for path in (source/"starts").iterdir():
+        if path.name=="unmatched-overflow.state" or re.fullmatch(r"unmatched-[0-9a-f]{32}\.event",path.name):
+            if not path.is_file() or path.stat().st_size>65536:
+                fail("Invalid OpenVPN quarantine evidence")
+            try:
+                evidence=json.loads(path.read_text())
+                if not isinstance(evidence,dict):
+                    raise ValueError("not an object")
+                if path.name.endswith(".event"):
+                    if not isinstance(evidence.get("received_ns"),int) or not isinstance(evidence.get("reason"),str):
+                        raise ValueError("invalid event")
+                elif not isinstance(evidence.get("count"),int) or evidence["count"]<0:
+                    raise ValueError("invalid legacy overflow")
+            except (ValueError,OSError):
+                fail("Invalid OpenVPN quarantine evidence")
+    prior=journal.FINAL_SPOOL
+    try:
+        journal.FINAL_SPOOL=source
+        events=journal.final_events(limit=1000000)
+        if len(events)!=len(list((source/"finals").glob("*.json"))):
+            fail("OpenVPN journal validation failed")
+    finally:
+        journal.FINAL_SPOOL=prior
+
+
+def restore_final_accounting_spool(root):
+    import grp,pwd
+    source=root/"config/openvpn-final-accounting"
+    target=Path("/var/lib/surena-openvpn-accounting")
+    if not source.is_dir():
+        # The safety archive retains the previous journal; never let the
+        # destination's post-backup events contaminate the restored database.
+        remove_path(target)
+        return
+    if not Path("/usr/local/bin/irangate-openvpn-accounting-hook.py").is_file():
+        fail("Install the current OpenVPN accounting runtime before restore")
+    atomic_restore_tree(source,target)
+    uid=pwd.getpwnam("nobody").pw_uid
+    gid=grp.getgrnam("nogroup").gr_gid
+    os.chown(target,0,gid);target.chmod(0o750)
+    for name in ("starts","finals"):
+        directory=target/name
+        os.chown(directory,0,gid);directory.chmod(0o770)
+        for path in directory.iterdir():
+            if path.is_file():
+                os.chown(path,uid,gid);path.chmod(0o600)
+    for name in ("enabled","listener-map.json"):
+        path=target/name
+        os.chown(path,0,0);path.chmod(0o600)
+    (target/"done").mkdir(mode=0o711,exist_ok=True)
+    (target/"done").chmod(0o711)
+
+
+def validate_ikev2_final_accounting_archive(root, manifest):
+    source = root / "config/ikev2-final-accounting"
+    declared = "ikev2-final-accounting" in manifest.get("components", [])
+    if source.is_symlink() or declared != source.is_dir():
+        fail("Invalid IKEv2 final accounting archive directory")
+    if not declared:
+        return
+    for path in source.iterdir():
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size > 8192
+                or not re.fullmatch(r"[a-f0-9]{64}\.json", path.name)
+                or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem):
+            fail("Invalid IKEv2 final accounting archive entry")
+
+
+def restore_ikev2_final_accounting_spool(root, runtime=Path("/opt/irangate/ikev2")):
+    source = root / "config/ikev2-final-accounting"
+    target = runtime / "finals"
+    if not source.is_dir() and not target.exists():
+        return
+    runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (runtime / "stats_state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if source.is_dir():
+            atomic_restore_tree(source, target)
+            target.chmod(0o700)
+            for entry in target.iterdir():
+                entry.chmod(0o600)
+        else:
+            remove_path(target)
+        # A destination daemon can recycle numeric IKE IDs after restore.
+        # Pending events carry their own epoch, start time and watermarks.
+        (runtime / "stats_state.json").unlink(missing_ok=True)
+
+
+def restore_wireguard_routing_data(root):
+    # Routing configuration belongs to the restored listener identities.
+    # Never replace installed executable code with older backup binaries.
+    source = root/"extras/runtime/opt/irangate/routing"
+    destination = Path("/opt/irangate/routing")
+    if source.is_dir():
+        atomic_restore_tree(source,destination)
+    elif (root/"config/wireguard-master.json").is_file() and destination.is_dir():
+        # A legacy archive without routing data cannot safely inherit the
+        # destination's arbitrary outbound bindings.
+        existing = destination/"rules.json"
+        if existing.is_file() and json.loads(existing.read_text()).get("rules"):
+            fail("WireGuard archive has no routing data; destination has existing rules")
+
+
+def activate_restored_wireguard(root, start=True, state_path=Path("/etc/irangate/wireguard-master.json"), rules_file=Path("/opt/irangate/routing/rules.json")):
+    unit="irangate-wireguard.service"
+    if not state_path.is_file():
+        subprocess.run(["systemctl","disable","--now",unit],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return {"wireguard_present":False,"wireguard_running":False}
+    if not start:
+        return {"wireguard_present":True,"wireguard_running":False}
+    state=json.loads(state_path.read_text())
+    rules=json.loads(rules_file.read_text()).get("rules",[]) if rules_file.is_file() else []
+    bound=any(str(rule.get("inboundTag","")).startswith("wireguard-") and rule.get("enabled",True) for rule in rules)
+    if bound and (not Path("/usr/local/bin/irangate-routing").is_file() or not shutil.which("sing-box")):
+        fail("Restored WireGuard outbound needs the installed routing runtime")
+    subprocess.run(["systemctl","start",unit],check=True)
+    status=json.loads(subprocess.run(["/usr/local/sbin/irangate-wireguard","status"],check=True,capture_output=True,text=True).stdout)
+    if not status.get("running"):
+        fail("Restored WireGuard master did not start")
+    running={x.get("id"):x for x in status.get("locations",[])}
+    for ident,loc in state.get("locations",{}).items():
+        if loc.get("enabled",True) and not loc.get("retired",False) and not running.get(ident,{}).get("running"):
+            fail("Restored WireGuard location did not start: "+ident)
+    if bound:
+        # Generate against restored rules/keys before admitting any peer.
+        subprocess.run(["/usr/local/bin/irangate-routing","generate-engine","--write","--check"],check=True,stdout=sys.stderr)
+        subprocess.run(["/usr/local/bin/irangate-routing","apply-routing"],check=True,stdout=sys.stderr)
+    subprocess.run(["systemctl","enable",unit],check=True,stdout=sys.stderr)
+    return {"wireguard_present":True,"wireguard_running":True,"wireguard_locations":len(running)}
+
+
 def restore_from_archive_root(
     root: Path,
     node_connection_overrides: list[dict] | None = None,
+    *,
+    activate_hourly_audit: bool = True,
 ) -> dict:
 
     restore_postgres(
         root
     )
+    # Pipeline is quiesced and the encrypted safety backup is validated.
+    # On rollback restore the original schema exactly, not a new migration.
+    if activate_hourly_audit:
+        migrate_restored_hourly_audit()
 
     restore_filesystem(
         root
     )
+    extras_restored = restore_runtime_extras(root)
+    restore_wireguard_routing_data(root)
 
     port_location_result = (
         reconcile_restored_openvpn_port_locations()
@@ -2640,17 +3041,44 @@ def restore_from_archive_root(
     rebuild_restored_web_access()
 
     result = post_restore_check()
+    result["extras_restored"] = extras_restored
     result.update(connection_result)
     result.update(port_location_result)
+    # A legacy archive lacks the proof required for V7. Preserve its
+    # accounting baseline and make the required maintenance visible.
+    result["openvpn_final_accounting_restored"] = (Path("/var/lib/surena-openvpn-accounting")/"enabled").is_file()
+    if not result["openvpn_final_accounting_restored"]:
+        result["openvpn_final_accounting_warning"] = "maintenance-activation-required"
+        log("OPENVPN_V7_MAINTENANCE_REQUIRED: legacy archive; reconcile accounting and activate in an idle maintenance window")
 
     return result
+
+
+def schedule_panel_restart() -> bool:
+    """Restart the panel shortly after restore so schedules/settings reload."""
+    if os.environ.get("SURENA_BACKUP_NO_PANEL_RESTART") == "1":
+        return False
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        return False
+    try:
+        subprocess.run(
+            ["systemd-run", "--on-active=5s", "--unit=irangate-panel-restore-restart",
+             "systemctl", "restart", "irangate-webpanel.service"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def perform_restore(
     archive_path: Path,
 ) -> dict:
 
+    from irangate_uuid_maintenance import require_legacy_restore_safe
+    require_legacy_restore_safe()
     safety_archive: Path | None = None
+    validate_destination_panel_env()
 
     current_node_targets = load_node_records(
         Path(
@@ -2662,6 +3090,8 @@ def perform_restore(
     rollback_success = False
     mutation_started = False
 
+    wg_unit = "irangate-wireguard.service"
+    wg_active = is_active(wg_unit)
     active_timers = [
         unit
         for unit in PIPELINE_TIMERS
@@ -2671,6 +3101,8 @@ def perform_restore(
     active_openvpn = (
         active_openvpn_services()
     )
+    ikev2_units = [unit for unit in ("strongswan.service", "strongswan-starter.service",
+                                   "irangate-ikev2-final-accounting.service") if is_active(unit)]
 
     with tempfile.TemporaryDirectory(
         prefix="irangate-import-v2-"
@@ -2685,6 +3117,17 @@ def perform_restore(
             import_root,
         )
 
+        if os.path.lexists(import_root/"config/node-uuid-lab"):
+            fail("UUID checkpoint archive requires journal-aware restore; no data changed")
+        if (import_root / "config/wireguard-master.json").is_file():
+            if not Path("/usr/local/sbin/irangate-wireguard").is_file() or not shutil.which("wg"):
+                fail("Install the WireGuard-capable Master runtime before restoring this archive")
+            if "irangate-pg-usage-tick.timer" not in active_timers:
+                fail("Accounting timer must be active before WireGuard restore")
+        if (import_root/"config/openvpn-final-accounting").is_dir() and not Path("/usr/local/bin/irangate-openvpn-accounting-hook.py").is_file():
+            fail("Install the current OpenVPN accounting hook before restore")
+        if (import_root/"config/ikev2-final-accounting").is_dir() and not Path("/etc/systemd/system/irangate-ikev2-final-accounting.service").is_file():
+            fail("Install the current IKEv2 final accounting service before restore")
         safety_archive = (
             create_safety_backup()
         )
@@ -2698,17 +3141,23 @@ def perform_restore(
             )
 
             try:
-                extract_and_validate(
-                    safety_archive,
-                    rollback_root,
-                )
+                # Keep the safety backup encrypted on disk. Decrypt only into
+                # the private rollback workspace, then remove the raw copy.
+                safety_env = os.environ.copy()
+                safety_env.pop("SURENA_BACKUP_PASSWORD_FILE", None)
+                with tempfile.TemporaryDirectory(prefix="surena-safety-plaintext-") as raw_dir:
+                    raw_safety = Path(raw_dir) / "safety.tar.gz"
+                    subprocess.run(["/usr/local/bin/irangate-webpanel",
+                                    "--decrypt-backup-to", str(safety_archive),
+                                    str(raw_safety)], env=safety_env, check=True,
+                                   stdout=subprocess.DEVNULL)
+                    extract_and_validate(raw_safety, rollback_root)
             except Exception as safety_validation_error:
-                log(
-                    "warning: pre-restore safety backup validation skipped: "
-                    + str(safety_validation_error)
-                )
+                fail("Pre-restore safety backup invalid; no restore attempted: "+str(safety_validation_error))
 
             try:
+                if wg_active:
+                    subprocess.run(["systemctl", "stop", wg_unit], check=True)
                 log(
                     "stopping synchronization pipeline"
                 )
@@ -2728,6 +3177,7 @@ def perform_restore(
                 stop_units(
                     active_openvpn
                 )
+                stop_units(list(reversed(ikev2_units)))
 
                 mutation_started = True
 
@@ -2736,6 +3186,7 @@ def perform_restore(
                     current_node_targets,
                 )
 
+                restored.update(activate_restored_wireguard(import_root))
                 log(
                     "master restore completed successfully"
                 )
@@ -2744,11 +3195,21 @@ def perform_restore(
                     import_root
                 )
 
+                pending_nodes = node_restore.get("pending") or []
+                incomplete_nodes = node_restore_incomplete(node_restore)
                 result = dict(validation)
 
                 result.update(
                     {
-                        "restore_success": True,
+                        "restore_success": not incomplete_nodes,
+                        "partial_success": bool(incomplete_nodes),
+                        "requires_node_retry": bool(incomplete_nodes),
+                        "incomplete_nodes": incomplete_nodes,
+                        "exact_clone": not incomplete_nodes,
+                        "warning": (
+                            "Shut down the old server before using this clone "
+                            "to avoid duplicate panel/node/Telegram identity."
+                        ),
                         "rollback_performed": False,
                         "safety_backup": str(
                             safety_archive
@@ -2780,9 +3241,12 @@ def perform_restore(
                     )
 
                     try:
+                        if is_active(wg_unit):
+                            subprocess.run(["systemctl","stop",wg_unit],check=True)
                         restore_from_archive_root(
-                            rollback_root
+                            rollback_root, activate_hourly_audit=False
                         )
+                        activate_restored_wireguard(rollback_root,start=wg_active)
 
                         rollback_success = True
 
@@ -2817,6 +3281,7 @@ def perform_restore(
                 start_units(
                     active_openvpn
                 )
+                start_units(ikev2_units)
 
                 log(
                     "starting previously-active pipeline timers"
@@ -2825,6 +3290,10 @@ def perform_restore(
                 start_units(
                     active_timers
                 )
+                if mutation_started:
+                    schedule_panel_restart()
+                if not mutation_started and wg_active:
+                    subprocess.run(["systemctl","start",wg_unit],check=True)
 
 
 def validate_only(

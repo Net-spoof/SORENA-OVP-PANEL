@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,7 +15,7 @@ import (
 
 const (
 	backupV2Root      = "/opt/irangate/backups/v2"
-	backupV2MaxUpload = int64(512 << 20)
+	backupV2MaxUpload = int64(4 << 30) // streamed to a private workspace; Telegram parts reassemble to the same archive
 )
 
 var backupV2ArchivePathRE = regexp.MustCompile(`/[^\s]+irangate-backup-v2-[^\s]+\.tar\.gz`)
@@ -69,31 +68,21 @@ func exportBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 
 	backupPath, err := func() (string, error) {
 		defer backupExecutionMu.Unlock()
-		archive, exportErr := runBackupV2Export()
-		if exportErr != nil {
-			return "", exportErr
+		pass, err := readBackupPassphrase()
+		if err != nil {
+			return "", fmt.Errorf("backup encryption passphrase must be configured: %w", err)
 		}
-		// Never offer a broken archive as a successful browser download.
-		if validateErr := validateBackupV2(archive); validateErr != nil {
-			return "", fmt.Errorf("Backup v2 validation failed: %w", validateErr)
-		}
-		return archive, nil
+		return createProtectedBackup("", pass)
 	}()
-
 	if err != nil {
-		sendError(
-			w,
-			"Backup v2 export failed: "+err.Error(),
-			http.StatusInternalServerError,
-		)
+		sendError(w, "Backup v2 export failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
 	filename := filepath.Base(backupPath)
 
 	w.Header().Set(
 		"Content-Type",
-		"application/gzip",
+		"application/octet-stream",
 	)
 
 	w.Header().Set(
@@ -116,6 +105,28 @@ func exportBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	)
 }
 
+// backupPassphraseHandler reveals the backup encryption passphrase to the
+// root admin only, so it can be saved separately from the archive. The
+// passphrase is deliberately NOT inside the archive (that would make every
+// archive self-decrypting). Route registration (api.go, outside backup
+// files): api.HandleFunc("/backup/passphrase", backupPassphraseHandler).Methods("POST")
+func backupPassphraseHandler(w http.ResponseWriter, r *http.Request) {
+	if !delegatedRootOnly(w, r) {
+		return
+	}
+	pass, err := readBackupPassphrase()
+	if err != nil {
+		sendError(w, "Backup encryption passphrase is not configured: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	sendSuccess(w, "Save this passphrase separately from every backup archive; without it encrypted backups cannot be restored", map[string]interface{}{
+		"passphrase":      pass,
+		"passphrase_file": backupPassphrasePath,
+		"warning":         "Anyone with this passphrase and a backup archive can decrypt the full panel clone. Store it offline, never inside the archive or the same Telegram chat.",
+	})
+}
+
 func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(
 		w,
@@ -123,119 +134,41 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		backupV2MaxUpload,
 	)
 
-	if err := r.ParseMultipartForm(backupV2MaxUpload); err != nil {
-		sendError(
-			w,
-			"Backup upload is invalid or too large",
-			http.StatusBadRequest,
-		)
-
-		return
-	}
-
-	file, handler, err := r.FormFile("backup")
-
+	// Stream multipart into a locked private workspace instead of allowing
+	// net/http to spill plaintext to anonymous files in /tmp.
+	work, err := newBackupWorkspace(backupV2Root, ".import-work-")
 	if err != nil {
-		sendError(
-			w,
-			"Failed to read backup upload",
-			http.StatusBadRequest,
-		)
-
+		sendError(w, "Failed to create import workspace", http.StatusInternalServerError)
 		return
 	}
-
-	defer file.Close()
-
-	name := strings.ToLower(
-		handler.Filename,
-	)
-
-	if !strings.HasSuffix(name, ".tar.gz") &&
-		!strings.HasSuffix(name, ".tgz") &&
-		!strings.HasSuffix(name, ".gz") {
-
-		sendError(
-			w,
-			"Backup v2 file must use .tar.gz, .tgz, or .gz",
-			http.StatusBadRequest,
-		)
-
-		return
-	}
-
-	importDir := filepath.Join(
-		backupV2Root,
-		"imports",
-	)
-
-	if err := os.MkdirAll(importDir, 0700); err != nil {
-		sendError(
-			w,
-			"Failed to create import directory",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	tempFile, err := os.CreateTemp(
-		importDir,
-		"upload-*.tar.gz",
-	)
-
-	if err != nil {
-		sendError(
-			w,
-			"Failed to create temporary import file",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	tempPath := tempFile.Name()
 	removeTempOnReturn := true
 	defer func() {
 		if removeTempOnReturn {
-			_ = os.Remove(tempPath)
+			_ = work.cleanup()
 		}
 	}()
-
-	if err := tempFile.Chmod(0600); err != nil {
-		_ = tempFile.Close()
-
-		sendError(
-			w,
-			"Failed to secure temporary import file",
-			http.StatusInternalServerError,
-		)
-
+	tempPath := filepath.Join(work.dir, "upload.tar.gz")
+	name, fields, err := receiveBackupMultipart(r, tempPath)
+	if err != nil {
+		sendError(w, "Backup upload is invalid or too large", http.StatusBadRequest)
 		return
 	}
-
-	if _, err := io.Copy(tempFile, file); err != nil {
-		_ = tempFile.Close()
-
-		sendError(
-			w,
-			"Failed to save uploaded backup",
-			http.StatusInternalServerError,
-		)
-
+	encrypted := strings.HasSuffix(strings.ToLower(name), ".tar.gz.enc")
+	if !encrypted && fields["allow_legacy_raw"] != "1" {
+		sendError(w, "Explicit administrator consent required for unencrypted legacy backup", http.StatusBadRequest)
 		return
 	}
-
-	if err := tempFile.Close(); err != nil {
-		sendError(
-			w,
-			"Failed to finalize uploaded backup",
-			http.StatusInternalServerError,
-		)
-
+	name = strings.ToLower(name)
+	if !encrypted && !strings.HasSuffix(name, ".tar.gz") && !strings.HasSuffix(name, ".tgz") && !strings.HasSuffix(name, ".gz") {
+		sendError(w, "Backup v2 file must use .tar.gz, .tgz, .gz or .tar.gz.enc", http.StatusBadRequest)
 		return
 	}
-
+	if encrypted {
+		if err := decryptBackupUpload(tempPath, fields["backup_password"]); err != nil {
+			sendError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	mode := "--restore"
 	if r.URL.Query().Get("validate_only") == "1" {
 		mode = "--validate-only"
@@ -264,7 +197,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 			backupExecutionMu.Unlock()
 			sendError(
 				w,
-				"Failed to start tracked backup restore: " + jobErr.Error(),
+				"Failed to start tracked backup restore: "+jobErr.Error(),
 				http.StatusInternalServerError,
 			)
 			return
@@ -272,7 +205,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		// Ownership of the exclusive lock and uploaded archive passes to
 		// the worker, which persists completion/failure for later polling.
 		removeTempOnReturn = false
-		go runBackupImportAsync(job, tempPath)
+		go runBackupImportAsync(job, tempPath, work, fields["backup_password"])
 		sendSuccess(
 			w,
 			"Backup restore started in background",
@@ -289,6 +222,8 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		mode,
 		tempPath,
 	)
+	cmd.ExtraFiles = []*os.File{work.lock}
+	cmd.Env = append(os.Environ(), "TMPDIR="+work.dir)
 
 	var stderr bytes.Buffer
 
@@ -339,13 +274,26 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if mode == "--restore" && encrypted && fields["backup_password"] != "" {
+		// Master state was restored (possibly partial on nodes): keep
+		// passphrase continuity for future backups.
+		if err := installBackupPassphrase(fields["backup_password"]); err != nil {
+			result["passphrase_installed"] = false
+			result["passphrase_warning"] = "Restore completed but installing the supplied backup passphrase failed: " + err.Error()
+		} else {
+			result["passphrase_installed"] = true
+		}
+	}
+
 	sendSuccess(
 		w,
 		func() string {
 			if mode == "--validate-only" {
 				return "Backup v2 validation successful"
 			}
-
+			if partial, _ := result["partial_success"].(bool); partial {
+				return "Backup v2 restore is PARTIAL; inspect incomplete_nodes and retry node restore"
+			}
 			return "Backup v2 restored successfully"
 		}(),
 		result,

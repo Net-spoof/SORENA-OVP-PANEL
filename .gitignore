@@ -97,3 +97,15 @@ backup_schedule_telegram_auto_*.gz
 webpanel/frontend/routing-v*.html
 webpanel/frontend/settings-*.html
 offline-bundles/
+
+# Instance data, exported profiles and local web panel binaries
+/server_config.json
+/webpanel/server.json
+/clients/*.ovpn
+/database/backups/
+/webpanel/logo/*.zip
+/webpanel/backend/irangate-webpanel
+/webpanel/backend/webpanel
+/webpanel/backend/webpanel-new
+/webpanel/backend/webpanel-test
+/webpanel/admin.json

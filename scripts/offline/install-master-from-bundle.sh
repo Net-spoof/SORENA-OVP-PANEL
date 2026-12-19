@@ -11,18 +11,34 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 die() { echo "[SURENA Offline][ERROR] $*" >&2; exit 1; }
 info() { echo "[SURENA Offline] $*"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"; }
-MODE="${2:-}"
-case "$MODE" in
-    ""|--resume|--node) ;;
-    *) die "Unknown option: $MODE (supported: --resume or --node)" ;;
-esac
+shift
+MODE=""
+READINESS_REVISION=""
+while (( $# )); do
+    case "$1" in
+        --resume|--node)
+            [[ -z "$MODE" ]] || die "Choose either --resume or --node"
+            MODE="$1"
+            ;;
+        --readiness)
+            [[ -z "$READINESS_REVISION" && "${2:-}" =~ ^[a-f0-9]{40}$ ]] ||
+                die "Specify one full commit after --readiness"
+            READINESS_REVISION="$2"
+            shift
+            ;;
+        *) die "Unknown option: $1 (supported: --resume, --node, --readiness COMMIT_SHA)" ;;
+    esac
+    shift
+done
 STATE_DIR="/var/lib/irangate-offline"
 STATE_FILE="$STATE_DIR/install.env"
+READINESS_RECORD="$STATE_DIR/readiness-revision"
 CREDENTIALS="/root/irangate-offline-initial-credentials.txt"
 if [[ "$MODE" == "--resume" && ! -s "$STATE_FILE" ]]; then
     die "No resumable offline install on this server"
 fi
 [[ "$EUID" == 0 ]] || die "Run as root: sudo bash SURENA-offline-ubuntu<version>-amd64.run"
+[[ ! -e /etc/surena-node-uuid-persistent-lab.json && ! -L /etc/surena-node-uuid-persistent-lab.json ]] || die "Active UUID accounting requires the safe code upgrader, not offline reinstall"
 [[ -f "$ROOT/install.sh" ]] || die "Project source is missing"
 [[ -s "$ROOT/offline-assets/irangate-webpanel" ]] || die "Bundled webpanel binary is missing"
 [[ -s "$ROOT/offline-assets/irangate-cli" ]] || die "Bundled SURENA CLI binary is missing"
@@ -68,6 +84,28 @@ else
     die "Payload SHA256SUMS missing"
 fi
 
+if [[ -n "$READINESS_REVISION" || ( "$MODE" != "--node" && ( -e "$READINESS_RECORD" || -L "$READINESS_RECORD" ) ) ]]; then
+    source "$ROOT/scripts/fresh-install-release.sh"
+    if [[ "$MODE" == "--resume" && -z "$READINESS_REVISION" ]]; then
+        [[ -f "$READINESS_RECORD" && ! -L "$READINESS_RECORD" ]] || die "Readiness resume record invalid"
+        READINESS_REVISION="$(cat "$READINESS_RECORD")"
+    fi
+    verify_readiness_bundle_source "$ROOT" "$READINESS_REVISION" || die "Readiness payload verification failed"
+    if [[ "$MODE" == "--resume" ]]; then
+        check_install_record "$READINESS_RECORD" "$READINESS_REVISION" || die "Resume requires the original pinned payload"
+        [[ ! -e "$STATE_DIR/complete" ]] || die "Readiness installation already completed"
+        if [[ -e /opt/surena-releases/CURRENT || -L /opt/surena-releases/CURRENT ]]; then
+            check_install_record /opt/surena-releases/CURRENT "$READINESS_REVISION" ||
+                die "An unrelated Master release has already been installed"
+        fi
+    elif [[ "$MODE" != "--node" ]]; then
+        check_fresh_install_paths /opt/surena-releases/CURRENT /opt/surena-releases/MENU_CHANNEL ||
+            die "Use the existing-server upgrade"
+        install -d -m 0700 "$STATE_DIR"
+        write_install_record "$READINESS_RECORD" "$READINESS_REVISION" || die "Cannot save the pinned install revision"
+    fi
+fi
+
 info "Installing local Ubuntu packages: no external repository access"
 APTROOT="$(mktemp -d /tmp/irangate-offline-apt.XXXXXX)"
 trap 'rm -rf "$APTROOT"' EXIT
@@ -88,7 +126,11 @@ apt-get "${APT_OPTS[@]}" update
 if [[ "$MODE" == "--node" ]]; then
     info "Installing only node dependencies from the verified local bundle"
     apt-get "${APT_OPTS[@]}" install -y --no-install-recommends openvpn easy-rsa curl jq python3 python3-pip iptables netcat-openbsd openssl util-linux iproute2 iputils-ping procps ca-certificates
-    bash "$ROOT/node/install-node.sh" --offline
+    node_args=()
+    if [[ -n "$READINESS_REVISION" ]]; then
+        node_args+=(--readiness "$READINESS_REVISION")
+    fi
+    bash "$ROOT/node/install-node.sh" --offline "${node_args[@]}"
     exit 0
 fi
 mapfile -t REQUIRED < <(grep -vE '^($|#)' "$ROOT/offline-assets/apt-required.txt")
@@ -225,6 +267,8 @@ PY_IP
     SUBSCRIPTION_PORT="$(select_port 'Subscription' tcp "${IRANGATE_SUBSCRIPTION_PORT:-2098}" \
         '2098 2099 2100 12098 22098' "$PORT" "$WEBPANEL_PORT")"
 
+    WG_HOST="$(prompt_value 'WireGuard IP / Domain' "${IRANGATE_WG_HOST:-$SERVER_IP}")"
+    WG_PORT="$(select_port 'WireGuard' udp "${IRANGATE_WG_PORT:-51820}" '51820 51821 51822 51823' "$PORT")"
     ADMIN_USER="$(prompt_value 'Panel admin username' "${IRANGATE_ADMIN_USER:-admin}")"
     ADMIN_PASS="${IRANGATE_ADMIN_PASS:-}"
     if [[ -z "$ADMIN_PASS" ]]; then ADMIN_PASS="$(openssl rand -hex 18)"; fi
@@ -233,12 +277,20 @@ PY_IP
 
     DNS=2
     CLIENT_NAME=client
-    PANEL_DOMAIN=""
-    SUBSCRIPTION_PUBLIC_HOST="$SERVER_IP"
+    PANEL_DOMAIN="${IRANGATE_PANEL_DOMAIN:-}"
+    SUBSCRIPTION_PUBLIC_HOST=127.0.0.1
     SUBSCRIPTION_SCHEME=http
+    if [[ -n "$PANEL_DOMAIN" ]]; then
+        [[ "$PANEL_DOMAIN" =~ ^[a-z0-9.-]+$ && "$PANEL_DOMAIN" == *.* && "$PANEL_DOMAIN" != .* && "$PANEL_DOMAIN" != *. ]] || die "Invalid TLS domain"
+        [[ -s "/etc/letsencrypt/live/$PANEL_DOMAIN/fullchain.pem" && -s "/etc/letsencrypt/live/$PANEL_DOMAIN/privkey.pem" ]] || die "Offline HTTPS requires a preinstalled trusted certificate; omit domain for local-only SSH access"
+        openssl x509 -in "/etc/letsencrypt/live/$PANEL_DOMAIN/fullchain.pem" -checkhost "$PANEL_DOMAIN" -checkend 86400 -noout >/dev/null || die "Offline certificate invalid or expiring"
+        SUBSCRIPTION_PUBLIC_HOST="$PANEL_DOMAIN"
+        SUBSCRIPTION_SCHEME=https
+    fi
     WEB_PATH=""
 
     info "Setup preview: IP=$SERVER_IP VPN=$PORT/$PROTOCOL Panel=$WEBPANEL_PORT/tcp Subscription=$SUBSCRIPTION_PORT/tcp"
+    info "WireGuard endpoint: $WG_HOST:$WG_PORT/udp"
     info "IKEv2 will use 500/udp and 4500/udp; legacy strongSwan backend will be replaced by charon-systemd"
     if [[ -t 0 && -r /dev/tty ]]; then
         answer="$(prompt_value 'Proceed with the complete offline installation? (yes/no)' 'yes')"
@@ -250,15 +302,15 @@ PY_IP
     # %q escapes every user-provided value; the saved file is root-readable only.
     {
         for key in SERVER_IP PORT PROTOCOL WEBPANEL_PORT SUBSCRIPTION_PORT \
-                   ADMIN_USER ADMIN_PASS DNS CLIENT_NAME PANEL_DOMAIN \
+                   WG_HOST WG_PORT ADMIN_USER ADMIN_PASS DNS CLIENT_NAME PANEL_DOMAIN \
                    SUBSCRIPTION_PUBLIC_HOST SUBSCRIPTION_SCHEME WEB_PATH; do
             printf '%s=%q\n' "$key" "${!key}"
         done
     } > "$STATE_FILE"
     chmod 600 "$STATE_FILE"
 
-    printf 'Username: %s\nPassword: %s\nPanel: http://%s:%s/\n' \
-        "$ADMIN_USER" "$ADMIN_PASS" "$SERVER_IP" "$WEBPANEL_PORT" > "$CREDENTIALS"
+    printf 'Username: %s\nPassword: %s\nPanel (SSH tunnel): http://127.0.0.1:%s/\n' \
+        "$ADMIN_USER" "$ADMIN_PASS" "$WEBPANEL_PORT" > "$CREDENTIALS"
     chmod 600 "$CREDENTIALS"
     info "Generated admin credentials: $CREDENTIALS (root-only)"
 fi
@@ -317,8 +369,8 @@ install_webpanel() {
 WEBPANEL_PORT=$WEBPANEL_PORT
 SUBSCRIPTION_PORT=$SUBSCRIPTION_PORT
 SUBSCRIPTION_PUBLIC_HOST=$SUBSCRIPTION_PUBLIC_HOST
-SUBSCRIPTION_SCHEME=http
-PANEL_DOMAIN=
+SUBSCRIPTION_SCHEME=$SUBSCRIPTION_SCHEME
+PANEL_DOMAIN=$PANEL_DOMAIN
 WEBPANEL_BASEPATH=/
 WEBPANEL_STATIC_DIR=/opt/irangate/webpanel/frontend
 WEBPANEL_ADMIN_USER=$ADMIN_USER
@@ -326,6 +378,7 @@ WEBPANEL_ADMIN_EMAIL=admin@irangate.local
 JWT_SECRET=$secret
 ENV
     chmod 600 /etc/irangate/webpanel.env
+    ensure_backup_encryption_passphrase
     WEBPANEL_ADMIN_USER="$ADMIN_USER" WEBPANEL_ADMIN_PASS="$ADMIN_PASS" \
         IRANGATE_DATA_DIR=/opt/irangate \
         /usr/local/bin/irangate-webpanel --sync-admin-from-env
@@ -440,6 +493,7 @@ install_extras_stage() {
     info "Installing IKEv2, routing, sing-box and unified Backup V2 wrappers"
     bash "$SCRIPT_DIR/scripts/apply-panel-extras.sh" \
         --skip-build --no-packages --no-sing-box-download
+    bash "$SCRIPT_DIR/scripts/install-wireguard-master.sh" --no-packages --host "${WG_HOST:-$SERVER_IP}" --port "${WG_PORT:-51820}"
     # Routing service is intentionally inactive until the operator configures
     # a foreign outbound and explicitly applies nftables/routing.
     if systemctl is-active --quiet irangate-routing.service; then
@@ -449,7 +503,9 @@ install_extras_stage() {
 
 check_final_services() {
     wait_for_panel
-    for service in irangate-webpanel openvpn@server postgresql nginx strongswan; do
+    python3 -I "$SCRIPT_DIR/scripts/check-master-web-access.py" || die "Final web access safety check failed"
+    for service in irangate-webpanel openvpn@server postgresql nginx strongswan irangate-wireguard \
+                   irangate-ikev2-final-accounting.service; do
         systemctl is-active --quiet "$service" ||
             die "Required service not active: $service"
     done
@@ -501,10 +557,19 @@ run_stage extras install_extras_stage
 run_stage panel-manager install_panel_manager
 run_stage openvpn-runtime fix_openvpn_runtime
 run_stage verification check_final_services
+if [[ -n "$READINESS_REVISION" ]]; then
+    check_readiness_master_runtime "$WEBPANEL_PORT" || die "Readiness runtime verification failed"
+    register_readiness_master "$READINESS_REVISION" || die "Unable to register the installed Master release"
+    info "READINESS_MASTER_INSTALLED=$READINESS_REVISION"
+fi
 touch "$STATE_DIR/complete"
 info "OFFLINE MASTER INSTALL COMPLETE"
-printf 'Panel: http://%s:%s/\nSubscription: http://%s:%s/sub/\n' \
-    "$SERVER_IP" "$WEBPANEL_PORT" "$SERVER_IP" "$SUBSCRIPTION_PORT"
+if [[ -n "$PANEL_DOMAIN" ]]; then
+    printf 'Panel: https://%s/\nSubscription: https://%s:%s/sub/\n' "$PANEL_DOMAIN" "$PANEL_DOMAIN" "$SUBSCRIPTION_PORT"
+else
+    printf 'Panel (SSH tunnel): http://127.0.0.1:%s/\nSubscription (local only): http://127.0.0.1:%s/sub/\n' "$WEBPANEL_PORT" "$SUBSCRIPTION_PORT"
+    info "Public access requires a trusted HTTPS reverse proxy."
+fi
 info "Admin credentials: $CREDENTIALS (root only)"
 info "Routing remains disabled until an outbound is configured and applied."
 info "No Internet access was used on the destination server."
