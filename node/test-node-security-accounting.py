@@ -307,8 +307,10 @@ def main():
             else:
                 raise AssertionError("bad allowlist accepted: " + bad)
         conf = upgrade.accounting_server_conf(
-            "port 1194\nclient-connect /etc/openvpn/irangate-client-connect.sh\n")
+            "port 1194\nstatus /etc/openvpn/openvpn-status.log\n"
+            "client-connect /etc/openvpn/irangate-client-connect.sh\n")
         assert upgrade.accounting_is_active(conf)
+        assert conf.count("status /etc/openvpn/openvpn-status.log 10") == 1
         try:
             upgrade.accounting_server_conf("client-connect /opt/custom-hook.sh\n")
         except RuntimeError:

@@ -202,7 +202,7 @@ def accounting_server_conf(text):
             if value not in allowed:
                 raise RuntimeError("Existing custom OpenVPN hook requires manual integration")
             continue
-        if directive in ("status-version", "script-security"):
+        if directive in ("status", "status-version", "script-security"):
             continue
         kept.append(line)
     while kept and not kept[-1].strip():
@@ -210,6 +210,9 @@ def accounting_server_conf(text):
     kept.extend([
         "",
         "status-version 3",
+        # Legacy configs omit the interval (OpenVPN default 60s), which the
+        # Agent correctly rejects as stale after 30s. Match fresh installs.
+        "status /etc/openvpn/openvpn-status.log 10",
         "script-security 2",
         f'client-connect "{ACCOUNTING_HOOK} connect"',
         f'client-disconnect "{ACCOUNTING_HOOK} disconnect"',
