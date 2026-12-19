@@ -9,7 +9,7 @@ mkdir -p "$repo/scripts" "$repo/node" "$work/system"
 source "$ROOT/scripts/fresh-install-release.sh"
 sed "s|/opt/surena-releases|$work/system/releases|g" \
     "$ROOT/scripts/fresh-install-release.sh" > "$repo/scripts/fresh-install-release.sh"
-touch "$repo/node/easyrsa-compat.py"
+touch "$repo/node/easyrsa-compat.py" "$repo/node/accounting-hook.py"
 for extra in apply-panel-extras install-wireguard-master; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$repo/scripts/$extra.sh"
 done
@@ -41,7 +41,7 @@ printf '%s\n' "$SURENA_READINESS_BRANCH" > "$work/bundle/offline-assets/update-c
 printf '%s\n' "$revision" > "$work/bundle/offline-assets/source-commit"
 verify_readiness_bundle_source "$work/bundle" "$revision"
 reject verify_readiness_bundle_source "$work/bundle" 0000000000000000000000000000000000000000
-printf 'l2tp-dev\n' > "$work/bundle/offline-assets/update-channel"
+printf 'not-the-release-channel\n' > "$work/bundle/offline-assets/update-channel"
 reject verify_readiness_bundle_source "$work/bundle" "$revision"
 
 # Extract only the real role dispatch, and redirect its fresh-path checks
@@ -75,7 +75,9 @@ for function in check_root display_banner log_info log_error log_warn check_syst
                 configure_webpanel_access install_master_postgres_stack install_maintenance_guards install_panel_manager \
                 fix_openvpn_runtime test_services show_final_summary need_root install_packages write_pki_compat write_env \
                 setup_network install_vpn_direct_bypass write_client_tool write_client_connect_guard write_backup_helper \
-                write_restore_helper write_agent write_control_server write_systemd write_menu start_services; do
+                write_restore_helper write_agent write_control_server write_systemd write_menu start_services \
+                validate_port validate_master_allowlist validate_bind_host validate_tls_mode \
+                validate_node_token setup_accounting setup_tls_certificate; do
     eval "$function() { :; }"
 done
 log_info() { printf '%s\n' "$*"; }
