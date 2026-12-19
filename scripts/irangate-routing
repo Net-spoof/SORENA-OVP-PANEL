@@ -111,7 +111,7 @@ def parse_openvpn_conf() -> dict:
         "port": 443,
         "protocol": "udp",
         "interface": "tun0",
-        "subnet": "10.8.0.0/24",
+        "subnet": "10.8.0.0/16",
     }
 
     if not OPENVPN_CONF.exists():
@@ -144,10 +144,12 @@ def parse_openvpn_conf() -> dict:
             ip = parts[1]
             mask = parts[2]
 
-            if ip == "10.8.0.0" and mask == "255.255.255.0":
-                result["subnet"] = "10.8.0.0/24"
-            else:
-                result["subnet"] = f"{ip}/{mask}"
+            try:
+                result["subnet"] = str(
+                    ipaddress.ip_network(f"{ip}/{mask}", strict=False)
+                )
+            except ValueError:
+                result["subnet"] = "10.8.0.0/16"
 
     return result
 
@@ -1303,9 +1305,12 @@ def bind_rule(args) -> None:
             "subnet",
             "",
         )
-        or "10.8.0.0/24"
+        or "10.8.0.0/16"
     ).strip()
 
+    if subnet == "10.8.0.0/24":
+        # Legacy primary-listener rules predate the /16 capacity widening.
+        subnet = "10.8.0.0/16"
     if is_wg:
         subnet = wg_profile["subnet"]
     try:
@@ -1323,7 +1328,7 @@ def bind_rule(args) -> None:
             network,
             ipaddress.IPv4Network,
         )
-        or (not is_wg and network.prefixlen != 24)
+        or (not is_wg and network.prefixlen not in (16, 24))
     ):
         raise SystemExit(
             "Invalid IPv4 subnet for selected inbound"
@@ -1897,8 +1902,12 @@ def build_nft_plan() -> tuple[list[str], list[str]]:
 
         subnet = (
             inbound.get("subnet")
-            or "10.8.0.0/24"
+            or "10.8.0.0/16"
         )
+        if subnet == "10.8.0.0/24" and not is_wg:
+            # Stored pre-widening primary rule; render the /16 pool so
+            # clients beyond the old /24 keep the selected outbound.
+            subnet = "10.8.0.0/16"
 
         listen_port = int(
             inbound.get(
@@ -2279,8 +2288,8 @@ def service_status() -> None:
 # IRANGATE_SHARED_VPN_ROUTING_FIX_V1
 #
 # UDP 500/4500 and ESP/AH are IKEv2 control-plane traffic and must stay local.
-# Decrypted IKEv2 client traffic uses 10.10.0.0/24 and shares the primary
-# OpenVPN outbound route with 10.8.0.0/24.
+# Decrypted IKEv2 client traffic uses 10.10.0.0/16 and shares the primary
+# OpenVPN outbound route with 10.8.0.0/16.
 
 _original_build_nft_plan_shared_vpn = build_nft_plan
 
@@ -2362,7 +2371,7 @@ def build_nft_plan():
         if (
             location_id == "primary"
             or interface == "tun0"
-            or subnet == "10.8.0.0/24"
+            or subnet in ("10.8.0.0/24", "10.8.0.0/16")
         ):
             primary_tproxy_port = int(
                 inbound.get(
@@ -2415,7 +2424,7 @@ def build_nft_plan():
     nft_lines.extend([
         (
             f"add rule inet {table_name} prerouting "
-            "ip saddr 10.10.0.0/24 "
+            "ip saddr 10.10.0.0/16 "
             "meta l4proto tcp "
             f"tproxy ip to 127.0.0.1:"
             f"{primary_tproxy_port} "
@@ -2425,7 +2434,7 @@ def build_nft_plan():
         ),
         (
             f"add rule inet {table_name} prerouting "
-            "ip saddr 10.10.0.0/24 "
+            "ip saddr 10.10.0.0/16 "
             "meta l4proto udp "
             f"tproxy ip to 127.0.0.1:"
             f"{primary_tproxy_port} "
@@ -2640,7 +2649,7 @@ def main() -> None:
     p.add_argument("--location-id", default="primary")
     p.add_argument("--inbound-type", choices=["openvpn", "wireguard"], default="openvpn")
     p.add_argument("--interface", default="tun0")
-    p.add_argument("--subnet", default="10.8.0.0/24")
+    p.add_argument("--subnet", default="10.8.0.0/16")
     p.add_argument("--tproxy-port", type=int, default=12345)
     p.add_argument("--mode", choices=["single", "failover", "leastPing", "least_ping", "urltest", "random", "roundRobin", "round_robin", "leastLoad", "least_load", "selector"], default="leastPing")
     p.add_argument("--outbounds", required=True)

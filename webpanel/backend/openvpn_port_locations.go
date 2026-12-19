@@ -404,7 +404,7 @@ func validateOpenVPNPortLocation(
 
 	if subnetOverlaps(
 		location.Subnet,
-		"10.8.0.0/24",
+		"10.8.0.0/16",
 	) {
 		return fmt.Errorf(
 			"subnet overlaps main OpenVPN subnet",
@@ -413,7 +413,7 @@ func validateOpenVPNPortLocation(
 
 	if subnetOverlaps(
 		location.Subnet,
-		"10.10.0.0/24",
+		"10.10.0.0/16",
 	) {
 		return fmt.Errorf(
 			"subnet overlaps IKEv2 subnet",

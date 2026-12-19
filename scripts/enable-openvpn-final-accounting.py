@@ -28,10 +28,54 @@ def active_units():
     units=[line.split()[0] for line in listing.splitlines() if line.strip()]
     return sorted(x for x in units if re.fullmatch(r"openvpn@server(?:-[a-zA-Z0-9-]+)?\.service",x))
 
+def widen_main_listener(content):
+    """Widen the main 10.8.0.0 listener to /16 topology subnet in the same
+    restart that activates final accounting.  Port-location listeners keep
+    their /24 subnets; client configs/credentials are never touched.  This
+    mirrors scripts/normalize-master-capacity.py for masters whose V7
+    activation is still pending (already-enabled masters are widened by the
+    upgrader's normalization step instead)."""
+    lines=content.splitlines()
+    def fields(line):
+        stripped=line.strip()
+        return [] if not stripped or stripped.startswith(("#",";")) else stripped.split()
+    server=[i for i,line in enumerate(lines)
+            if len(fields(line))>=3 and fields(line)[0]=="server" and fields(line)[1]=="10.8.0.0"]
+    if not server:
+        return content
+    if len(server)>1:
+        raise RuntimeError("Duplicate server 10.8.0.0 directives; refusing to guess")
+    at=server[0]
+    if fields(lines[at])[2] not in ("255.255.255.0","255.255.0.0"):
+        return content
+    has_topology=any(fields(line)[:1]==["topology"] for line in lines)
+    has_max=any(fields(line)[:1]==["max-clients"] for line in lines)
+    out=[];seen_topology=False;seen_max=False
+    for i,line in enumerate(lines):
+        f=fields(line)
+        if f[:1]==["topology"]:
+            if seen_topology: continue
+            seen_topology=True;out.append("topology subnet")
+        elif f[:1]==["max-clients"]:
+            if seen_max: continue
+            seen_max=True
+            try: current=int(f[1])
+            except (IndexError,ValueError) as exc:
+                raise RuntimeError(f"Invalid max-clients directive: {line!r}") from exc
+            out.append(f"max-clients {max(current,8192)}")
+        elif i==at:
+            if not has_topology: out.append("topology subnet")
+            out.append("server 10.8.0.0 255.255.0.0")
+            if not has_max: out.append("max-clients 8192")
+        else:
+            out.append(line)
+    result="\n".join(out)
+    return result+"\n" if result else result
+
 def plan(conf):
     if not conf.is_file() or conf.is_symlink():
         raise RuntimeError(f"Unsupported configuration: {conf}")
-    content=conf.read_text()
+    content=widen_main_listener(conf.read_text())
     parsed=[]
     for line in content.splitlines():
         fields=shlex.split(line,comments=True) if line.strip() and not line.lstrip().startswith((";","#")) else []

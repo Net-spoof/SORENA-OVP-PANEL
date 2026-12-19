@@ -205,7 +205,9 @@ key $EASYRSA_DIR/server.key
 dh $EASYRSA_DIR/dh.pem
 crl-verify $EASYRSA_DIR/pki/crl.pem
 tls-crypt $EASYRSA_DIR/tc.key
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
 if [ -n "$DEFAULT_DNS1" ] && [ "$DEFAULT_DNS1" != "" ]; then

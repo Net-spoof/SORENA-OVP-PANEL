@@ -318,6 +318,32 @@ def main():
             "client-connect /etc/openvpn/irangate-client-connect.sh\n")
         assert upgrade.accounting_is_active(conf)
         assert conf.count("status /etc/openvpn/openvpn-status.log 10") == 1
+        # Capacity widening: /24 node pool -> /16 topology subnet, NAT /16,
+        # idempotent, custom networks untouched, ipp entries preserved.
+        legacy = ("port 1194\ntopology subnet\n"
+                  "server 10.88.0.0 255.255.255.0\n"
+                  "ifconfig-pool-persist /etc/openvpn/server/ipp.txt\n"
+                  "status /etc/openvpn/openvpn-status.log\n")
+        widened_conf = upgrade.accounting_server_conf(legacy)
+        assert "server 10.88.0.0 255.255.0.0" in widened_conf
+        assert "max-clients 4096" in widened_conf
+        assert widened_conf.count("topology subnet") == 1
+        assert upgrade.accounting_server_conf(widened_conf) == widened_conf
+        assert upgrade.capacity_is_widened(widened_conf)
+        assert not upgrade.capacity_is_widened(legacy)
+        assert upgrade.widen_node_server_conf(
+            "server 10.99.0.0 255.255.255.0\n") == "server 10.99.0.0 255.255.255.0\n"
+        assert upgrade.widen_nat_script('VPN_NET="10.88.0.0/24"\n') == 'VPN_NET="10.88.0.0/16"\n'
+        assert upgrade.sanitize_ipp(
+            "alice,10.88.0.2\nbob,10.88.0.1\ncarol,10.88.1.9\ndave,10.8.0.2\n"
+        ) == "alice,10.88.0.2\ncarol,10.88.1.9\n"
+        try:
+            upgrade.widen_node_server_conf(
+                "server 10.88.0.0 255.255.255.0\nserver 10.88.0.0 255.255.0.0\n")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("duplicate node server directive accepted")
         try:
             upgrade.accounting_server_conf("client-connect /opt/custom-hook.sh\n")
         except RuntimeError:

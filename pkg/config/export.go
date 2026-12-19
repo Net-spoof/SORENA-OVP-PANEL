@@ -81,7 +81,7 @@ func (m *Manager) ExportSettings(filename string) error {
 		Server: ServerConfig{
 			Port:     settings.ServerPort,
 			Protocol: settings.Protocol,
-			Subnet:   "10.8.0.0/24",
+			Subnet:   "10.8.0.0/16",
 			DNS:      settings.DNS,
 			Routes:   []string{},
 		},

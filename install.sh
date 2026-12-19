@@ -742,7 +742,9 @@ cert /etc/openvpn/easy-rsa/pki/issued/server.crt
 key /etc/openvpn/easy-rsa/pki/private/server.key
 dh /etc/openvpn/easy-rsa/pki/dh.pem
 tls-crypt /etc/openvpn/easy-rsa/pki/tc.key
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist /etc/openvpn/ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS $DNS1"
@@ -772,7 +774,9 @@ cert /etc/openvpn/easy-rsa/pki/issued/server.crt
 key /etc/openvpn/easy-rsa/pki/private/server.key
 dh /etc/openvpn/easy-rsa/pki/dh.pem
 tls-crypt /etc/openvpn/easy-rsa/pki/tc.key
-server 10.8.0.0 255.255.255.0
+topology subnet
+server 10.8.0.0 255.255.0.0
+max-clients 8192
 ifconfig-pool-persist /etc/openvpn/ipp.txt
 push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS $DNS1"
@@ -850,9 +854,9 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -o $NAT_INTERFACE -j MASQUERADE
+ExecStart=/usr/sbin/iptables -t nat -A POSTROUTING -s 10.8.0.0/16 ! -d 10.8.0.0/16 -o $NAT_INTERFACE -j MASQUERADE
 ExecStart=/usr/sbin/iptables -I INPUT -p $PROTOCOL --dport $PORT -j ACCEPT
-ExecStart=/usr/sbin/iptables -I FORWARD -s 10.8.0.0/24 -j ACCEPT
+ExecStart=/usr/sbin/iptables -I FORWARD -s 10.8.0.0/16 -j ACCEPT
 ExecStart=/usr/sbin/iptables -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
 RemainAfterExit=yes
 [Install]
@@ -1911,6 +1915,10 @@ MASTER_NODE_GUARD_EOF
 
     systemctl enable --now \
         irangate-pg-sync-clients.timer
+
+    # Script/unit files already installed by the deploy/master globs above.
+    systemctl enable --now \
+        irangate-audit-retention.timer
 
     log_info "PostgreSQL traffic stack installed successfully"
 }

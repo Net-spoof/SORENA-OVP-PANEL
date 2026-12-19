@@ -252,8 +252,18 @@ func TestSecurityHeadersAndBodyLimit(t *testing.T) {
 func TestCapacityReportIsHonest(t *testing.T) {
 	report := capacityReport()
 	ceilings, _ := report["concurrent_connection_ceilings"].(map[string]interface{})
-	if ceilings == nil || !strings.Contains(fmt.Sprintf("%v", ceilings["note"]), "NOT supported") {
+	if ceilings == nil || !strings.Contains(fmt.Sprintf("%v", ceilings["note"]), "NOT yet supported") {
 		t.Fatalf("capacity report must not claim 5000 concurrent: %v", report)
+	}
+	for key, want := range map[string]int{
+		"openvpn_master_main":         8192,
+		"openvpn_master_per_location": 63,
+		"openvpn_per_node":            4096,
+		"ikev2_master":                65521,
+	} {
+		if got, _ := ceilings[key].(int); got != want {
+			t.Fatalf("capacity ceiling %s = %v, want %d", key, ceilings[key], want)
+		}
 	}
 	unsupported, _ := report["unsupported_protocols"].([]map[string]interface{})
 	if len(unsupported) != 3 {

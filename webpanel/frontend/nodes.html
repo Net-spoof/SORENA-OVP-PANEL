@@ -46,7 +46,7 @@
                 <h1 class="text-3xl font-bold text-gray-800">Nodes / Locations</h1>
                 <div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="note">
                     <strong>Capacity:</strong> up to 5,000 <em>registered</em> clients — this is not 5,000 simultaneous connections.
-                    Default concurrent ceilings: OpenVPN Master ≈62 (per extra location ≈63), per Node ≈252, IKEv2 Master ≈241; WireGuard Master 5,000 peers is untested.
+                    Address ceilings after /16 widening: OpenVPN Master main 8,192 (max-clients; per extra location ≈63), per Node 4,096 (max-clients), IKEv2 Master pool ≈65,521 — but 5,000 simultaneous tunnels are not yet load-tested/supported (CPU/NAT/conntrack/accounting); WireGuard Master 5,000 peers is also untested.
                     <strong>Unsupported:</strong> WireGuard on Node, IKEv2 on Node and L2TP/IPsec are not supported and must not be enabled manually (no quota accounting/enforcement).
                     <span id="capacitySummary"></span>
                 </div>

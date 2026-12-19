@@ -248,6 +248,86 @@ with patch.object(v7.socket,"create_connection",side_effect=OSError("management 
         raise AssertionError("unavailable management socket accepted as idle")
 print("OPENVPN_V7_IDLE_DEFER_AND_IDEMPOTENCE_REGRESSION=PASS")
 
+# Capacity widening: /24 main pool -> /16 topology subnet + max-clients,
+# IKEv2 pool widened, port locations/custom networks untouched, idempotent,
+# net30 ipp entries preserved, apply backs up and restarts only changed
+# running services, and the upgrader wires check+apply in safe order.
+cap = load("normalize-master-capacity")
+legacy_conf = ("port 443\nserver 10.8.0.0 255.255.255.0 10.8.0.2 10.8.0.254\n"
+               "ifconfig-pool-persist /etc/openvpn/ipp.txt\n"
+               "status /etc/openvpn/openvpn-status.log 10\n")
+widened_conf = cap.widen_openvpn_conf(legacy_conf)
+assert "topology subnet\nserver 10.8.0.0 255.255.0.0\nmax-clients 8192\n" in widened_conf
+assert cap.widen_openvpn_conf(widened_conf) == widened_conf
+assert cap.widen_openvpn_conf("server 10.9.0.0 255.255.255.0\n") == "server 10.9.0.0 255.255.255.0\n"
+assert "max-clients 20000" in cap.widen_openvpn_conf(
+    "max-clients 20000\nserver 10.8.0.0 255.255.255.0\n")
+try:
+    cap.widen_openvpn_conf("server 10.8.0.0 255.255.255.0\nserver 10.8.0.0 255.255.0.0\n")
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("duplicate master server directive accepted")
+assert cap.sanitize_ipp(
+    "alice,10.8.0.6\nbob,10.8.0.1\ncarol,10.8.1.5\ndave,10.9.0.2\nerin,10.8.0.6\n"
+) == "alice,10.8.0.6\ncarol,10.8.1.5\n"
+assert cap.widen_swanctl_pool("        addrs = 10.10.0.10-10.10.0.250\n") == \
+    "        addrs = 10.10.0.10-10.10.255.250\n"
+assert cap.widen_ike_firewall('POOL_CIDR="10.10.0.0/24"\n') == 'POOL_CIDR="10.10.0.0/16"\n'
+assert '"subnet": "10.8.0.0/16"' in cap.widen_routing_rules(
+    '{"rules": [{"inbound": {"subnet": "10.8.0.0/24"}}]}')
+# V7 activator widens the main listener in its own restart window too.
+assert v7.widen_main_listener(legacy_conf) == widened_conf
+assert v7.widen_main_listener(widened_conf) == widened_conf
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "etc/openvpn").mkdir(parents=True)
+    (root / "etc/openvpn/server.conf").write_text(legacy_conf)
+    (root / "etc/openvpn/ipp.txt").write_text("alice,10.8.0.6\nbob,10.8.0.1\n")
+    (root / "etc/swanctl/conf.d").mkdir(parents=True)
+    (root / "etc/swanctl/conf.d/irangate-ikev2-mschapv2.conf").write_text(
+        "pools {\n    irangate-ikev2-pool {\n"
+        "        addrs = 10.10.0.10-10.10.0.250\n    }\n}\n")
+    changes = cap.plan_changes(root)
+    assert [c["kind"] for c in changes] == ["openvpn", "ipp", "swanctl"], changes
+    calls = []
+    def fake_runner(argv, **kwargs):
+        calls.append(argv)
+        class Result:
+            returncode = 0
+            stdout = ""
+        return Result()
+    backup = root / "backup"
+    restarted = cap.apply_changes(changes, backup, runner=fake_runner, nat=False)
+    assert restarted == ["openvpn@server.service", "strongswan.service"], calls
+    assert "server 10.8.0.0 255.255.0.0" in (root / "etc/openvpn/server.conf").read_text()
+    assert (root / "etc/openvpn/ipp.txt").read_text() == "alice,10.8.0.6\n"
+    assert (backup / "manifest.json").is_file()
+    assert cap.plan_changes(root) == [], "widening must be idempotent"
+    # Failure after writes restores originals and restarts again.
+    (root / "etc/openvpn/server.conf").write_text(legacy_conf)
+    changes = cap.plan_changes(root)
+    def failing_runner(argv, **kwargs):
+        calls.append(argv)
+        class Result:
+            returncode = 0
+            stdout = ""
+        if argv[:2] == ["systemctl", "restart"]:
+            raise RuntimeError("restart failed")
+        return Result()
+    try:
+        cap.apply_changes(changes, root / "backup2", runner=failing_runner, nat=False)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("failed restart accepted")
+    assert (root / "etc/openvpn/server.conf").read_text() == legacy_conf
+assert 'normalize-master-capacity.py" --check' in s
+assert s.index('normalize-master-capacity.py" --check') < s.index('if [[ "$MODE" == --preflight ]]')
+assert s.index('IKEV2_CUTOVER_CREDENTIAL_CONTINUITY_PASS') < s.index('normalize-master-capacity.py" --apply')
+assert s.index('normalize-master-capacity.py" --apply') < s.index('restore_runtime post-upgrade')
+print("MASTER_CAPACITY_WIDENING_REGRESSION=PASS")
+
 
 # Candidate and rollback writer allowlist must not accept modified code.
 uuid_gate=load("check-node-uuid-upgrade-lab")

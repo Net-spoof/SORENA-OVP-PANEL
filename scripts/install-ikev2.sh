@@ -289,7 +289,7 @@ connections {
 
 pools {
     irangate-ikev2-pool {
-        addrs = 10.10.0.10-10.10.0.250
+        addrs = 10.10.0.10-10.10.255.250
         dns = 1.1.1.1,8.8.8.8
     }
 }

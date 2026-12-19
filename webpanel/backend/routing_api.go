@@ -231,7 +231,7 @@ func bindRoutingHandler(
 	locationID := req.LocationID
 	port := req.Port
 	interfaceName := "tun0"
-	subnet := "10.8.0.0/24"
+	subnet := "10.8.0.0/16"
 	tproxyPort := 12345
 
 	if req.InboundType == "wireguard" {

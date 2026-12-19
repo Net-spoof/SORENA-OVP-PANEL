@@ -147,9 +147,12 @@ func panelSecurityMiddleware(next http.Handler) http.Handler {
 // ---- Capacity / admission ------------------------------------------------
 //
 // Registered-client capacity is NOT concurrent-connection capacity. The
-// default topology cannot hold 5,000 simultaneous connections; the numbers
-// below are the subnet-derived ceilings from the production audit and are
-// surfaced verbatim in the API/UI/docs so nobody sells what does not exist.
+// widened /16 pools no longer cap addressing below 5,000 (Master main and
+// Node are bounded by max-clients 8192/4096, IKEv2 by its ~65k pool, extra
+// port locations stay /24), but 5,000 simultaneous tunnels remain untested
+// for CPU/NAT/conntrack/accounting, so they are still not claimed as
+// supported. The numbers below are surfaced verbatim in the API/UI/docs so
+// nobody sells what has not been load-tested.
 
 func maxRegisteredClients() int {
 	if raw := strings.TrimSpace(os.Getenv("SORENA_MAX_REGISTERED_CLIENTS")); raw != "" {
@@ -177,12 +180,12 @@ func capacityReport() map[string]interface{} {
 		"max_registered_clients": limit,
 		"admission_open":         limit == 0 || registered < limit,
 		"concurrent_connection_ceilings": map[string]interface{}{
-			"openvpn_master_main":         62,
+			"openvpn_master_main":         8192,
 			"openvpn_master_per_location": 63,
-			"openvpn_per_node":            252,
-			"ikev2_master":                241,
+			"openvpn_per_node":            4096,
+			"ikev2_master":                65521,
 			"wireguard_master":            "address space is /16 but 5,000 concurrent peers are untested (snapshot/CPU/NAT/conntrack)",
-			"note":                        "5,000 simultaneous connections are NOT supported by the default topology; 5,000 refers to registered clients only.",
+			"note":                        "Address pools now exceed 5,000 (Master main max-clients 8192, per Node 4096, IKEv2 pool 65521; extra port locations remain ~63), but 5,000 simultaneous connections are NOT yet supported or load-tested; 5,000 refers to registered clients only.",
 		},
 		"unsupported_protocols": unsupportedProtocols,
 	}

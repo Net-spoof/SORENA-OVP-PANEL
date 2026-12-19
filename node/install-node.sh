@@ -244,7 +244,8 @@ dh $SERVER_DIR/dh.pem
 tls-crypt $SERVER_DIR/ta.key
 
 topology subnet
-server 10.88.0.0 255.255.255.0
+server 10.88.0.0 255.255.0.0
+max-clients 4096
 ifconfig-pool-persist $SERVER_DIR/ipp.txt
 
 push "redirect-gateway def1 bypass-dhcp"
@@ -287,7 +288,7 @@ set -euo pipefail
 
 ACTION="${1:-start}"
 
-VPN_NET="10.88.0.0/24"
+VPN_NET="10.88.0.0/16"
 
 WAN_IF="$(
   ip route get 1.1.1.1 |

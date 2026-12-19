@@ -5,12 +5,13 @@
 - **5,000 refers to registered clients only.** The panel admission guard
   (`SORENA_MAX_REGISTERED_CLIENTS`, default 5000, `0` disables it) stops new
   registrations at that ceiling; it says nothing about simultaneous tunnels.
-- **5,000 simultaneous connections are NOT supported** by the default
-  topology. Subnet-derived concurrent ceilings:
-  - OpenVPN Master main listener: ~62
-  - OpenVPN Master per extra port location: ~63
-  - OpenVPN per Node: ~252
-  - IKEv2 Master: ~241
+- **5,000 simultaneous connections are NOT yet supported/load-tested**,
+  even though the widened /16 address pools no longer cap below 5,000.
+  Address/config ceilings:
+  - OpenVPN Master main listener: 8,192 (`max-clients`; /16 pool)
+  - OpenVPN Master per extra port location: ~63 (unchanged /24)
+  - OpenVPN per Node: 4,096 (`max-clients`; /16 pool)
+  - IKEv2 Master: 65,521 (pool 10.10.0.10–10.10.255.250)
   - WireGuard Master: /16 address space, but 5,000 concurrent peers are
     untested (snapshot cost, CPU, NAT, conntrack).
 - Live numbers are exposed at `GET /api/capacity` and in the `capacity`

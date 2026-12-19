@@ -281,10 +281,10 @@ def validate_location(
 
     for reserved in (
         ipaddress.ip_network(
-            "10.8.0.0/24"
+            "10.8.0.0/16"
         ),
         ipaddress.ip_network(
-            "10.10.0.0/24"
+            "10.10.0.0/16"
         ),
     ):
         if network.overlaps(reserved):

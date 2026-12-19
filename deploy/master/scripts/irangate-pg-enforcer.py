@@ -1070,6 +1070,7 @@ class LazyPanelClients:
     def __init__(self, loader):
         self._loader = loader
         self._clients = None
+        self._error = None
 
     @property
     def loaded(self):
@@ -1077,7 +1078,16 @@ class LazyPanelClients:
 
     def snapshot(self):
         if self._clients is None:
-            self._clients = self._loader()
+            # Cache the failure for this one-shot run: callers that skip
+            # on an unavailable inventory must not re-attempt a timed-out
+            # load for every candidate. The next process retries afresh.
+            if self._error is not None:
+                raise self._error
+            try:
+                self._clients = self._loader()
+            except Exception as exc:
+                self._error = exc
+                raise
         return self._clients
 
     def get(self, name, default=None):
@@ -1122,6 +1132,124 @@ def guard_quota_block(name, limit_bytes, expiry, reason, panel_clients, director
     if confirmed_orphan(name, api, directory):
         return True, "CONFIRMED_PG_ONLY_QUOTA_BLOCK"
     return False, "ORPHAN_INVENTORY_UNVERIFIED"
+
+
+def orphan_retirement_decision(name, reason, panel_clients, directory=None):
+    """Decide retire/skip/normal-block for an expired/over-quota candidate.
+
+    Retire immediately on verified absence, not after N skipped runs:
+    this enforcer is a stateless one-shot, so a skip counter would need
+    new durable state and would only re-observe the same authoritative
+    inventory. load_live_panel_clients() already fail-closes on a
+    failed/partial load (fresh no-cache API list, duplicate rejection,
+    completeness floor against non-deleted PG rows), so a successfully
+    loaded inventory plus case-insensitive absence from both it and the
+    canonical client directory means the account is DB-only: no panel
+    user exists to renew or extend it, and the candidate reason already
+    proves it is expired/over quota. Leaving it enabled only re-logs
+    GUARDED_SKIP_BLOCK every cycle forever. Unrelated stray canonical
+    files do not veto retirement (unlike confirmed_orphan()'s subset
+    rule): they say nothing about this candidate, whose own absence is
+    checked directly. Anything unverifiable -- inventory load failure,
+    unreadable canonical directory, or the candidate's own canonical
+    file still present -- skips and never retires; a panel-present
+    client always takes the normal guarded block path.
+    """
+    if reason not in ("expired", "traffic_limit"):
+        return "normal", "NOT_QUOTA_REASON"
+    if (not isinstance(name, str) or name in (".", "..", "ca", "server")
+            or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", name)):
+        return "skip", "UNSAFE_CLIENT_IDENTIFIER"
+    try:
+        api = (panel_clients.snapshot()
+               if isinstance(panel_clients, LazyPanelClients) else panel_clients)
+    except Exception:
+        return "skip", "PANEL_INVENTORY_UNAVAILABLE"
+    if not isinstance(api, dict):
+        return "skip", "PANEL_INVENTORY_UNAVAILABLE"
+    key = name.casefold()
+    if any(isinstance(x, str) and x.casefold() == key for x in api):
+        return "normal", "PANEL_PRESENT"
+    if directory is None:
+        try:
+            directory = (Path(safe_web_env().get("IRANGATE_DATA_DIR") or "/opt/irangate")
+                         / "database/clients")
+        except Exception:
+            return "skip", "ORPHAN_INVENTORY_UNVERIFIED"
+    try:
+        directory = Path(directory)
+        if directory.is_symlink() or not directory.is_dir():
+            return "skip", "ORPHAN_INVENTORY_UNVERIFIED"
+        for entry in directory.iterdir():
+            if entry.suffix.lower() == ".json" and entry.stem.casefold() == key:
+                return "skip", "CANONICAL_CLIENT_PRESENT"
+    except (OSError, ValueError, TypeError):
+        return "skip", "ORPHAN_INVENTORY_UNVERIFIED"
+    return "retire", "ORPHAN_ABSENT_FROM_PANEL_INVENTORY"
+
+
+def apply_orphan_retirement(cur, name, candidate_reason, details):
+    """DB tombstone with the sync retirement ('deleted') semantics.
+
+    Mirrors irangate-pg-sync-clients retirement_command: disabled +
+    blocked + block_reason/status 'deleted' + subscription cleared, so
+    the row leaves enforcement_candidates (is_enabled), metadata sync
+    and last_seen updates (block_reason='deleted'), and can never be
+    reactivated by an unblock path. Lifetime counters are preserved.
+    Caller holds the row lock, rechecked quota and verified absence,
+    and already attempted block_everywhere().
+    """
+    payload = json.dumps(details)
+    cur.execute("""
+        UPDATE clients SET is_enabled=false,is_blocked=true,
+            block_reason='deleted',status='deleted',
+            subscription_token=NULL,subscription_url=NULL,updated_at=now()
+        WHERE client_name=%s
+    """, (name,))
+    cur.execute("DELETE FROM active_sessions WHERE client_name=%s", (name,))
+    cur.execute("UPDATE traffic_sources SET connected=false "
+                "WHERE client_name=%s AND connected", (name,))
+    cur.execute("""
+        INSERT INTO quota_blocks (client_name, blocked, reason, details, updated_at)
+        VALUES (%s,true,'deleted',%s::jsonb,now())
+        ON CONFLICT (client_name) DO UPDATE SET
+            blocked=true, reason='deleted',
+            details=EXCLUDED.details, updated_at=now()
+    """, (name, payload))
+    cur.execute("""
+        INSERT INTO enforcement_events (client_name, event_type, reason, details)
+        VALUES (%s,'client_deleted','deleted',%s::jsonb)
+    """, (name, payload))
+
+
+def retire_orphan_everywhere(cur, name, candidate_reason, details, nodes):
+    """Deny-marker/kill every surface, then retire in DB regardless.
+
+    A DB-only account may still hold a cert/config on Master or a node,
+    so block_everywhere() runs first. If some surface fails to
+    acknowledge, still retire: leaving the row enabled loops forever,
+    while the tombstone stops it being a candidate and blocks
+    reactivation. The incomplete result is logged and recorded in the
+    retirement details for the operator; deleted rows are excluded
+    from the block-retry queue, so this attempt is the enforcement.
+    """
+    try:
+        results = block_everywhere(name, nodes)
+    except Exception as exc:
+        print("ORPHAN_RETIRE_BLOCK_EXCEPTION", name, type(exc).__name__, str(exc)[:500])
+        results = {"local": False,
+                   "ikev2": {"ok": False, "message": type(exc).__name__},
+                   "wireguard": {"ok": False, "message": type(exc).__name__},
+                   "nodes": []}
+    acknowledged = access_acknowledged(results)
+    details = dict(details, orphan_retirement=True,
+                   candidate_reason=candidate_reason,
+                   block_results=results, block_acknowledged=acknowledged)
+    if not acknowledged:
+        print("ORPHAN_RETIRE_BLOCK_INCOMPLETE", name,
+              json.dumps(results, default=str)[:1000])
+    apply_orphan_retirement(cur, name, candidate_reason, details)
+    return results, acknowledged
 
 
 def guard_block_retry(name, limit_bytes, expiry, block_reason, recorded_reason, quota_reason, panel_clients):
@@ -1278,6 +1406,80 @@ def guard_enforcer_self_test():
         (directory/"linked.json").symlink_to(directory/"active.json")
         assert not confirmed_orphan("old", inventory, directory)
     print("CONFIRMED_PG_ONLY_QUOTA_GUARD=PASS")
+    # Orphan termination: a DB-only expired/over-quota candidate absent
+    # from a successfully loaded panel inventory retires immediately;
+    # a failed inventory load skips; a panel-present client blocks
+    # normally and never retires.
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory/"active.json").write_text("{}")
+        inventory = {"active": {"traffic_limit_bytes": 100,
+                                 "expires_at": now.isoformat(),
+                                 "traffic_used_bytes": 150}}
+        assert orphan_retirement_decision("old", "expired", inventory, directory) == (
+            "retire", "ORPHAN_ABSENT_FROM_PANEL_INVENTORY")
+        assert orphan_retirement_decision("old", "traffic_limit", inventory, directory)[0] == "retire"
+        assert orphan_retirement_decision("active", "expired", inventory, directory) == (
+            "normal", "PANEL_PRESENT")
+        assert guard_quota_block("active", 100, now, "expired", inventory, directory) == (True, "OK")
+        assert orphan_retirement_decision("ACTIVE", "expired", inventory, directory)[0] == "normal"
+        assert orphan_retirement_decision("old", "manual", inventory, directory)[0] == "normal"
+        # A stray canonical file vetoes confirmed_orphan() forever, but
+        # says nothing about this candidate, absent from both inventories.
+        (directory/"stray.json").write_text("{}")
+        assert not confirmed_orphan("old", inventory, directory)
+        assert orphan_retirement_decision("old", "expired", inventory, directory)[0] == "retire"
+        # The candidate's own canonical file means a live panel user.
+        (directory/"old.json").write_text("{}")
+        assert orphan_retirement_decision("old", "expired", inventory, directory) == (
+            "skip", "CANONICAL_CLIENT_PRESENT")
+        (directory/"old.json").unlink()
+        # Failed/partial inventory load: skip, never retire, and the
+        # loader is attempted only once per run.
+        attempts = []
+        def unavailable_inventory():
+            attempts.append(True)
+            raise RuntimeError("canonical API unavailable")
+        failed_inventory = LazyPanelClients(unavailable_inventory)
+        assert orphan_retirement_decision("old", "expired", failed_inventory, directory) == (
+            "skip", "PANEL_INVENTORY_UNAVAILABLE")
+        assert orphan_retirement_decision("old", "expired", failed_inventory, directory)[0] == "skip"
+        assert len(attempts) == 1 and not failed_inventory.loaded
+        assert orphan_retirement_decision("old", "expired", None, directory)[0] == "skip"
+        assert orphan_retirement_decision(
+            "old", "expired", inventory, directory/"missing") == (
+            "skip", "ORPHAN_INVENTORY_UNVERIFIED")
+    class _FakeCursor:
+        def __init__(self): self.statements = []
+        def execute(self, sql, params=None): self.statements.append((sql, params))
+    incomplete = {"local": False, "ikev2": {"ok": True},
+                  "wireguard": {"ok": True},
+                  "nodes": [{"node": "finland", "ok": False}]}
+    fake = _FakeCursor()
+    with patch(__name__ + ".block_everywhere", return_value=incomplete) as block:
+        results, acknowledged = retire_orphan_everywhere(
+            fake, "old", "expired", {"used_bytes": 23}, [])
+        block.assert_called_once_with("old", [])
+    # Block failure is logged/recorded but the DB tombstone still lands.
+    assert acknowledged is False and results is incomplete
+    sql = " ".join(statement for statement, _ in fake.statements)
+    for fragment in ("is_enabled=false", "is_blocked=true",
+                     "block_reason='deleted'", "status='deleted'",
+                     "subscription_token=NULL", "subscription_url=NULL",
+                     "DELETE FROM active_sessions", "UPDATE traffic_sources",
+                     "INSERT INTO quota_blocks", "client_deleted"):
+        assert fragment in sql, fragment
+    recorded = json.loads(fake.statements[-1][1][1])
+    assert recorded["orphan_retirement"] is True
+    assert recorded["candidate_reason"] == "expired"
+    assert recorded["block_acknowledged"] is False
+    assert recorded["block_results"] == incomplete
+    fake = _FakeCursor()
+    with patch(__name__ + ".block_everywhere", side_effect=RuntimeError("node down")):
+        _, acknowledged = retire_orphan_everywhere(
+            fake, "old", "traffic_limit", {}, [])
+    assert acknowledged is False and len(fake.statements) == 5
+    print("ORPHAN_RETIREMENT_SELF_TEST=PASS")
     assert valid_remote_endpoint("192.0.2.1:443")
     assert valid_remote_endpoint("[2001:db8::1]:443")
     assert not valid_remote_endpoint("192.0.2.1:443\nquit")
@@ -1444,6 +1646,7 @@ panel_clients = LazyPanelClients(load_live_panel_clients) if guarded else {}
 max_guarded_actions = guarded_budget(os.environ.get('SURENA_ENFORCER_ACTION_BUDGET','128'))
 applied_guarded_actions = 0
 guarded_eligible_blocks = 0
+guarded_eligible_orphan_retires = 0
 guarded_eligible_unblocks = 0
 guarded_skipped = 0
 retry_attempts = 0
@@ -1455,6 +1658,7 @@ conn = psycopg2.connect(env["IRANGATE_DB_DSN"], connect_timeout=5)
 conn.autocommit = False
 
 blocked_now = 0
+orphan_retired_now = 0
 unblocked_now = 0
 events_now = 0
 
@@ -1517,6 +1721,49 @@ with conn.cursor() as cur:
             if not enabled_row or not enabled_row[0]:
                 print("GUARDED_SKIP_BLOCK", name, "MASTER_DISABLED")
                 guarded_skipped += 1
+                continue
+            # A DB-only expired/over-quota account absent from the
+            # successfully loaded panel inventory (and canonical disk)
+            # is retired as 'deleted' instead of being skipped every
+            # cycle; unverifiable absence still skips, panel-present
+            # clients fall through to the normal guarded block below.
+            decision, decision_why = orphan_retirement_decision(
+                name, reason, panel_clients)
+            if decision == "skip":
+                print("GUARDED_SKIP_BLOCK", name, decision_why)
+                guarded_skipped += 1
+                continue
+            if decision == "retire":
+                guarded_eligible_orphan_retires += 1
+                print("GUARDED_ELIGIBLE_ORPHAN_RETIRE", name, reason, decision_why)
+                if args.guarded_apply:
+                    if (not lock_current_account(cur, name, limitb, expire_at)
+                            or current_quota_reason(cur, name) != reason):
+                        conn.rollback()
+                        continue
+                    # Recheck absence after acquiring the PG row lock, so
+                    # a panel account recreated in the meantime (canonical
+                    # file present again) is never retired.
+                    if orphan_retirement_decision(
+                            name, reason, panel_clients) != ("retire", decision_why):
+                        print("GUARDED_SKIP_BLOCK", name, "ORPHAN_RETIRE_RECHECK_FAILED")
+                        conn.rollback()
+                        continue
+                    details = {
+                        "used_bytes": int(used or 0),
+                        "traffic_limit_bytes": int(limitb or 0),
+                        "expire_at": str(expire_at) if expire_at else None,
+                        "guard": decision_why,
+                    }
+                    _, acknowledged = retire_orphan_everywhere(
+                        cur, name, reason, details, configured_nodes)
+                    conn.commit()
+                    applied_guarded_actions += 1
+                    blocked_now += 1
+                    orphan_retired_now += 1
+                    events_now += 1
+                    print("ORPHAN_RETIRED", name, reason,
+                          "block_acknowledged =", acknowledged)
                 continue
             allowed, why = guard_quota_block(name, limitb, expire_at, reason, panel_clients)
             # Quota and expiry are hard limits even for clients online now.
@@ -1936,11 +2183,13 @@ conn.close()
 
 print()
 print("blocked_now =", blocked_now)
+print("orphan_retired_now =", orphan_retired_now)
 print("unblocked_now =", unblocked_now)
 print("events_now =", events_now)
 if guarded:
     print("guarded_panel_inventory =", "LOADED" if panel_clients.loaded else "NOT_REQUIRED")
     print("guarded_eligible_blocks =", guarded_eligible_blocks)
+    print("guarded_eligible_orphan_retires =", guarded_eligible_orphan_retires)
     print("guarded_eligible_unblocks =", guarded_eligible_unblocks)
     print("guarded_skipped =", guarded_skipped)
     print("backend_block_retry_slots_reserved =", reserved_block_retries)

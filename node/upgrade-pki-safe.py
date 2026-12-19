@@ -27,6 +27,10 @@ CONTROL = "irangate-node-control.service"
 OPENVPN = "openvpn-server@server.service"
 ENV_FILE = Path("/etc/irangate-node-agent.env")
 SERVER_CONF = Path("/etc/openvpn/server/server.conf")
+NAT_SCRIPT = Path("/usr/local/bin/irangate-node-nat")
+NODE_NETWORK = "10.88.0.0"
+NODE_CIDR = "10.88.0.0/16"
+NODE_MAX_CLIENTS = 4096
 ACCOUNTING_DIR = Path("/var/lib/surena-node-accounting")
 ACCOUNTING_HOOK = Path("/usr/local/sbin/irangate-node-accounting-hook.py")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~:+/=-]{32,512}\Z")
@@ -181,8 +185,111 @@ def validate_security_env(values):
     return values
 
 
+def widen_node_server_conf(text):
+    """Widen the node 10.88.0.0 pool to /16 topology subnet, max-clients
+    4096.  Server-side only; client configs/credentials are untouched and a
+    custom network/mask is returned unchanged."""
+    lines = text.splitlines()
+
+    def fields(line):
+        stripped = line.strip()
+        return [] if not stripped or stripped.startswith(("#", ";")) else stripped.split()
+
+    server = [i for i, line in enumerate(lines)
+              if len(fields(line)) >= 3 and fields(line)[0] == "server"
+              and fields(line)[1] == NODE_NETWORK]
+    if not server:
+        return text
+    if len(server) > 1:
+        raise RuntimeError("Duplicate server 10.88.0.0 directives; refusing to guess")
+    at = server[0]
+    if fields(lines[at])[2] not in ("255.255.255.0", "255.255.0.0"):
+        return text
+    has_topology = any(fields(line)[:1] == ["topology"] for line in lines)
+    has_max = any(fields(line)[:1] == ["max-clients"] for line in lines)
+    out = []
+    seen_topology = seen_max = False
+    for i, line in enumerate(lines):
+        directive = fields(line)[:1]
+        if directive == ["topology"]:
+            if seen_topology:
+                continue
+            seen_topology = True
+            out.append("topology subnet")
+        elif directive == ["max-clients"]:
+            if seen_max:
+                continue
+            seen_max = True
+            try:
+                current = int(fields(line)[1])
+            except (IndexError, ValueError) as exc:
+                raise RuntimeError(f"Invalid max-clients directive: {line!r}") from exc
+            out.append(f"max-clients {max(current, NODE_MAX_CLIENTS)}")
+        elif i == at:
+            if not has_topology:
+                out.append("topology subnet")
+            # Drop any legacy pool range: it would keep capping the pool.
+            out.append(f"server {NODE_NETWORK} 255.255.0.0")
+            if not has_max:
+                out.append(f"max-clients {NODE_MAX_CLIENTS}")
+        else:
+            out.append(line)
+    result = "\n".join(out)
+    return result + "\n" if result else result
+
+
+def capacity_is_widened(text):
+    return widen_node_server_conf(text) == text and any(
+        line.split()[:2] == ["server", NODE_NETWORK]
+        for line in text.splitlines() if line.strip()
+    )
+
+
+def widen_nat_script(text):
+    return re.sub(r'(?m)^(VPN_NET=["\'])10\.88\.0\.0/24(["\'])$',
+                  r"\g<1>" + NODE_CIDR + r"\g<2>", text)
+
+
+def sanitize_ipp(text):
+    """Preserve valid /16 pool-persist entries (existing clients keep their
+    virtual IPs); drop outside/reserved/malformed/duplicate rows."""
+    network = ipaddress.ip_network(NODE_CIDR)
+    reserved = {network.network_address, network.network_address + 1,
+                network.broadcast_address}
+    kept, names, addresses = [], set(), set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            kept.append(line)
+            continue
+        name, sep, raw_ip = stripped.partition(",")
+        name = name.strip()
+        try:
+            address = ipaddress.IPv4Address(raw_ip.strip())
+        except ValueError:
+            continue
+        if (not sep or not name or name in names or address in addresses
+                or address not in network or address in reserved):
+            continue
+        names.add(name)
+        addresses.add(address)
+        kept.append(line)
+    result = "\n".join(kept)
+    return result + "\n" if result else result
+
+
+def ipp_path_from_conf(text):
+    for line in text.splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 2 and fields[0] == "ifconfig-pool-persist":
+            path = Path(fields[1].strip('"'))
+            return path if path.is_absolute() else SERVER_CONF.parent / path
+    return None
+
+
 def accounting_server_conf(text):
     """Return server.conf with production hooks, refusing custom hooks."""
+    text = widen_node_server_conf(text)
     lines = text.splitlines()
     kept = []
     for line in lines:
@@ -324,6 +431,23 @@ def main():
     current_conf = SERVER_CONF.read_text()
     desired_conf = accounting_server_conf(current_conf) if args.activate_accounting else current_conf
     active = accounting_is_active(current_conf)
+    # Capacity widening: NAT script widens on any --apply (no disconnect;
+    # /16 rules are a superset).  server.conf widening rides the explicit
+    # --activate-accounting --restart-openvpn maintenance flags.
+    if NAT_SCRIPT.is_symlink():
+        raise RuntimeError("Unsafe node NAT script: " + str(NAT_SCRIPT))
+    current_nat = NAT_SCRIPT.read_text() if NAT_SCRIPT.is_file() else None
+    desired_nat = widen_nat_script(current_nat) if current_nat is not None else None
+    nat_current = current_nat == desired_nat
+    widened = capacity_is_widened(current_conf) and nat_current
+    ipp_path = ipp_path_from_conf(current_conf)
+    ipp_desired = None
+    if (args.activate_accounting and desired_conf != current_conf
+            and ipp_path is not None and ipp_path.is_file()
+            and not ipp_path.is_symlink()):
+        sanitized = sanitize_ipp(ipp_path.read_text())
+        if sanitized != ipp_path.read_text():
+            ipp_desired = sanitized
 
     run("systemctl", "is-active", "--quiet", AGENT)
     run("systemctl", "is-active", "--quiet", CONTROL)
@@ -338,14 +462,22 @@ def main():
         if not args.apply:
             print("NODE_UPGRADE_PREFLIGHT_OK; no changes made")
             print("ACCOUNTING_ACTIVE=" + ("yes" if active else "no"))
+            print("CAPACITY_WIDENED=" + ("yes" if widened else "no"))
             if not active:
                 print("Accounting activation still requires --apply --activate-accounting --restart-openvpn")
+            if not widened:
+                print("Capacity widening to 10.88.0.0/16 requires --apply --activate-accounting --restart-openvpn (NAT widens on any --apply)")
             return
         backup = Path(tempfile.mkdtemp(prefix="surena-node-upgrade-", dir="/root"))
         os.chmod(backup, 0o700)
         # Keep an explicit manifest so rollback does not guess by filename.
         manifest = {}
-        for path in list(data) + [ENV_FILE, SERVER_CONF]:
+        extra_paths = [ENV_FILE, SERVER_CONF]
+        if current_nat is not None:
+            extra_paths.append(NAT_SCRIPT)
+        if ipp_desired is not None:
+            extra_paths.append(ipp_path)
+        for path in list(data) + extra_paths:
             if path.exists():
                 saved = backup / ("saved-" + str(len(manifest)))
                 shutil.copy2(path, saved)
@@ -361,10 +493,11 @@ def main():
             )
             env_current = ENV_FILE.read_text() == render_env(env)
             conf_current = current_conf == desired_conf
-            if code_current and env_current and conf_current and not generated_token:
+            if code_current and env_current and conf_current and nat_current and ipp_desired is None and not generated_token:
                 print("NODE_UPGRADE_OK; already current; services not restarted")
                 print("NODE_INSTALLATION_ID=" + installation_id)
                 print("ACCOUNTING_ACTIVE=" + ("yes" if active else "no"))
+                print("CAPACITY_WIDENED=" + ("yes" if widened else "no"))
                 return
             run("systemctl", "stop", AGENT)
             run("systemctl", "stop", CONTROL)
@@ -373,9 +506,18 @@ def main():
                 install(path, content)
             changed.append(ENV_FILE)
             install(ENV_FILE, render_env(env), 0o600)
+            if not nat_current:
+                changed.append(NAT_SCRIPT)
+                install(NAT_SCRIPT, desired_nat, 0o755)
+                # Add /16 NAT/FORWARD now (idempotent -C checks in the
+                # script); the old /24 rules remain as a harmless subset.
+                run(NAT_SCRIPT, "start")
             if args.activate_accounting and not conf_current:
                 changed.append(SERVER_CONF)
                 install(SERVER_CONF, desired_conf, 0o644)
+                if ipp_desired is not None:
+                    changed.append(ipp_path)
+                    install(ipp_path, ipp_desired, 0o644)
                 run("systemctl", "restart", OPENVPN)
                 openvpn_restarted = True
                 run("systemctl", "is-active", "--quiet", OPENVPN)
@@ -400,6 +542,12 @@ def main():
         print("NODE_UPGRADE_OK; code/env backup:", backup)
         print("NODE_INSTALLATION_ID=" + installation_id)
         print("ACCOUNTING_ACTIVE=" + ("yes" if accounting_is_active(SERVER_CONF.read_text()) else "no"))
+        final_nat = NAT_SCRIPT.read_text() if NAT_SCRIPT.is_file() else None
+        final_widened = capacity_is_widened(SERVER_CONF.read_text()) and (
+            final_nat is None or widen_nat_script(final_nat) == final_nat)
+        print("CAPACITY_WIDENED=" + ("yes" if final_widened else "no"))
+        if not final_widened:
+            print("WARNING: capacity widening pending; schedule --apply --activate-accounting --restart-openvpn")
         if not accounting_is_active(SERVER_CONF.read_text()):
             print("WARNING: accounting hook installed but not active; schedule --activate-accounting --restart-openvpn")
         if generated_token:

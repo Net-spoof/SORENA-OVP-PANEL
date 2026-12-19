@@ -685,6 +685,8 @@ PY_LEGACY_STATUS
     log "LEGACY_WIREGUARD_BASELINE_CAPTURED (no configuration changed)"
 fi
 python3 "$SRC/scripts/test-master-upgrade-safety.py"
+python3 -m py_compile "$SRC/scripts/normalize-master-capacity.py"
+python3 -I "$SRC/scripts/normalize-master-capacity.py" --check || die "Capacity widening preflight refused; inspect OpenVPN/IKEv2 pool configuration before upgrading"
 python3 -m py_compile "$SRC/deploy/master/scripts/irangate_local_snapshot.py" "$SRC/deploy/master/scripts/irangate-pg-sync-sessions.py"
 if [[ -f "$SRC/deploy/master/wireguard/irangate-wireguard" ]]; then
     python3 "$SRC/deploy/master/wireguard/irangate-wireguard" self-test
@@ -715,7 +717,9 @@ python3 "$SRC/scripts/test-logrotate-access.py"
 bash "$SRC/scripts/test-ikev2-credential-integrity.sh"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-import-wrapper"
 bash -n "$SRC/scripts/backup-v2/irangate-backup-v2-export-wrapper"
-python3 -m py_compile "$SRC/deploy/master/scripts/irangate-backup-v2-export.py" "$SRC/deploy/master/scripts/irangate-backup-v2-import.py" "$SRC/deploy/master/scripts/irangate-pg-hourly-audit.py" "$SRC/scripts/backup-v2/ikev2-credential-guard.py"
+python3 -m py_compile "$SRC/deploy/master/scripts/irangate-backup-v2-export.py" "$SRC/deploy/master/scripts/irangate-backup-v2-import.py" "$SRC/deploy/master/scripts/irangate-pg-hourly-audit.py" "$SRC/deploy/master/scripts/irangate-audit-retention.py" "$SRC/scripts/backup-v2/ikev2-credential-guard.py"
+python3 "$SRC/deploy/master/scripts/irangate-audit-retention.py" --self-test
+bash -n "$SRC/deploy/master/scripts/install-audit-retention.sh"
 python3 "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --self-test
 python3 "$SRC/scripts/backup-v2/ikev2-credential-guard.py" --live
 python3 "$SRC/deploy/master/ikev2/irangate-ikev2-stats-snapshot.py" --self-test
@@ -941,9 +945,21 @@ check_credential_hashes || die "IKEv2 credential data changed during candidate s
 check_credential_hashes || die "IKEv2 credential data changed during final parity check"
 log "IKEV2_CUTOVER_CREDENTIAL_CONTINUITY_PASS"
 release_credential_lock
+# Widen existing /24 VPN pools to /16 (server-side only; client configs and
+# credentials unchanged). Runs after the credential cutover guard because it
+# rewrites the IKEv2 pool line in the connection file, and before runtime
+# restoration so the health checks below cover any restarted listener. The
+# helper backs up every changed file under $BACK/capacity, ensures /16
+# NAT/FORWARD, restarts only changed+running services, and self-rolls-back
+# on failure. This disconnects Master OpenVPN/IKEv2 clients briefly when a
+# pool actually widens; it is a no-op once widened.
+python3 -I "$SRC/scripts/normalize-master-capacity.py" --apply --backup-dir "$BACK/capacity" || die "Capacity widening failed; backed-up pool configuration was restored by the helper"
 # Install the narrow logrotate exception independently of VPN runtime.
 # Preserve a verified maintenance fix even if a later code rollback occurs.
 python3 "$SRC/deploy/master/scripts/irangate-install-logrotate-access" || die "OpenVPN logrotate access repair failed"
+# Audit retention is a self-contained maintenance pair (script + daily timer);
+# like the logrotate fix above, preserve it even if a later rollback occurs.
+bash "$SRC/deploy/master/scripts/install-audit-retention.sh" || die "Audit retention install failed"
 mkdir -p "/opt/surena-releases/$REV"
 cp -a "$SRC/deploy" "$SRC/scripts" "$SRC/node" "$SRC/webpanel/backend" "/opt/surena-releases/$REV/"
 if (( LEGACY )); then

@@ -696,22 +696,20 @@ def unblock_everywhere(name):
         return query("""SELECT c.client_name,c.is_blocked,t.total_bytes
              FROM clients c JOIN traffic_totals t USING(client_name)
              WHERE c.client_name LIKE 'qa-orphan-%' ORDER BY c.client_name""")
-    before = orphan_state()
+    # DB-only expired/over-quota orphans absent from the loaded panel
+    # inventory and canonical directory are retired (deleted tombstone)
+    # after a block_everywhere attempt; the canonical-file user and the
+    # valid user are untouched.
     out = orphan_run()
-    assert "ORPHAN_INVENTORY_UNVERIFIED" in out and "FIXTURE_BLOCK" not in out
-    assert orphan_state()==before
-    # The canonical user's metadata disagrees with PG, so it remains
-    # protected even when the API inventory becomes complete.
-    api["qa-orphan-canonical"]={"traffic_limit_bytes":0,"expires_at":"2030-01-01T00:00:00Z"}
-    (root/"api.json").write_text(json.dumps(api))
-    out = orphan_run()
-    assert out.count("FIXTURE_BLOCK")==2 and "FIXTURE_RETRY qa-orphan-expired" in out,out
+    assert out.count("FIXTURE_BLOCK")==2 and out.count("ORPHAN_RETIRED")==2,out
     assert orphan_state()==[("qa-orphan-canonical",False,0),("qa-orphan-expired",True,23),("qa-orphan-over",True,101),("qa-orphan-valid",False,101)]
-    assert query("SELECT details->'block_results'->'nodes'->0->>'ok' FROM quota_blocks WHERE client_name='qa-orphan-expired'")==[("true",)]
+    assert query("SELECT block_reason FROM clients WHERE client_name IN ('qa-orphan-expired','qa-orphan-over') ORDER BY client_name")==[("deleted",),("deleted",)]
+    assert query("SELECT details->'block_results'->'nodes'->0->>'ok' FROM quota_blocks WHERE client_name='qa-orphan-expired'")==[("false",)]
+    # Retired orphans never re-enter block/retry/unblock paths.
     out = orphan_run()
     assert "FIXTURE_BLOCK" not in out and "FIXTURE_RETRY" not in out,out
     with psycopg2.connect(dsn) as db, db.cursor() as cur:
         cur.execute("UPDATE clients SET expire_at=NULL,traffic_limit_bytes=1000 WHERE client_name IN ('qa-orphan-expired','qa-orphan-over')")
     out = orphan_run()
-    assert "GUARDED_SKIP_UNBLOCK" in out and orphan_state()==[("qa-orphan-canonical",False,0),("qa-orphan-expired",True,23),("qa-orphan-over",True,101),("qa-orphan-valid",False,101)]
-    print("PG_ONLY_QUOTA_BLOCK_RETRY_HISTORY_AND_UNBLOCK_FENCE=PASS")
+    assert orphan_state()==[("qa-orphan-canonical",False,0),("qa-orphan-expired",True,23),("qa-orphan-over",True,101),("qa-orphan-valid",False,101)]
+    print("PG_ONLY_ORPHAN_RETIREMENT_AND_UNBLOCK_FENCE=PASS")

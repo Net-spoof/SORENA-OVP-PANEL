@@ -303,6 +303,7 @@ dev tun
 
 topology subnet
 server ${OPENVPN_SUBNET} ${OPENVPN_NETMASK}
+max-clients 8192
 
 client-config-dir /etc/openvpn/server/ccd
 ifconfig-pool-persist /opt/irangate/database/ipp.txt

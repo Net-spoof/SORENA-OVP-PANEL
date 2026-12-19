@@ -10,12 +10,13 @@ outside panel quota and enforcement.
 
 ## Capacity truth
 
-The default OpenVPN/IKEv2 subnets do not support 5,000 simultaneous
-connections on one Master/Node. Approximate address ceilings are 62/63 per
-Master OpenVPN listener, 241 for IKEv2 and 252 per Node. A 5,000-connection
-deployment needs roughly 20 perfectly balanced Nodes, about 25 with practical
-headroom, or a redesigned subnet/topology, followed by a real load test.
-5,000 registered users is a different claim from 5,000 simultaneous tunnels.
+OpenVPN/IKEv2 pools are widened to /16 (Master main `max-clients 8192`,
+per Node `max-clients 4096`, IKEv2 pool 10.10.0.10–10.10.255.250; extra
+Master port locations remain /24, ~63 each), so addressing no longer caps
+below 5,000. That is not a 5,000-simultaneous-connection claim: CPU, NAT,
+conntrack and accounting at that concurrency are untested and need a real
+load test before it can be sold as supported. 5,000 registered users is a
+different claim from 5,000 simultaneous tunnels.
 
 ## Integration rehearsal
 

@@ -268,7 +268,7 @@ def check_openvpn_reservations(port, address):
     # and subnets. An absent file is valid, a malformed file is not.
     if port in (500,4500,12345,12346) or port in range(12401,12609):
         raise SettingsError("UDP port reserved for VPN or routing infrastructure")
-    for network in ("10.8.0.0/24","10.10.0.0/24"):
+    for network in ("10.8.0.0/16","10.10.0.0/16"):
         if address.network.overlaps(ipaddress.ip_network(network)):
             raise SettingsError("Subnet overlaps OpenVPN or IKEv2")
     configs = {OVPN_CONFIG, *Path("/etc/openvpn/server").glob("*.conf")}
