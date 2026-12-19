@@ -295,6 +295,8 @@ def main():
 
         # Upgrade pure functions: weak token/allowlist and custom hooks refuse.
         upgrade = load_module("node_upgrade", ROOT / "upgrade-pki-safe.py")
+        assert Path("/usr/local/sbin/irangate-node-pki-compat") in upgrade.OPTIONAL_EXISTING
+        assert Path("/opt/irangate-node-agent/agent.py") not in upgrade.OPTIONAL_EXISTING
         assert upgrade.valid_token(TOKEN) and not upgrade.valid_token("short")
         assert upgrade.validate_allowlist("192.0.2.10,2001:db8::/32")
         for bad in ("", "0.0.0.0/0", "not-an-ip"):

@@ -38,8 +38,15 @@ FILES = {
     Path("/opt/irangate-node-agent/node_control_server.py"): "CONTROL_PY_EOF",
     ACCOUNTING_HOOK: "ACCOUNTING_HOOK_FILE",
 }
-# The hook is new in this upgrade and may legitimately be absent beforehand.
-OPTIONAL_EXISTING = {ACCOUNTING_HOOK}
+# Helpers added by newer installers may legitimately be absent on a legacy
+# node; --apply installs them and rollback removes files that were absent.
+# Agent/Control, env, server.conf and the running services remain mandatory.
+OPTIONAL_EXISTING = {
+    ACCOUNTING_HOOK,
+    Path("/usr/local/sbin/irangate-node-pki-compat"),
+    Path("/usr/local/bin/irangate-node-client"),
+    Path("/usr/local/sbin/irangate-node-restore-v1"),
+}
 
 
 def run(*args, **kw):
