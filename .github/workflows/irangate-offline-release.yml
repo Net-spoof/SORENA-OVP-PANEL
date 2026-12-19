@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - l2tp-dev
+    tags:
+      - offline-*
     paths:
       - .github/workflows/irangate-offline-release.yml
       - scripts/offline/**
@@ -16,6 +18,8 @@ on:
       - deploy/master/systemd/**
       - deploy/master/ikev2/**
       - install.sh
+      - scripts/fresh-install-release.sh
+      - scripts/test-fresh-install-release.sh
       - scripts/repair-surena-telegram-backup-branding.sh
       - scripts/upgrade-surena-master-safe.sh
       - scripts/repair/**
@@ -34,6 +38,8 @@ on:
     paths:
       - .github/workflows/irangate-offline-release.yml
       - scripts/offline/**
+      - scripts/fresh-install-release.sh
+      - scripts/test-fresh-install-release.sh
       - scripts/repair/**
       - deploy/master/scripts/**
       - deploy/master/systemd/**
@@ -55,7 +61,7 @@ concurrency:
 
 jobs:
   build:
-    name: Offline master - ${{ matrix.os }}
+    name: Offline installer - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
     strategy:
@@ -67,14 +73,21 @@ jobs:
           - ubuntu-24.04
           - ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - name: Validate offline release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REF" = "refs/tags/offline-${GITHUB_SHA:0:12}"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/l2tp-dev
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.0'
+          go-version: '1.26.12'
           cache: true
           cache-dependency-path: |
             go.sum
@@ -83,12 +96,17 @@ jobs:
       - name: Install builder prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg-dev apt-utils rsync python3-pip gh
+          sudo apt-get install -y dpkg-dev apt-utils python3-pip gh
 
       - name: Run full backend Go regression suite before publishing
         run: |
           cd webpanel/backend
           go test -count=1 ./...
+      - name: Reject known reachable Go vulnerabilities
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+          (cd webpanel/backend && "$(go env GOPATH)/bin/govulncheck" ./...)
 
       - name: Validate all current panel fixes before building offline packages
         run: |
@@ -175,7 +193,11 @@ jobs:
           # Verify this .run actually bundles the exact current commit, not
           # a stale pre-update UI, PKI handler or CLI source.
           test "$(cat "$RUNNER_TEMP/offline-smoke/offline-assets/source-commit")" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF" == refs/heads/l2tp-dev || "$GITHUB_REF" == "refs/tags/offline-${GITHUB_SHA:0:12}" ]]; then
+            test "$(cat "$RUNNER_TEMP/offline-smoke/offline-assets/update-channel")" = l2tp-dev
+          fi
           bash "$RUNNER_TEMP/offline-smoke/scripts/offline/verify-release-content.sh" "$RUNNER_TEMP/offline-smoke"
+          bash scripts/test-fresh-install-release.sh
           for file in \
             webpanel/frontend/clients.html \
             webpanel/frontend/routing.html \
@@ -228,7 +250,7 @@ jobs:
       # Store the verified files as a fallback when Release writes are restricted.
       # Previous repository versions avoided artifacts because of storage quotas.
       - name: Keep verified bundle as downloadable Actions artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         continue-on-error: true
         with:
           name: SURENA-offline-${{ matrix.os }}-${{ github.sha }}
@@ -236,10 +258,11 @@ jobs:
             ${{ runner.temp }}/built/*.run
             ${{ runner.temp }}/built/*.sha256
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
 
       # Direct Release uploads avoid GitHub Actions artifact-storage quota.
       - name: Upload verified offline bundle to draft GitHub Release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/l2tp-dev' || startsWith(github.ref, 'refs/tags/offline-'))
         env:
           GH_TOKEN: ${{ secrets.SURENA_RELEASE_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
@@ -247,12 +270,31 @@ jobs:
         run: |
           set -Eeuo pipefail
           tag="offline-${GITHUB_SHA:0:12}"
+          title="SURENA Offline | Ubuntu 22.04 / 24.04 / 26.04 | AMD64 | ${GITHUB_SHA:0:12}"
+          flags=(--target "$GITHUB_SHA")
+          guide_ref=l2tp-dev
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            title="SURENA Offline | Ubuntu 22.04 / 24.04 / 26.04 | AMD64 | ${GITHUB_SHA:0:12}"
+            flags=(--verify-tag --latest)
+            guide_ref="$GITHUB_SHA"
+          fi
+          notes="$RUNNER_TEMP/offline-release-notes.md"
+          {
+            printf 'Source commit `%s`\n\n' "$GITHUB_SHA"
+            printf '%s\n\n' 'Fresh AMD64 install packages for Ubuntu 22.04, 24.04 and 26.04. Each installer has a matching SHA-256 file. Select the package matching the target server and verify it before running it.'
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              printf '%s\n\n' 'Final release from the l2tp-dev branch. Package integrity and offline dependency closure are checked by CI.'
+              printf '%s\n' '```bash' "rev=$GITHUB_SHA" 'installer=SURENA-offline-ubuntu2404-amd64.run' 'sha256sum -c "$installer.sha256"' '# On the Master' 'sudo bash "$installer" --readiness "$rev"' '# On each Node' 'sudo bash "$installer" --node --readiness "$rev"' '```'
+            fi
+            printf '\n[Installation guide / راهنمای نصب](https://github.com/%s/blob/%s/docs/OFFLINE-RELEASE.md)\n' "$GH_REPO" "$guide_ref"
+          } > "$notes"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             if ! gh release create "$tag" \
-              --target "$GITHUB_SHA" \
+              "${flags[@]}" \
               --draft \
-              --title "SURENA Offline Master | Ubuntu 22.04 + 24.04 + 26.04 | amd64 | ${GITHUB_SHA:0:12}" \
-              --notes "SURENA Offline Master (Ubuntu 22.04/24.04/26.04, AMD64). Verified offline dependency closure, bundle source-commit and checksum integrity for fresh Master VPS only. Includes strict OpenVPN session accounting v6 (management status 3 fallback; no historical counter replay), full responsive client UI (Edit/Copy Sub/More), Outbounds V2 (Outbounds/Routing Rules/Advanced tabs, responsive cards and edit modal), local OpenVPN UDP port-location creator and per-port Outbound selection (Single/Failover, manual Bind/Activate), CSS deployment/cache fixes, PKI checks, traffic/quota fixes, delegated admin, OpenVPN, IKEv2, PostgreSQL and Backup V2. All three .run installers and matching .sha256 files are attached. Public assets need no GitHub login. NOT for upgrades to an existing Master and NOT for ARM64. فارسی: نصب آفلاین فقط برای سرور تازه است، نه پنل دارای کاربر. Instructions: https://github.com/Net-spoof/SORENA-OVP-PANEL/blob/l2tp-dev/docs/OFFLINE-RELEASE.md"; then
+              --title "$title" \
+              --notes-file "$notes"; then
               # The other OS jobs publish assets concurrently. Another job
               # can create the same draft release between view and create.
               # Treat an existing release as success, not as a lost upload.
@@ -263,10 +305,14 @@ jobs:
                 sleep 2
               done
               if ! gh release view "$tag" >/dev/null 2>&1; then
-                echo "::warning::Release creation denied by token policy. Build verified; inspect Actions artifacts or configure SURENA_RELEASE_TOKEN."
-                exit 0
+                echo "::error::Release creation failed. Check this run for the verified fallback artifact."
+                exit 1
               fi
             fi
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && "$(gh release view "$tag" --json isDraft --jq .isDraft)" != true ]]; then
+            echo "Release $tag is already published; keeping its existing assets."
+            exit 0
           fi
           gh release upload "$tag" "$OUT_DIR"/*.run "$OUT_DIR"/*.sha256 --clobber
 
@@ -274,7 +320,7 @@ jobs:
     name: Verify offline assets and publish Release
     needs: build
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/l2tp-dev' || startsWith(github.ref, 'refs/tags/offline-'))
     steps:
       - name: Verify all three OS packages and publish
         env:
@@ -283,9 +329,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           tag="offline-${GITHUB_SHA:0:12}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            echo "::warning::Verified offline bundles could not be published as a Release (token policy). See build job artifacts."
-            exit 0
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
           fi
           assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
           for os in 2204 2404 2604; do
@@ -298,7 +343,9 @@ jobs:
               exit 1
             }
           done
-          # Mark the newly verified release as Latest; keep all older tags for rollback.
-          gh release edit "$tag" --draft=false --latest
-          echo "LATEST_RELEASE_TAG=$tag"
-          echo "STABLE_DOWNLOAD=https://github.com/$GH_REPO/releases/latest"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            gh release edit "$tag" --draft=false --latest
+          else
+            gh release edit "$tag" --draft=false --latest
+          fi
+          gh release view "$tag" --json url --jq .url
