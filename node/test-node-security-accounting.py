@@ -151,6 +151,13 @@ def main():
         assert live[0]["session_uuid"] == session_uuid
         assert agent["security_status"]()["accounting_version"] == 1
 
+        # OpenVPN passes a temp file path after "connect"; main must accept it
+        # (regression: rejecting it AUTH_FAILED every node connection).
+        carol_env = dict(connect_env, common_name="carol",
+                         ifconfig_pool_remote_ip="10.88.0.4")
+        with patch.dict(os.environ, carol_env):
+            assert hook.main(["connect", "/tmp/client-connect.txt"]) == 0
+
         disconnect_env = dict(connect_env, bytes_received="150", bytes_sent="250")
         final = hook.record_disconnect(disconnect_env, spool)
         assert final["total_bytes"] == 400

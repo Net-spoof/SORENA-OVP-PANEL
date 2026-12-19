@@ -350,7 +350,9 @@ def record_disconnect(env, root=SPOOL):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) != 1 or argv[0] not in ("connect", "disconnect"):
+    # OpenVPN appends a temporary client-connect file path as an extra
+    # argument; rejecting it would AUTH_FAILED every connection.
+    if not 1 <= len(argv) <= 2 or argv[0] not in ("connect", "disconnect"):
         print("Usage: irangate-node-accounting-hook.py connect|disconnect", file=sys.stderr)
         return 2
     if argv[0] == "connect":
