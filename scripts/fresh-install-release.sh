@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared by the online installers and the verified offline payload.
 
-SURENA_READINESS_BRANCH=fix/production-readiness-20261216
+SURENA_READINESS_BRANCH=l2tp-dev
 
 readiness_install_error() {
     printf '[SURENA install] %s\n' "$*" >&2
@@ -13,7 +13,7 @@ verify_readiness_git_source() {
     source="$(cd "$1" && pwd -P)" || return 1
     local -a repo_git=(git -c "safe.directory=$source" -C "$source")
     [[ "$revision" =~ ^[a-f0-9]{40}$ ]] ||
-        { readiness_install_error "Specify the full 40-character readiness commit."; return 1; }
+        { readiness_install_error "Specify the full 40-character release commit."; return 1; }
     root="$("${repo_git[@]}" rev-parse --show-toplevel)" || return 1
     [[ "$root" == "$source" ]] ||
         { readiness_install_error "Run the installer from a complete repository checkout."; return 1; }
@@ -21,7 +21,7 @@ verify_readiness_git_source() {
     [[ "$head" == "$revision" ]] ||
         { readiness_install_error "Checkout is $head; expected $revision."; return 1; }
     if ! "${repo_git[@]}" merge-base --is-ancestor "$revision" "refs/remotes/origin/$SURENA_READINESS_BRANCH"; then
-        readiness_install_error "Commit is outside the fetched readiness channel."
+        readiness_install_error "Commit is outside the fetched release channel."
         return 1
     fi
     changes="$("${repo_git[@]}" status --porcelain --untracked-files=normal)" || return 1
@@ -32,11 +32,11 @@ verify_readiness_git_source() {
 verify_readiness_bundle_source() {
     local source="$1" revision="$2" bundled channel
     [[ "$revision" =~ ^[a-f0-9]{40}$ ]] ||
-        { readiness_install_error "Specify the full 40-character readiness commit."; return 1; }
+        { readiness_install_error "Specify the full 40-character release commit."; return 1; }
     bundled="$(cat "$source/offline-assets/source-commit")" || return 1
     channel="$(cat "$source/offline-assets/update-channel")" || return 1
     [[ "$bundled" == "$revision" && "$channel" == "$SURENA_READINESS_BRANCH" ]] ||
-        { readiness_install_error "Offline payload does not match the requested readiness commit."; return 1; }
+        { readiness_install_error "Offline payload does not match the requested release commit."; return 1; }
 }
 
 check_fresh_install_paths() {

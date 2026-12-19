@@ -91,7 +91,7 @@ SUBSCRIPTION_DOMAIN="$(
         }
     '
 )"
-SUBSCRIPTION_DOMAIN="${SUBSCRIPTION_DOMAIN:-subo.konkuriran.sbs}"
+SUBSCRIPTION_DOMAIN="${SUBSCRIPTION_DOMAIN:?Set SUBSCRIPTION_DOMAIN to your subscription domain, e.g. sub.example.com}"
 echo "IranGate subscription domain: $SUBSCRIPTION_DOMAIN"
 
 # Confirm the backend is reachable before touching nginx. Any HTTP response is

@@ -8,7 +8,7 @@
 
 ### انتخاب و انتقال فایل
 
-از یک دستگاه دارای اینترنت، [نسخه‌های GitHub](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) را باز کنید. در همان انتشار `readiness-*`، مقدار کامل **Source commit** و این دو فایل را بردارید.
+از یک دستگاه دارای اینترنت، [نسخه‌های GitHub](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) را باز کنید. در آخرین انتشار (Latest)، مقدار کامل **Source commit** و این دو فایل را بردارید.
 
 | نسخهٔ سرور | نصاب AMD64 | فایل کنترل SHA256 |
 | --- | --- | --- |
@@ -55,9 +55,9 @@ sha256sum -c "$installer.sha256" && sudo bash "$installer" --node --readiness "$
 
 The AMD64 self-extracting bundle contains local APT packages, Python dependencies, compiled tools and installers for both Master and Node. Use a fresh Ubuntu 22.04, 24.04 or 26.04 host matching the download. The destination needs `sudo`, `systemd`, `/dev/net/tun` and room to extract the bundle.
 
-1. From an internet-connected device, open a `readiness-*` [pre-release](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases). Copy its full source commit and download the installer and matching `.sha256` listed in the [file table](#انتخاب-و-انتقال-فایل).
+1. From an internet-connected device, open the [latest release](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest). Copy its full source commit and download the installer and matching `.sha256` listed in the [file table](#انتخاب-و-انتقال-فایل).
 2. Transfer both files to the destination and run `sha256sum -c "$installer.sha256"` using the downloaded installer filename. Proceed after the checksum passes.
 3. On the Master, run `sudo bash "$installer" --readiness "$rev"`. On each Node, run `sudo bash "$installer" --node --readiness "$rev"`. Set `rev` to the release's full source commit.
 4. Check the installed revision in `/opt/surena-releases/CURRENT` on the Master or `/opt/irangate-node-agent/INSTALL_REVISION` on a Node. Use the local SSH tunnel or your configured HTTPS endpoint for the Master. Register each Node in the Master over a private or encrypted link.
 
-Candidate releases have workflow checks for dependency closure, source revision and archive integrity. See the [release gates](PRODUCTION-READINESS-PR36.md) for runtime acceptance. For the stable channel, download [Latest](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest) and follow that release's installer instructions. [Existing server upgrades](EXISTING-SERVER-OPERATIONS.md) · [Node administration](../node/README.md)
+Releases are built from the final `l2tp-dev` branch with workflow checks for dependency closure, source revision and archive integrity. Download [Latest](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases/latest) and follow that release's installer instructions. [Existing server upgrades](EXISTING-SERVER-OPERATIONS.md) · [Node administration](../node/README.md)

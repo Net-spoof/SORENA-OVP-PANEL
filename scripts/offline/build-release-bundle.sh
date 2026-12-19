@@ -171,7 +171,7 @@ printf '%s\n' "$revision" > "$PAYLOAD/offline-assets/source-commit"
 source "$ROOT/scripts/fresh-install-release.sh"
 source_ref="${GITHUB_REF:-$(git -C "$ROOT" symbolic-ref -q HEAD || true)}"
 if [[ "$source_ref" == "refs/heads/$SURENA_READINESS_BRANCH" ||
-      "$source_ref" == "refs/tags/readiness-${revision:0:12}" ]]; then
+      "$source_ref" == "refs/tags/offline-${revision:0:12}" ]]; then
     printf '%s\n' "$SURENA_READINESS_BRANCH" > "$PAYLOAD/offline-assets/update-channel"
 fi
 

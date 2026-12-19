@@ -10,11 +10,11 @@
 - برای مستر، رکورد DNS یک دامنه مانند `panel.example.com` را به IP عمومی خودتان متصل کنید. برای صدور گواهی و دسترسی HTTPS پورت‌های TCP 80 و 443 را طبق تنظیمات نصب باز کنید.
 - پورت انتخابی OpenVPN، پورت UDP انتخابی WireGuard و UDP 500/4500 برای IKEv2 را بر اساس سرویس فعال در فایروال سرور و ارائه‌دهنده باز کنید. پورت داخلی API وب مستر روی loopback است.
 
-<a id="readiness-fresh-install"></a>
+<a id="fresh-install"></a>
 
 ### دریافت نسخهٔ دقیق
 
-از [Releases](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases) یک نسخهٔ `readiness-*` را انتخاب کنید و مقدار کامل ۴۰ کاراکتری `Source commit` را به‌جای `COMMIT_SHA` بگذارید. روی هر سرور از همان شناسه استفاده کنید. این شاخه کاندید PR #36 است و آمادگی Production آن در [گزارش انتشار](PRODUCTION-READINESS-PR36.md) ثبت می‌شود.
+نسخهٔ نهایی روی شاخهٔ `l2tp-dev` است. آخرین کامیت همان شاخه را بگیرید و مقدار کامل ۴۰ کاراکتری آن را به‌جای `COMMIT_SHA` بگذارید؛ روی مستر و همهٔ نودها از همان شناسه استفاده کنید تا نسخه‌ها یکسان باشند.
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git ca-certificates
@@ -48,8 +48,8 @@ sudo surena-node
 
 Use a separate fresh Ubuntu 22.04 or 24.04 AMD64 host for each role, with internet access, `systemd`, `/dev/net/tun` and `sudo`. Point your own panel domain at the Master and allow TCP 80/443 for HTTPS setup. Open only your chosen VPN listener ports. Restrict Node Agent and Control traffic to the Master over a private network or secure tunnel. Their defaults are TCP 8091 and 5024.
 
-1. Copy the full **Source commit** from one `readiness-*` [pre-release](https://github.com/Net-spoof/SORENA-OVP-PANEL/releases). On each host, run the [checkout commands](#readiness-fresh-install) with that commit.
+1. The final release lives on the `l2tp-dev` branch. Take its latest full commit SHA and, on each host, run the [checkout commands](#fresh-install) with that commit so Master and Nodes run the identical version.
 2. On the Master, run `sudo bash install.sh --readiness "$rev"`. Open the HTTPS address reported by the installer. Compare `/opt/surena-releases/CURRENT` with the source commit. Menu option 13 follows the enrolled branch.
 3. On each Node, run `sudo bash node/install-node.sh --readiness "$rev"`. Compare `/opt/irangate-node-agent/INSTALL_REVISION` with the source commit. Enter the Agent URL, shared token and public VPN endpoint in **Nodes → Add Node** on the Master.
 
-The `l2tp-dev` online channel is available separately. Its installers are `install.sh` for Master and `node/install-node.sh` for Node. [Node administration](../node/README.md) · [Offline bundles](OFFLINE-RELEASE.md) · [Upgrade and recovery](EXISTING-SERVER-OPERATIONS.md)
+Installers are `install.sh` for the Master and `node/install-node.sh` for Nodes. [Node administration](../node/README.md) · [Offline bundles](OFFLINE-RELEASE.md) · [Upgrade and recovery](EXISTING-SERVER-OPERATIONS.md)
