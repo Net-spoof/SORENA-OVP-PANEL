@@ -85,7 +85,7 @@ jobs:
           test "$GITHUB_REF" = "refs/tags/offline-${GITHUB_SHA:0:12}"
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/l2tp-dev
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.12'
           cache: true
