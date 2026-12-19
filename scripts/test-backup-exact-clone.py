@@ -48,7 +48,59 @@ for name in (
 ):
     assert name in export and name in importer, name
 assert '"exact_clone": True' in export
-assert '"restore_success": not pending_nodes' in importer
 assert "schedule_panel_restart" in importer
 assert "4 << 30" in backend
+
+# P0: partial node backup must not restore as full success.
+assert mod.node_restore_incomplete({"pending": [], "failed": [], "not_captured": []}) == []
+incomplete = mod.node_restore_incomplete({
+    "pending": [{"id": "a"}],
+    "failed": [{"id": "b", "error": "x"}],
+    "not_captured": [{"id": "c", "status": "failed"}],
+})
+assert [item["id"] for item in incomplete] == ["a", "b", "c"], incomplete
+assert '"restore_success": not incomplete_nodes' in importer
+assert '"exact_clone": not incomplete_nodes' in importer
+assert "not_captured" in importer and "skipped-disabled" in importer
+
+# P0: node accounting spool is in snapshot sources and restore mappings,
+# with legacy-snapshot protection for the live spool.
+install_node = (ROOT / "node/install-node.sh").read_text()
+assert install_node.count("payload/var/lib/surena-node-accounting") >= 2
+assert "normalize_accounting_spool" in install_node
+assert "accounting_spool_included" in install_node
+
+# P1: passphrase continuity + root-only reveal, never inside archive.
+encryption = (ROOT / "webpanel/backend/backup_encryption.go").read_text()
+telegram = (ROOT / "webpanel/backend/telegram_backup_scheduler.go").read_text()
+assert "installBackupPassphrase" in encryption and "installBackupPassphrase" in backend
+assert "backupPassphraseHandler" in backend and "delegatedRootOnly" in backend
+assert "backup-encryption.passphrase" in telegram  # caption warning names the file
+
+# P1: torn-snapshot guard fingerprints mutation-sensitive state.
+spec2 = importlib.util.spec_from_file_location(
+    "backup_export", ROOT / "deploy/master/scripts/irangate-backup-v2-export.py"
+)
+export_mod = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(export_mod)
+with tempfile.TemporaryDirectory() as td:
+    clients = Path(td) / "clients"
+    clients.mkdir()
+    (clients / "alice.json").write_text('{"name":"alice"}')
+    before = export_mod.mutation_fingerprint((clients,))
+    assert before == export_mod.mutation_fingerprint((clients,))
+    (clients / "bob.json").write_text('{"name":"bob"}')
+    after = export_mod.mutation_fingerprint((clients,))
+    assert before != after
+    try:
+        export_mod.require_no_mutation(before, after)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("torn snapshot mutation not detected")
+
+# Telegram parts carry SHA256 checksums.
+assert "telegramBackupPartSHA256" in telegram
+assert "Part SHA256" in telegram and "Expected SHA256" in telegram
+
 print("backup exact-clone fixture: ok")

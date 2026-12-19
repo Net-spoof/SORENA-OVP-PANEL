@@ -188,12 +188,73 @@ def local_block(name):
     return ok
 
 
+_NODE_INSTALLATION_CACHE = {}
+
+
+def node_usage_installation_id(node):
+    """Authenticated /usage probe returning the node's installation id.
+
+    Production presence rows use source_id "node-uuid:<installation_id>",
+    which never appears in nodes.json, so the connection-limit enforcer
+    must resolve it from the node itself. Fail safe: any error, redirect,
+    oversized or malformed reply yields "" (no node, no kick).
+    """
+    agent = str(node.get("agent_url") or "").strip()
+    token = node.get("token", "")
+    try:
+        parsed = urllib.parse.urlparse(agent)
+    except (ValueError, TypeError):
+        return ""
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query
+            or parsed.fragment or parsed.path not in ("", "/") or not token):
+        return ""
+    url = agent.rstrip("/") + "/usage"
+    req = urllib.request.Request(url, method="GET", headers={
+        "Authorization": "Bearer " + token,
+    })
+    try:
+        opener = urllib.request.build_opener(NoNodeRedirect(), urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=3) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            return ""
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        return ""
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        return ""
+    installation = str(payload.get("installation_id") or "").strip().lower()
+    return installation if re.fullmatch(r"[0-9a-f]{32}", installation) else ""
+
+
+def _declared_installation_id(node):
+    for key in ("installation_id", "node_installation_id",
+                "accounting_installation_id", "install_id"):
+        value = str(node.get(key) or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{32}", value):
+            return value
+    return ""
+
+
+def _node_installation_id(node):
+    declared = _declared_installation_id(node)
+    if declared:
+        return declared
+    cache_key = (str(node.get("id") or node.get("name") or ""),
+                 str(node.get("agent_url") or ""))
+    if cache_key not in _NODE_INSTALLATION_CACHE:
+        _NODE_INSTALLATION_CACHE[cache_key] = node_usage_installation_id(node)
+    return _NODE_INSTALLATION_CACHE[cache_key]
+
+
 def find_node_for_source(source_id):
     sid = str(source_id or "").strip().lower()
     if not sid:
         return None
 
-    for node in get_nodes():
+    nodes = get_nodes()
+    for node in nodes:
         vals = [
             node.get("id"),
             node.get("name"),
@@ -205,7 +266,21 @@ def find_node_for_source(source_id):
             if str(v or "").strip().lower() == sid:
                 return node
 
-    return None
+    # Production node sessions are keyed by accounting installation id:
+    # source_id = "node-uuid:<32-hex installation_id>".
+    match = re.fullmatch(r"node-uuid:([0-9a-f]{32})", sid)
+    if not match:
+        return None
+    wanted = match.group(1)
+    remote = [node for node in nodes if is_remote_node(node)]
+    # Field matches first; only probe /usage when no node declares it.
+    matches = [node for node in remote
+               if _declared_installation_id(node) == wanted]
+    if not matches:
+        matches = [node for node in remote
+                   if _node_installation_id(node) == wanted]
+    # Ambiguous identity must never kick a session on the wrong node.
+    return matches[0] if len(matches) == 1 else None
 
 def node_temp_kick_session(source_id, name):
     node = find_node_for_source(source_id)
@@ -484,8 +559,12 @@ def remote_actions(name, action, nodes=None):
         if action == "/block-client":
             return block_node_client(node, name)
         ok,msg = call_node(node, action, name)
-        return {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg,
+        receipt = {"node":node.get("id") or node.get("name"),"ok":ok,"message":msg,
                 "transport":node_transport_identity(node)}
+        runtime = node.get("block_runtime")
+        if isinstance(runtime, dict):
+            receipt["node_instance"] = runtime["node_instance"]
+        return receipt
     if not nodes:
         return []
     with ThreadPoolExecutor(max_workers=min(32,len(nodes))) as pool:
@@ -576,7 +655,9 @@ def unblock_everywhere(name):
     ok, msg = wireguard_cmd("unblock", name)
     results["wireguard"] = {"ok": ok, "message": msg}
 
-    results["nodes"] = remote_actions(name, "/unblock-client")
+    # Probe node health like the block path so receipts carry the node
+    # instance; retry can then spot a replaced node under the same id.
+    results["nodes"] = remote_actions(name, "/unblock-client", get_block_nodes())
 
     return results
 
@@ -623,6 +704,14 @@ def configured_access_reason(client, enabled, current_reason, quota_reason, used
         return "expired"
     if limit and used >= limit:
         return "traffic_limit"
+    # Canonical client JSON was just edited (quota/expiry extended) while
+    # the PG policy row may not have synced yet. Trust the canonical
+    # values when they are present and no longer exceeded, so reactivation
+    # is immediate instead of waiting for the next policy sync.
+    if quota_reason == "traffic_limit" and "traffic_limit_bytes" in client:
+        return None
+    if quota_reason == "expired" and expires is not None:
+        return None
     return quota_reason
 
 
@@ -686,14 +775,21 @@ def reconcile_client_access(name):
                     UPDATE clients SET is_blocked = %s, block_reason = %s, updated_at = now()
                     WHERE client_name = %s
                 """, (bool(reason), reason, name))
+                details = {
+                    "block_results" if reason else "unblock_results": results,
+                }
+                if not reason:
+                    # Record why the client was blocked so the unblock
+                    # retry guard can distinguish a quota/manual-reactivation
+                    # unblock from an unknown one.
+                    details["previous_block_reason"] = current_reason
+                    details["previous_quota_reason"] = quota_reason
                 cur.execute("""
                     INSERT INTO quota_blocks (client_name, blocked, reason, details, updated_at)
                     VALUES (%s, %s, %s, %s::jsonb, now())
                     ON CONFLICT (client_name) DO UPDATE SET blocked=EXCLUDED.blocked,
                         reason=EXCLUDED.reason, details=EXCLUDED.details, updated_at=now()
-                """, (name, bool(reason), reason, json.dumps({
-                    "block_results" if reason else "unblock_results": results,
-                })))
+                """, (name, bool(reason), reason, json.dumps(details)))
             if not acknowledged:
                 return 1
             return 10 if reason else 0
@@ -726,13 +822,16 @@ def backend_retry_targets(prior_results, nodes, action=None):
         old = old_nodes.get(name)
         if old is not None and old.get("ok") is False:
             targets.append(("node", node))
-        elif action == "block" and name:
+        elif action in ("block", "unblock") and name:
+            # A node added or replaced after the original action never
+            # received it. Mirror the block-side detection for unblock so
+            # a stale marker on a replacement node is cleared too.
             runtime = node.get("block_runtime")
             if (old is None or (old.get("transport") and old["transport"] != node_transport_identity(node))
                     or (runtime is False and old.get("node_instance"))
                     or (isinstance(runtime, dict) and (
                         old.get("node_instance") != runtime["node_instance"]
-                        or (old.get("block_state") == "absent"
+                        or (action == "block" and old.get("block_state") == "absent"
                             and old.get("client_inventory") != runtime["client_inventory"])))):
                 targets.append(("node", node))
     return targets
@@ -778,6 +877,9 @@ def redo_failed_backends(name, action, prior, nodes):
                 ok, msg = call_node(node, "/unblock-client", name)
                 item_update = {"node": node_name, "ok": bool(ok),
                                "message": str(msg)[:500], "transport": node_transport_identity(node)}
+                runtime = node.get("block_runtime")
+                if isinstance(runtime, dict):
+                    item_update["node_instance"] = runtime["node_instance"]
             if index is None:
                 entries.append(item_update)
             else:
@@ -1056,6 +1158,10 @@ def guard_enforcer_self_test():
     assert reason({"traffic_limit_bytes": 10}, True, "manual", None, 10, now) == "traffic_limit"
     assert reason({}, True, "manual", "expired", 0, now) == "expired"
     assert reason({"traffic_limit_bytes": 10}, True, "manual", None, 9, now) is None
+    # Quota just extended in canonical JSON; stale PG quota reason must not
+    # keep the client blocked, but missing canonical fields stay fail-closed.
+    assert reason({"traffic_limit_bytes": 100}, True, "traffic_limit", "traffic_limit", 50, now) is None
+    assert reason({}, True, "traffic_limit", "traffic_limit", 50, now) == "traffic_limit"
     assert reason({}, True, "external_hold", None, 0, now) == "external_hold"
     assert reason({"wireguard_manual_disabled": True}, True, "", None, 0, now) == "manual"
     acks = {"local": True, "wireguard": {"ok": True}, "ikev2": {"ok": True}, "nodes": []}
@@ -1120,7 +1226,7 @@ def guard_enforcer_self_test():
     old_ack = {"nodes":[{"node":"same","ok":True,"transport":node_transport_identity(old_node)}]}
     assert backend_retry_targets(old_ack, [old_node], "block") == []
     assert backend_retry_targets(old_ack, [replacement, added], "block") == [("node", replacement), ("node", added)]
-    assert backend_retry_targets(old_ack, [replacement, added], "unblock") == []
+    assert backend_retry_targets(old_ack, [replacement, added], "unblock") == [("node", replacement), ("node", added)]
     assert node_acknowledges({"success":True,"name":"Alice"}, "Alice")
     assert not node_acknowledges({"success":True,"name":"alice"}, "Alice")
     assert not node_acknowledges({"success":True}, "Alice")
@@ -1143,7 +1249,7 @@ def guard_enforcer_self_test():
     rebooted = dict(upgraded, block_runtime=dict(runtime, node_instance="d" * 64))
     assert backend_retry_targets(repaired, [changed], "block") == [("node", changed)]
     assert backend_retry_targets(repaired, [rebooted], "block") == [("node", rebooted)]
-    assert backend_retry_targets(repaired, [rebooted], "unblock") == []
+    assert backend_retry_targets(repaired, [rebooted], "unblock") == [("node", rebooted)]
     with patch(__name__ + ".node_control_payload", return_value={
             "success": True, "name": "Alice", "block_client_api": 2, "block_state": "blocked", **runtime,
             }):
@@ -1222,6 +1328,32 @@ def guard_enforcer_self_test():
         assert node_kick_exact("finland","alice","192.0.2.1:443","10.8.0.2")==(
             False,"node_session_not_verified; session identity did not match live OpenVPN state")
     print("NODE_TARGETED_SESSION_KICK_API_SELF_TEST=PASS")
+    # Production presence rows key node sessions by installation id.
+    fin_id, tur_id = "f" * 32, "e" * 32
+    catalog = [
+        {"id": "local", "agent_url": "local"},
+        {"id": "finland", "agent_url": "http://192.0.2.10:8091", "token": "t" * 32,
+         "installation_id": fin_id},
+        {"id": "azerbaijan", "name": "Turkey",
+         "agent_url": "http://192.0.2.11:8091", "token": "t" * 32},
+    ]
+    _NODE_INSTALLATION_CACHE.clear()
+    with patch(__name__ + ".get_nodes", return_value=catalog), \
+         patch(__name__ + ".node_usage_installation_id", return_value=tur_id) as probe:
+        assert find_node_for_source("node-uuid:" + fin_id)["id"] == "finland"
+        probe.assert_not_called()  # nodes.json field wins, no probe needed
+        assert find_node_for_source("node-uuid:" + tur_id)["id"] == "azerbaijan"
+        assert find_node_for_source("node-uuid:" + tur_id)["id"] == "azerbaijan"
+        assert probe.call_count == 1  # cached per run
+        assert find_node_for_source("node-uuid:" + "d" * 32) is None
+        assert find_node_for_source("node-uuid:not-hex") is None
+        assert find_node_for_source("finland")["id"] == "finland"
+    _NODE_INSTALLATION_CACHE.clear()
+    ambiguous = [dict(catalog[1]), dict(catalog[1], id="clone")]
+    with patch(__name__ + ".get_nodes", return_value=ambiguous):
+        assert find_node_for_source("node-uuid:" + fin_id) is None
+    _NODE_INSTALLATION_CACHE.clear()
+    print("NODE_UUID_SOURCE_RESOLUTION_SELF_TEST=PASS")
     assert not live_openvpn_match("CLIENT_LIST\tbob\t192.0.2.1:443\t10.8.0.2","alice","192.0.2.1:443","10.8.0.2")
     # Session termination must share the collector's identity resolution and
     # never fall back to killing a different SA of the same (or another) user.
@@ -1609,7 +1741,7 @@ with conn.cursor() as cur:
     for name, limitb, expiry, current_block_reason, details_raw, current_reason in retry_unblock_rows:
         details = load_db_details(details_raw)
         prior = details.get("unblock_results")
-        targets = backend_retry_targets(prior, configured_nodes)
+        targets = backend_retry_targets(prior, configured_nodes, "unblock")
         if not targets:
             continue
         if current_block_reason is not None or current_reason is not None:
@@ -1619,6 +1751,13 @@ with conn.cursor() as cur:
             details.get("previous_block_reason"),
             details.get("previous_quota_reason"),
         )
+        if not ok and not details.get("previous_block_reason") \
+                and not details.get("previous_quota_reason"):
+            # Reconcile-path unblocks (manual reactivation / quota extend)
+            # historically recorded no previous reason. Current policy is
+            # rechecked below (block reason, quota, canonical admin/manual
+            # flags, row lock), so retrying the failed backend is safe.
+            ok, why = True, "RECONCILE_UNBLOCK_RETRY"
         if guarded and ok:
             ok, why = guard_metadata(name, limitb, expiry, panel_clients)
         if guarded and not ok:
@@ -1645,12 +1784,12 @@ with conn.cursor() as cur:
                 VALUES (%s,'db_unblock_retry','quota_cleared',%s::jsonb)
             """, (name, json.dumps({
                 "retried_targets": attempts,
-                "pending_after": len(backend_retry_targets(new_results, configured_nodes)),
+                "pending_after": len(backend_retry_targets(new_results, configured_nodes, "unblock")),
             })))
             applied_guarded_actions += 1
             retry_attempts += 1
             retry_backends += attempts
-            retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes)))
+            retry_outstanding += int(bool(backend_retry_targets(new_results, configured_nodes, "unblock")))
             conn.commit()
 
     print()

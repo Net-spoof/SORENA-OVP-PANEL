@@ -45,6 +45,58 @@ COMPACT_EXCLUDED_TABLE_DATA = (
 )
 
 
+# State copied live outside the DB checkpoint. If any of it changes while
+# the export runs, the archive could mix two panel generations (DB row
+# without cert, token mismatch, node set drift). Fingerprint before the
+# checkpoint and again after all copies; fail loudly so the operator
+# retries instead of receiving a torn "exact clone".
+MUTATION_SENSITIVE_PATHS = (
+    Path("/opt/irangate/database/clients"),
+    Path("/opt/irangate/database/settings.json"),
+    Path("/opt/irangate/webpanel/nodes.json"),
+    Path("/opt/irangate/webpanel/delegated_admins.json"),
+    Path("/opt/irangate/webpanel/admin.json"),
+    Path("/opt/irangate/webpanel/server.json"),
+    Path("/opt/irangate/webpanel/subscriptions.json"),
+    Path("/etc/openvpn/easy-rsa/pki/index.txt"),
+    Path("/etc/openvpn/easy-rsa/pki/serial"),
+    Path("/etc/openvpn/server/crl.pem"),
+    Path("/etc/irangate/webpanel.env"),
+)
+
+
+def mutation_fingerprint(paths=MUTATION_SENSITIVE_PATHS) -> str:
+    digest = hashlib.sha256()
+    for base in paths:
+        digest.update(str(base).encode() + b"\0")
+        if base.is_dir() and not base.is_symlink():
+            entries = sorted(
+                (item for item in base.rglob("*") if item.is_file() and not item.is_symlink()),
+                key=lambda item: item.relative_to(base).as_posix(),
+            )
+        elif base.is_file() and not base.is_symlink():
+            entries = [base]
+        else:
+            digest.update(b"absent\0")
+            continue
+        for item in entries:
+            digest.update(item.relative_to(base).as_posix().encode() if base.is_dir() else b"file")
+            digest.update(b"\0")
+            with item.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def require_no_mutation(before: str, after: str) -> None:
+    if before != after:
+        raise RuntimeError(
+            "panel state changed during backup export (client/admin/node/PKI "
+            "mutation); archive would be torn, retry the backup"
+        )
+
+
 def backup_profile() -> str:
     profile = os.environ.get(
         "IRANGATE_BACKUP_PROFILE", "compact"
@@ -1487,6 +1539,7 @@ def main() -> int:
             exist_ok=True,
         )
 
+        mutation_before = mutation_fingerprint()
         with live_accounting_checkpoint(stage) as (snapshot,final_present,traffic_present):
             run_pg_dump(stage,snapshot)
         components.append("postgres")
@@ -1685,6 +1738,7 @@ def main() -> int:
         components.append(
             "runtime-extras"
         )
+        require_no_mutation(mutation_before, mutation_fingerprint())
 
         write_manifest(
             stage,

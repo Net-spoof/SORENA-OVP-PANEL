@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -1393,6 +1394,7 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested 
 		return
 	}
 
+	previousTrafficLimit := delegatedInt64(clientData["traffic_limit_bytes"])
 	previousNodeIDs :=
 		nodeIDsFromClientData(
 			clientData,
@@ -1554,6 +1556,23 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested 
 		}
 	}
 
+	// Adding quota/time (or resetting traffic) must reactivate a
+	// quota-blocked client immediately, not on the next enforcer cycle.
+	// Manual disable, admin suspension and retirement still win: those
+	// clients are not reconciled here and stay blocked.
+	// Traffic reset reactivates in updateClientWithGlobalResetHandler,
+	// after the PostgreSQL usage reset has actually happened.
+	quotaExtended := req.ExpirationDays != nil ||
+		(req.TrafficLimitBytes != nil && previousTrafficLimit > 0 &&
+			(*req.TrafficLimitBytes == 0 || *req.TrafficLimitBytes > previousTrafficLimit))
+	reactivateAfterQuota := quotaExtended &&
+		!delegatedBool(clientData["admin_suspended"]) &&
+		!delegatedBool(clientData["wireguard_manual_disabled"]) &&
+		clientData[clientRetirementPendingKey] != true
+	if reactivateAfterQuota {
+		clientData[clientAccessPendingKey] = true
+	}
+
 	applyAccess := req.Active != nil && (!*req.Active || !resetRequested)
 	if req.Active != nil && *req.Active && clientData[clientRetirementPendingKey] == true {
 		sendClientAccessError(w, errClientAccessBlocked)
@@ -1635,6 +1654,14 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested 
 		if err := reconcileClientAccess(name, clientData); err != nil {
 			sendClientAccessError(w, err)
 			return
+		}
+	} else if reactivateAfterQuota {
+		// The edit itself is saved; a still-blocked (quota still
+		// insufficient) or pending runtime confirmation must not fail it.
+		// Pending state stays on the client and is retried.
+		if err := reconcileClientAccess(name, clientData); err != nil {
+			log.Printf("quota-extend reactivation pending for %s: %v", name, err)
+			queueClientAccessRetry(name)
 		}
 	}
 
@@ -3719,6 +3746,19 @@ func findClientBySubscriptionToken(token string) (string, map[string]interface{}
 	if err != nil {
 		return "", nil, err
 	}
+	// Re-verify against the freshly read client JSON: a stale index entry
+	// must never resurrect a rotated/revoked subscription token.
+	currentToken, _ := clientData["subscription_token"].(string)
+	if currentToken == "" ||
+		subtle.ConstantTimeCompare([]byte(currentToken), []byte(token)) != 1 {
+		return "", nil, fmt.Errorf("subscription not found")
+	}
+	// During credential rework no link (old or new) may serve configs;
+	// the old token is already rotated away and the new one is only
+	// handed out in the rework response after the flag is cleared.
+	if clientData["rework_in_progress"] == true {
+		return "", nil, fmt.Errorf("subscription rework in progress")
+	}
 	if jsonName, ok := clientData["name"].(string); ok && jsonName != "" {
 		name = jsonName
 	}
@@ -4846,6 +4886,7 @@ func main() {
 	api.HandleFunc("/logs/tail", tailLogsHandler).Methods("GET")
 	api.HandleFunc("/logs/stream", streamLogsHandler).Methods("GET")
 	api.HandleFunc("/backup/export", exportBackupV2Handler).Methods("GET")
+	api.HandleFunc("/backup/passphrase", backupPassphraseHandler).Methods("POST")
 	api.HandleFunc("/backup/import", importBackupV2Handler).Methods("POST")
 	api.HandleFunc("/backup/import/status/{jobID:[a-f0-9]{32}}", getBackupImportJobStatusHandler).Methods("GET")
 	api.HandleFunc("/users", getUsersHandler).Methods("GET")

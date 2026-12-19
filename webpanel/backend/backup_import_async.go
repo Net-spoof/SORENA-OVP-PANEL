@@ -164,7 +164,7 @@ func backupImportFailureText(stderr, stdout []byte, runErr error) string {
 // The backupExecutionMu lock is acquired by the request handler before this
 // function is launched. Only the worker releases it. The uploaded file is
 // retained until the restore process finishes, not until the HTTP 202 reply.
-func runBackupImportAsync(job backupImportJob, uploadPath string, work *backupWorkspace) {
+func runBackupImportAsync(job backupImportJob, uploadPath string, work *backupWorkspace, backupPassword string) {
 	defer backupExecutionMu.Unlock()
 	defer work.cleanup()
 	defer backupImportActive.Delete(job.ID)
@@ -207,6 +207,15 @@ func runBackupImportAsync(job backupImportJob, uploadPath string, work *backupWo
 	}
 	job.NodeRestore = result["node_restore"]
 	job.Restored = result["restored"]
+
+	// Install the operator-supplied passphrase for continuity when the
+	// importer produced a result (full or partial master restore), never
+	// after a failed/rolled-back restore.
+	if runErr == nil && parseErr == nil && backupPassword != "" {
+		if err := installBackupPassphrase(backupPassword); err != nil {
+			job.Warning = strings.TrimSpace(job.Warning + " Passphrase continuity install failed: " + err.Error())
+		}
+	}
 
 	if runErr != nil {
 		job.Status = "failed"

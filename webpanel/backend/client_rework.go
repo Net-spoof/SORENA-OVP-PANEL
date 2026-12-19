@@ -46,10 +46,14 @@ type clientReworkResponse struct {
 	IKEv2                  IKEv2SubscriptionInfo    `json:"ikev2,omitempty"`
 	IKEv2Error             string                   `json:"ikev2_error,omitempty"`
 	WireGuardRotated       bool                     `json:"wireguard_rotated"`
+	WireGuardQuarantined   bool                     `json:"wireguard_quarantined,omitempty"`
 	WireGuardError         string                   `json:"wireguard_error,omitempty"`
 	SafetyDirectory        string                   `json:"safety_directory,omitempty"`
 	ReworkedAt             string                   `json:"reworked_at"`
 	Partial                bool                     `json:"partial"`
+	// Error is set on partial failures after the token was rotated; the
+	// response still carries the new (only valid) subscription link.
+	Error string `json:"error,omitempty"`
 }
 
 type clientReworkBackup struct {
@@ -256,6 +260,58 @@ func clientReworkWriteJSON(path string, data map[string]interface{}) error {
 		return err
 	}
 	return os.Rename(temporary, path)
+}
+
+// clientReworkRotateTokenFirst persists the new subscription token and the
+// rework_in_progress flag BEFORE any credential is rotated. The old link
+// therefore dies immediately: it cannot download freshly rotated node (or
+// any other) configs while rework runs or after a partial failure.
+// findClientBySubscriptionToken also rejects lookups while the flag is set,
+// so even the new link serves nothing until rework finishes and clears it.
+// The new token is already durable at this point, so every later failure
+// path can return it instead of leaving the user with no link at all.
+func clientReworkRotateTokenFirst(
+	clientPath string,
+	clientData map[string]interface{},
+	newToken string,
+	reworkedAt string,
+) error {
+	clientData["subscription_token"] = newToken
+	clientData["rework_in_progress"] = true
+	clientData["rework_started_at"] = reworkedAt
+	if err := clientReworkWriteJSON(clientPath, clientData); err != nil {
+		return err
+	}
+	invalidateClientIndex()
+	clientsCache.mutex.Lock()
+	clientsCache.data = nil
+	clientsCache.timestamp = time.Time{}
+	clientsCache.mutex.Unlock()
+	return nil
+}
+
+// clientReworkClearInProgress removes the rework flag, records failed nodes,
+// and invalidates the index so the new link works (and the old stays dead).
+func clientReworkClearInProgress(
+	clientPath string,
+	failedNodes []string,
+) error {
+	raw, err := os.ReadFile(clientPath)
+	if err != nil {
+		return err
+	}
+	var latest map[string]interface{}
+	if err := json.Unmarshal(raw, &latest); err != nil {
+		return err
+	}
+	delete(latest, "rework_in_progress")
+	delete(latest, "rework_started_at")
+	latest["rework_failed_nodes"] = failedNodes
+	if err := clientReworkWriteJSON(clientPath, latest); err != nil {
+		return err
+	}
+	invalidateClientIndex()
+	return nil
 }
 
 func clientReworkRestoreMetadata(
@@ -650,7 +706,20 @@ func reworkClientHandler(w http.ResponseWriter, r *http.Request) {
 		FailedNodes: []string{},
 		ReworkedAt:  reworkedAt,
 	}
-	criticalFailure := false
+
+	// Revoke the old link first. From here on, failures are reported as
+	// partial success carrying the new link, never as a bare error that
+	// would leave the operator/user without the only valid token.
+	if err := clientReworkRotateTokenFirst(
+		clientPath, clientData, newToken, reworkedAt,
+	); err != nil {
+		sendError(w, "Failed to rotate subscription token: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	result.SubscriptionToken = newToken
+	result.SubscriptionURL = buildSubscriptionURL(r, newToken)
+	result.OldSubscriptionRevoked = oldToken != "" && oldToken != newToken
+	var reworkErrors []string
 
 	for _, node := range nodes {
 		nodeResult := clientReworkNodeResult{
@@ -665,7 +734,8 @@ func reworkClientHandler(w http.ResponseWriter, r *http.Request) {
 				nodeResult.Quarantined = true
 			} else {
 				nodeResult.Error += "; quarantine failed: " + quarantineErr.Error()
-				criticalFailure = true
+				reworkErrors = append(reworkErrors,
+					"node "+node.ID+" could not be quarantined; its old config may still work until node control access is repaired")
 			}
 		} else {
 			nodeResult.Success = true
@@ -678,15 +748,6 @@ func reworkClientHandler(w http.ResponseWriter, r *http.Request) {
 		result.Nodes = append(result.Nodes, nodeResult)
 	}
 
-	if criticalFailure {
-		sendError(
-			w,
-			"Client rework stopped: a failed node could not be quarantined; repair node control access before retrying",
-			http.StatusBadGateway,
-		)
-		return
-	}
-
 	if clientHasNode(clientData, "local") {
 		oldSerial, newSerial, safetyDir, rotateErr := clientReworkMaster(
 			name,
@@ -696,21 +757,36 @@ func reworkClientHandler(w http.ResponseWriter, r *http.Request) {
 			reworkedAt,
 		)
 		if rotateErr != nil {
-			sendError(
-				w,
-				"Master credential rework failed: "+rotateErr.Error(),
-				http.StatusInternalServerError,
-			)
-			return
+			// Master rollback restores the client JSON backup, which was
+			// taken after the token rotation, so the old link stays dead
+			// and the new link below remains the only valid one.
+			reworkErrors = append(reworkErrors,
+				"Master credential rework failed: "+rotateErr.Error())
+			result.SafetyDirectory = safetyDir
+		} else {
+			result.MasterRotated = true
+			result.MasterOldSerial = oldSerial
+			result.MasterNewSerial = newSerial
+			result.SafetyDirectory = safetyDir
 		}
-		result.MasterRotated = true
-		result.MasterOldSerial = oldSerial
-		result.MasterNewSerial = newSerial
-		result.SafetyDirectory = safetyDir
 
-		ikeInfo, ikeErr := clientReworkIKEv2(name, safetyDir)
+		ikeSafetyRoot := safetyDir
+		if ikeSafetyRoot == "" {
+			ikeSafetyRoot = filepath.Join(
+				"/opt/irangate/rework-safety", name,
+				time.Now().UTC().Format("20060102T150405Z"))
+		}
+		ikeInfo, ikeErr := clientReworkIKEv2(name, ikeSafetyRoot)
 		if ikeErr != nil {
 			result.IKEv2Error = ikeErr.Error()
+			// Do not leave the old IKEv2 password valid: revoke it. The
+			// user gets a fresh credential on the next successful rework.
+			if revoked, revokeErr := clientReworkRevokeIKEv2(name); revokeErr == nil && revoked {
+				result.IKEv2Revoked = true
+				result.IKEv2Error += "; old IKEv2 credential revoked (quarantined)"
+			} else if revokeErr != nil {
+				result.IKEv2Error += "; IKEv2 quarantine failed, old credential may still work: " + revokeErr.Error()
+			}
 		} else {
 			result.IKEv2Rotated = true
 			result.IKEv2 = ikeInfo
@@ -722,37 +798,47 @@ func reworkClientHandler(w http.ResponseWriter, r *http.Request) {
 			newToken,
 			reworkedAt,
 		); err != nil {
-			sendError(w, "Failed to update subscription token: "+err.Error(), http.StatusInternalServerError)
-			return
+			reworkErrors = append(reworkErrors,
+				"failed to restore client metadata (new link already active): "+err.Error())
 		}
 		revoked, revokeErr := clientReworkRevokeIKEv2(name)
 		if revokeErr != nil {
-			result.IKEv2Error = revokeErr.Error()
+			result.IKEv2Error = revokeErr.Error() +
+				"; old IKEv2 credential may still work"
 		} else {
 			result.IKEv2Revoked = revoked
 		}
 	}
 
-	clientRaw, readErr := os.ReadFile(clientPath)
-	if readErr == nil {
-		var latest map[string]interface{}
-		if json.Unmarshal(clientRaw, &latest) == nil {
-			latest["rework_failed_nodes"] = result.FailedNodes
-			_ = clientReworkWriteJSON(clientPath, latest)
-		}
-	}
-
 	if wireGuardSelected(clientData) {
 		if _, err := runMasterWireGuard("rotate", name); err != nil {
-			result.WireGuardError = "WireGuard rotation failed; old peer quarantined where possible"
+			result.WireGuardError = "WireGuard rotation failed"
+			// Quarantine the old peer so the previous config stops working.
+			if _, blockErr := runMasterWireGuard("block", name); blockErr == nil {
+				result.WireGuardQuarantined = true
+				result.WireGuardError += "; old peer blocked (quarantined)"
+			} else {
+				result.WireGuardError += "; quarantine failed, old peer may still work"
+			}
 		} else {
 			result.WireGuardRotated = true
 		}
 	}
-	result.SubscriptionToken = newToken
-	result.SubscriptionURL = buildSubscriptionURL(r, newToken)
-	result.OldSubscriptionRevoked = oldToken != "" && oldToken != newToken
-	result.Partial = len(result.FailedNodes) > 0 || result.IKEv2Error != "" || result.WireGuardError != ""
+
+	// Clear the in-progress flag last; only now may the new link serve
+	// configs. If clearing fails, retry once and report it — the token in
+	// this response is still the only valid one.
+	if err := clientReworkClearInProgress(clientPath, result.FailedNodes); err != nil {
+		if retryErr := clientReworkClearInProgress(clientPath, result.FailedNodes); retryErr != nil {
+			reworkErrors = append(reworkErrors,
+				"failed to clear rework_in_progress; new link stays blocked until repaired: "+retryErr.Error())
+		}
+	}
+	if len(reworkErrors) > 0 {
+		result.Error = strings.Join(reworkErrors, "; ")
+	}
+	result.Partial = len(result.FailedNodes) > 0 || result.IKEv2Error != "" ||
+		result.WireGuardError != "" || result.Error != ""
 
 	clientsCache.mutex.Lock()
 	clientsCache.data = nil

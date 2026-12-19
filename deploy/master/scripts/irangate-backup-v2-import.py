@@ -1281,6 +1281,21 @@ def save_pending_node_restore(
     return destination
 
 
+# Node index statuses that need no snapshot restore. Anything else that was
+# not captured (failed capture, unknown status) makes the restore partial:
+# a partial node backup must never be reported as a complete exact clone.
+NODE_STATUSES_NO_RESTORE = {"skipped-disabled", "local-covered-by-master"}
+
+
+def node_restore_incomplete(node_restore: dict) -> list:
+    """All reasons a node restore is not a complete success."""
+    incomplete = []
+    for key in ("pending", "failed", "not_captured"):
+        for item in node_restore.get(key) or []:
+            incomplete.append({"kind": key, **(item if isinstance(item, dict) else {"id": str(item)})})
+    return incomplete
+
+
 def restore_node_snapshots(
     root: Path,
 ) -> dict:
@@ -1292,7 +1307,8 @@ def restore_node_snapshots(
             "attempted": 0,
             "restored": [],
             "pending": [],
-            "failed": [],
+            "failed": [{"id": "*", "error": "node snapshot index missing from archive"}],
+            "not_captured": [],
         }
 
     index = json.loads(
@@ -1320,13 +1336,28 @@ def restore_node_snapshots(
         "restored": [],
         "pending": [],
         "failed": [],
+        "not_captured": [],
     }
 
     for entry in index.get("nodes", []):
         if not isinstance(entry, dict):
+            result["not_captured"].append(
+                {"id": "", "status": "invalid", "error": "invalid node index entry"}
+            )
             continue
 
         if entry.get("status") != "captured":
+            if entry.get("status") not in NODE_STATUSES_NO_RESTORE:
+                result["not_captured"].append(
+                    {
+                        "id": str(entry.get("id") or ""),
+                        "status": str(entry.get("status") or "unknown"),
+                        "error": str(
+                            entry.get("error")
+                            or "node snapshot was not captured in this backup"
+                        ),
+                    }
+                )
             continue
 
         node_id = str(entry.get("id") or "").strip()
@@ -3165,14 +3196,16 @@ def perform_restore(
                 )
 
                 pending_nodes = node_restore.get("pending") or []
+                incomplete_nodes = node_restore_incomplete(node_restore)
                 result = dict(validation)
 
                 result.update(
                     {
-                        "restore_success": not pending_nodes,
-                        "partial_success": bool(pending_nodes),
-                        "requires_node_retry": bool(pending_nodes),
-                        "exact_clone": True,
+                        "restore_success": not incomplete_nodes,
+                        "partial_success": bool(incomplete_nodes),
+                        "requires_node_retry": bool(incomplete_nodes),
+                        "incomplete_nodes": incomplete_nodes,
+                        "exact_clone": not incomplete_nodes,
                         "warning": (
                             "Shut down the old server before using this clone "
                             "to avoid duplicate panel/node/Telegram identity."

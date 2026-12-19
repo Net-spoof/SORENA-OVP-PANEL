@@ -51,6 +51,63 @@ func readBackupPassphraseFile(path string) (string, error) {
 	return pass, nil
 }
 
+// installBackupPassphrase atomically replaces the destination passphrase
+// with the operator-supplied import password after a successful restore, so
+// future scheduled/Telegram backups keep using the same passphrase as the
+// restored archive instead of silently diverging. The previous passphrase
+// is retained once as a root-only .previous file for recovery.
+func installBackupPassphrase(pass string) error {
+	return installBackupPassphraseFile(backupPassphrasePath, pass)
+}
+
+func installBackupPassphraseFile(path, pass string) error {
+	if len(pass) < 16 || len(pass) > 1024 {
+		return errors.New("invalid backup passphrase length")
+	}
+	if current, err := readBackupPassphraseFile(path); err == nil && current == pass {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		previous := path + ".previous"
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(previous, raw, 0600); err != nil {
+			return err
+		}
+		if err := os.Chmod(previous, 0600); err != nil {
+			return err
+		}
+	}
+	temp, err := os.CreateTemp(dir, ".backup-passphrase-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if err := temp.Chmod(0600); err != nil {
+		temp.Close()
+		return err
+	}
+	if _, err := temp.WriteString(pass + "\n"); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempName, path)
+}
+
 func backupCipher(pass string, salt []byte) (cipher.AEAD, error) {
 	if len(pass) < 16 || len(pass) > 1024 {
 		return nil, errors.New("invalid backup passphrase length")
@@ -148,7 +205,7 @@ func decryptBackup(dst io.Writer, src io.Reader, pass string) error {
 func encryptedBackupCopy(path, pass string) (string, func(), error) {
 	select {
 	case backupCryptoSlots <- struct{}{}:
-		defer func(){ <-backupCryptoSlots }()
+		defer func() { <-backupCryptoSlots }()
 	default:
 		return "", nil, errors.New("another backup encryption operation is running")
 	}
@@ -156,7 +213,7 @@ func encryptedBackupCopy(path, pass string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
-	cleanup := func(){ _ = os.RemoveAll(dir) }
+	cleanup := func() { _ = os.RemoveAll(dir) }
 	src, err := os.Open(path)
 	if err != nil {
 		cleanup()
@@ -181,7 +238,7 @@ func encryptedBackupCopy(path, pass string) (string, func(), error) {
 func decryptBackupUpload(path, pass string) error {
 	select {
 	case backupCryptoSlots <- struct{}{}:
-		defer func(){ <-backupCryptoSlots }()
+		defer func() { <-backupCryptoSlots }()
 	default:
 		return errors.New("another backup decryption operation is running")
 	}
@@ -206,16 +263,21 @@ func decryptBackupUpload(path, pass string) error {
 	return os.Rename(dst.Name(), path)
 }
 
-
 // Encrypt, authenticate a full read-back, and publish atomically in the
 // destination directory. The caller retains ownership of the source.
 func publishEncryptedBackup(source, destination, pass string) error {
 	src, err := os.Open(source)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer src.Close()
 	info, err := src.Stat()
-	if err != nil { return err }
-	if !info.Mode().IsRegular() { return errors.New("backup source is not a regular file") }
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("backup source is not a regular file")
+	}
 	return publishEncryptedStream(src, destination, pass)
 }
 
@@ -230,21 +292,39 @@ func publishEncryptedStream(src io.Reader, destination, pass string) error {
 		return errors.New("another backup encryption operation is running")
 	}
 	dst, err := os.CreateTemp(filepath.Dir(destination), ".backup-encrypted-*")
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer os.Remove(dst.Name())
 	defer dst.Close()
 	expected := sha256.New()
-	if err := encryptBackup(dst, io.TeeReader(src, expected), pass); err != nil { return err }
-	if err := dst.Sync(); err != nil { return err }
-	if _, err := dst.Seek(0, io.SeekStart); err != nil { return err }
+	if err := encryptBackup(dst, io.TeeReader(src, expected), pass); err != nil {
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		return err
+	}
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	actual := sha256.New()
-	if err := decryptBackup(actual, dst, pass); err != nil { return err }
-	if !bytes.Equal(expected.Sum(nil), actual.Sum(nil)) { return errors.New("encrypted backup read-back mismatch") }
-	if err := dst.Close(); err != nil { return err }
+	if err := decryptBackup(actual, dst, pass); err != nil {
+		return err
+	}
+	if !bytes.Equal(expected.Sum(nil), actual.Sum(nil)) {
+		return errors.New("encrypted backup read-back mismatch")
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
 	// Hard-link publication is atomic and refuses to overwrite a prior backup.
-	if err := os.Link(dst.Name(), destination); err != nil { return err }
+	if err := os.Link(dst.Name(), destination); err != nil {
+		return err
+	}
 	dir, err := os.Open(filepath.Dir(destination))
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer dir.Close()
 	return dir.Sync()
 }
@@ -253,7 +333,9 @@ func publishEncryptedStream(src io.Reader, destination, pass string) error {
 // exporter invocation, even when validation/encryption fails.
 func createProtectedBackup(destination string, pass string) (result string, err error) {
 	work, err := newBackupWorkspace(backupV2Root, ".raw-export-")
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	defer func() {
 		if removeErr := work.cleanup(); removeErr != nil {
 			result = ""
@@ -261,18 +343,27 @@ func createProtectedBackup(destination string, pass string) (result string, err 
 		}
 	}()
 	raw, err := runBackupV2Export(work)
-	if err != nil { return "", err }
-	if err := validateBackupV2(raw, work.lock); err != nil { return "", fmt.Errorf("backup validation failed: %w", err) }
-	if destination == "" { destination = filepath.Join(backupV2Root, filepath.Base(raw)+".enc") }
-	if err := publishEncryptedBackup(raw, destination, pass); err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
+	if err := validateBackupV2(raw, work.lock); err != nil {
+		return "", fmt.Errorf("backup validation failed: %w", err)
+	}
+	if destination == "" {
+		destination = filepath.Join(backupV2Root, filepath.Base(raw)+".enc")
+	}
+	if err := publishEncryptedBackup(raw, destination, pass); err != nil {
+		return "", err
+	}
 	return destination, nil
 }
-
 
 // These root-only commands reuse the exact panel format without starting
 // the HTTP server or scheduled jobs. Passwords never travel in argv.
 func backupCommandMode() bool {
-	if len(os.Args) < 2 { return false }
+	if len(os.Args) < 2 {
+		return false
+	}
 	switch os.Args[1] {
 	case "--export-encrypted-backup", "--decrypt-backup-to", "--encrypt-legacy-backup", "--sync-admin-from-env", "--seal-rollback-stream", "--verify-rollback", "--open-rollback-stream":
 		return true
@@ -281,63 +372,116 @@ func backupCommandMode() bool {
 }
 
 func backupCLI(args []string) (string, error) {
-	if os.Geteuid() != 0 { return "", errors.New("backup commands require root") }
+	if os.Geteuid() != 0 {
+		return "", errors.New("backup commands require root")
+	}
 	switch args[0] {
 	case "--seal-rollback-stream", "--verify-rollback", "--open-rollback-stream":
 		if len(args) != 2 || (!strings.HasSuffix(args[1], ".tar.gz.enc") && !strings.HasSuffix(args[1], ".dump.enc")) {
 			return "", errors.New("select an encrypted rollback archive or dump")
 		}
 		keyFile := os.Getenv("SURENA_BACKUP_PASSWORD_FILE")
-		if keyFile == "" { keyFile = backupPassphrasePath }
+		if keyFile == "" {
+			keyFile = backupPassphrasePath
+		}
 		pass, err := readBackupPassphraseFile(keyFile)
-		if err != nil { return "", err }
+		if err != nil {
+			return "", err
+		}
 		if args[0] == "--seal-rollback-stream" {
 			return "", publishEncryptedStream(os.Stdin, args[1], pass)
 		}
 		info, err := os.Lstat(args[1])
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() & 0077 != 0 { return "", errors.New("rollback must be a private regular file") }
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			return "", errors.New("rollback must be a private regular file")
+		}
 		f, err := os.Open(args[1])
-		if err != nil { return "", err }
+		if err != nil {
+			return "", err
+		}
 		defer f.Close()
-		if err := decryptBackup(io.Discard, f, pass); err != nil { return "", err }
-		if args[0] == "--verify-rollback" { return "", nil }
-		if _, err := f.Seek(0, io.SeekStart); err != nil { return "", err }
+		if err := decryptBackup(io.Discard, f, pass); err != nil {
+			return "", err
+		}
+		if args[0] == "--verify-rollback" {
+			return "", nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
 		return "", decryptBackup(os.Stdout, f, pass)
 	case "--export-encrypted-backup":
-		if len(args)!=1 { return "", errors.New("unexpected export arguments") }
+		if len(args) != 1 {
+			return "", errors.New("unexpected export arguments")
+		}
 		pass, err := readBackupPassphrase()
-		if err != nil { return "", err }
+		if err != nil {
+			return "", err
+		}
 		return createProtectedBackup("", pass)
 	case "--encrypt-legacy-backup":
-		if len(args)!=2 || !strings.HasSuffix(args[1], ".tar.gz") { return "", errors.New("select a legacy .tar.gz file") }
+		if len(args) != 2 || !strings.HasSuffix(args[1], ".tar.gz") {
+			return "", errors.New("select a legacy .tar.gz file")
+		}
 		source := args[1]
 		info, err := os.Lstat(source)
-		if err != nil || !info.Mode().IsRegular() { return "", errors.New("legacy backup must be a regular file") }
+		if err != nil || !info.Mode().IsRegular() {
+			return "", errors.New("legacy backup must be a regular file")
+		}
 		pass, err := readBackupPassphrase()
-		if err != nil { return "", err }
-		if err := validateBackupV2(source); err != nil { return "", err }
-		target := source+".enc"
-		if err := publishEncryptedBackup(source,target,pass); err != nil { return "", err }
-		if err := os.Remove(source); err != nil { return "", err }
-		return target,nil
+		if err != nil {
+			return "", err
+		}
+		if err := validateBackupV2(source); err != nil {
+			return "", err
+		}
+		target := source + ".enc"
+		if err := publishEncryptedBackup(source, target, pass); err != nil {
+			return "", err
+		}
+		if err := os.Remove(source); err != nil {
+			return "", err
+		}
+		return target, nil
 	case "--decrypt-backup-to":
-		if len(args)!=3 || !strings.HasSuffix(args[1], ".tar.gz.enc") { return "", errors.New("encrypted source and private temporary destination required") }
+		if len(args) != 3 || !strings.HasSuffix(args[1], ".tar.gz.enc") {
+			return "", errors.New("encrypted source and private temporary destination required")
+		}
 		keyFile := os.Getenv("SURENA_BACKUP_PASSWORD_FILE")
-		if keyFile == "" { keyFile = backupPassphrasePath }
+		if keyFile == "" {
+			keyFile = backupPassphrasePath
+		}
 		pass, err := readBackupPassphraseFile(keyFile)
-		if err != nil { return "", err }
+		if err != nil {
+			return "", err
+		}
 		source, err := os.Open(args[1])
-		if err != nil { return "", err }
+		if err != nil {
+			return "", err
+		}
 		defer source.Close()
-		target, err := os.OpenFile(args[2],os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600)
-		if err != nil { return "", err }
+		target, err := os.OpenFile(args[2], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return "", err
+		}
 		ok := false
-		defer func(){ target.Close(); if !ok { os.Remove(args[2]) } }()
-		if err := decryptBackup(target,source,pass); err != nil { return "", err }
-		if err := target.Sync(); err != nil { return "", err }
-		if err := target.Close(); err != nil { return "", err }
+		defer func() {
+			target.Close()
+			if !ok {
+				os.Remove(args[2])
+			}
+		}()
+		if err := decryptBackup(target, source, pass); err != nil {
+			return "", err
+		}
+		if err := target.Sync(); err != nil {
+			return "", err
+		}
+		if err := target.Close(); err != nil {
+			return "", err
+		}
 		ok = true
-		return args[2],nil
+		return args[2], nil
 	default:
 		return "", errors.New("unknown backup command")
 	}

@@ -740,6 +740,12 @@ func suspendDelegatedClient(name, reason string) error {
 	if out, err := ikev2Run("block", name); err != nil {
 		return fmt.Errorf("IKEv2 block failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
 	}
+	// WireGuard must be cut synchronously with ack, not only via the 10s
+	// snapshot eligibility check. Failure leaves the admin suspend state
+	// machine in suspend_pending so it retries.
+	if _, err := runMasterWireGuardOptional("block", name); err != nil {
+		return fmt.Errorf("WireGuard block failed for %s: %w", name, err)
+	}
 	return nil
 }
 
@@ -819,6 +825,9 @@ func resumeDelegatedClient(name string) error {
 		if out, err := ikev2Run("block", name); err != nil {
 			return fmt.Errorf("IKEv2 block failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
 		}
+		if _, err := runMasterWireGuardOptional("block", name); err != nil {
+			return fmt.Errorf("WireGuard block failed for %s: %w", name, err)
+		}
 		return nil
 	}
 
@@ -836,6 +845,11 @@ func resumeDelegatedClient(name string) error {
 			// instead of believing the client is back everywhere.
 			client["admin_suspended"] = true
 			client["admin_suspend_reason"] = "resume_pending"
+			// Preserve pre-suspension state so the retry does not lose it.
+			client["admin_suspended_prev_active"] = prevActive
+			client["admin_suspended_prev_status"] = prevStatus
+			client["admin_suspended_prev_blocked"] = prevBlocked
+			client["admin_suspended_prev_ikev2_blocked"] = prevIKEBlocked
 			_ = writeDelegatedClientData(name, client)
 			return err
 		}
@@ -844,8 +858,26 @@ func resumeDelegatedClient(name string) error {
 		if out, err := ikev2Run("unblock", name); err != nil {
 			client["admin_suspended"] = true
 			client["admin_suspend_reason"] = "resume_pending"
+			// Preserve pre-suspension state so the retry does not lose it.
+			client["admin_suspended_prev_active"] = prevActive
+			client["admin_suspended_prev_status"] = prevStatus
+			client["admin_suspended_prev_blocked"] = prevBlocked
+			client["admin_suspended_prev_ikev2_blocked"] = prevIKEBlocked
 			_ = writeDelegatedClientData(name, client)
 			return fmt.Errorf("IKEv2 unblock failed for %s: %v (%s)", name, err, strings.TrimSpace(out))
+		}
+	}
+	if !prevBlocked {
+		if _, err := runMasterWireGuardOptional("unblock", name); err != nil {
+			client["admin_suspended"] = true
+			client["admin_suspend_reason"] = "resume_pending"
+			// Preserve pre-suspension state so the retry does not lose it.
+			client["admin_suspended_prev_active"] = prevActive
+			client["admin_suspended_prev_status"] = prevStatus
+			client["admin_suspended_prev_blocked"] = prevBlocked
+			client["admin_suspended_prev_ikev2_blocked"] = prevIKEBlocked
+			_ = writeDelegatedClientData(name, client)
+			return fmt.Errorf("WireGuard unblock failed for %s: %w", name, err)
 		}
 	}
 	return nil

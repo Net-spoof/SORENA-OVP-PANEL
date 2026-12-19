@@ -105,6 +105,28 @@ func exportBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	)
 }
 
+// backupPassphraseHandler reveals the backup encryption passphrase to the
+// root admin only, so it can be saved separately from the archive. The
+// passphrase is deliberately NOT inside the archive (that would make every
+// archive self-decrypting). Route registration (api.go, outside backup
+// files): api.HandleFunc("/backup/passphrase", backupPassphraseHandler).Methods("POST")
+func backupPassphraseHandler(w http.ResponseWriter, r *http.Request) {
+	if !delegatedRootOnly(w, r) {
+		return
+	}
+	pass, err := readBackupPassphrase()
+	if err != nil {
+		sendError(w, "Backup encryption passphrase is not configured: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	sendSuccess(w, "Save this passphrase separately from every backup archive; without it encrypted backups cannot be restored", map[string]interface{}{
+		"passphrase":      pass,
+		"passphrase_file": backupPassphrasePath,
+		"warning":         "Anyone with this passphrase and a backup archive can decrypt the full panel clone. Store it offline, never inside the archive or the same Telegram chat.",
+	})
+}
+
 func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(
 		w,
@@ -183,7 +205,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		// Ownership of the exclusive lock and uploaded archive passes to
 		// the worker, which persists completion/failure for later polling.
 		removeTempOnReturn = false
-		go runBackupImportAsync(job, tempPath, work)
+		go runBackupImportAsync(job, tempPath, work, fields["backup_password"])
 		sendSuccess(
 			w,
 			"Backup restore started in background",
@@ -252,13 +274,26 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if mode == "--restore" && encrypted && fields["backup_password"] != "" {
+		// Master state was restored (possibly partial on nodes): keep
+		// passphrase continuity for future backups.
+		if err := installBackupPassphrase(fields["backup_password"]); err != nil {
+			result["passphrase_installed"] = false
+			result["passphrase_warning"] = "Restore completed but installing the supplied backup passphrase failed: " + err.Error()
+		} else {
+			result["passphrase_installed"] = true
+		}
+	}
+
 	sendSuccess(
 		w,
 		func() string {
 			if mode == "--validate-only" {
 				return "Backup v2 validation successful"
 			}
-
+			if partial, _ := result["partial_success"].(bool); partial {
+				return "Backup v2 restore is PARTIAL; inspect incomplete_nodes and retry node restore"
+			}
 			return "Backup v2 restored successfully"
 		}(),
 		result,

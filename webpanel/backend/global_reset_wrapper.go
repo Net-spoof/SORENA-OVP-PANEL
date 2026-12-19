@@ -77,6 +77,23 @@ func updateClientWithGlobalResetHandler(w http.ResponseWriter, r *http.Request) 
 			var requested struct {
 				Active *bool `json:"active"`
 			}
+			if json.Unmarshal(body, &requested) == nil && requested.Active == nil {
+				// Reset alone must reactivate a quota-blocked client
+				// immediately (and flip the panel back to active), while
+				// manual disable / admin suspension / retirement win.
+				if data, err := readDelegatedClientData(clientName); err == nil &&
+					!delegatedBool(data["admin_suspended"]) &&
+					!delegatedBool(data["wireguard_manual_disabled"]) &&
+					data[clientRetirementPendingKey] != true {
+					data[clientAccessPendingKey] = true
+					if err := writeDelegatedClientData(clientName, data); err == nil {
+						if err := reconcileClientAccess(clientName, data); err != nil {
+							log.Printf("reset reactivation pending for %s: %v", clientName, err)
+							queueClientAccessRetry(clientName)
+						}
+					}
+				}
+			}
 			if json.Unmarshal(body, &requested) == nil && requested.Active != nil && *requested.Active {
 				rec = httptest.NewRecorder()
 				if err := ActivateClient(clientName); err != nil {

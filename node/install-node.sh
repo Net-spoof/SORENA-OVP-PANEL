@@ -681,6 +681,10 @@ SOURCES = (
     (Path("/etc/openvpn/ccd"), Path("payload/etc/openvpn/ccd")),
     (Path("/etc/openvpn/irangate-client-connect.sh"), Path("payload/etc/openvpn/irangate-client-connect.sh")),
     (Path("/opt/irangate-node-agent/clients"), Path("payload/opt/irangate-node-agent/clients")),
+    # Production accounting spool: installation-id + session starts, unacked
+    # finals and ack receipts. Without it a replaced node loses pending
+    # finals and changes identity, breaking replay/double-count protection.
+    (Path("/var/lib/surena-node-accounting"), Path("payload/var/lib/surena-node-accounting")),
 )
 
 
@@ -776,7 +780,10 @@ def main() -> int:
                     "private_keys": count_files(Path("/etc/openvpn/easy-rsa/pki/private"), "*.key"),
                     "blocked_clients": count_files(Path("/etc/openvpn/blocked-clients")),
                     "node_denied_clients": count_files(Path("/etc/openvpn/node-denied-clients")),
+                    "accounting_finals": count_files(Path("/var/lib/surena-node-accounting/finals"), "*.json"),
+                    "accounting_starts": count_files(Path("/var/lib/surena-node-accounting/starts"), "*.json"),
                 },
+                "accounting_spool_included": Path("/var/lib/surena-node-accounting/installation-id").is_file(),
                 "secrets": {
                     "node_environment_included": False,
                     "pki_private_material_included": True,
@@ -897,6 +904,10 @@ DIRECTORY_MAPPINGS = (
     (
         Path("payload/opt/irangate-node-agent/clients"),
         Path("/opt/irangate-node-agent/clients"),
+    ),
+    (
+        Path("payload/var/lib/surena-node-accounting"),
+        Path("/var/lib/surena-node-accounting"),
     ),
 )
 
@@ -1227,13 +1238,59 @@ def align_destination_listener(extracted: Path) -> None:
         path.write_text("".join(lines))
 
 
+ACCOUNTING_SPOOL = Path("/var/lib/surena-node-accounting")
+ACCOUNTING_SPOOL_RELATIVE = Path("payload/var/lib/surena-node-accounting")
+
+
+def normalize_accounting_spool(root: Path = ACCOUNTING_SPOOL) -> None:
+    """Restore spool ownership/permissions the accounting hook requires.
+
+    Root dir root:nogroup 0711 (traversal only), subdirs and records owned
+    by nobody:nogroup 0700/0600 because the hook runs as the OpenVPN
+    unprivileged user. Legacy snapshots without a spool leave any existing
+    spool untouched.
+    """
+    import grp
+    import pwd
+
+    if not root.is_dir() or root.is_symlink():
+        return
+    nobody = pwd.getpwnam("nobody")
+    nogroup = grp.getgrnam("nogroup")
+    os.chown(root, 0, nogroup.gr_gid)
+    root.chmod(0o711)
+    for name in ("starts", "finals", "done", "quarantine"):
+        path = root / name
+        path.mkdir(exist_ok=True)
+        if path.is_symlink() or not path.is_dir():
+            raise RuntimeError("unsafe restored accounting spool directory")
+        os.chown(path, nobody.pw_uid, nogroup.gr_gid)
+        path.chmod(0o700)
+        for item in path.iterdir():
+            if item.is_file() and not item.is_symlink():
+                os.chown(item, nobody.pw_uid, nogroup.gr_gid)
+                item.chmod(0o600)
+    identity = root / "installation-id"
+    if identity.is_file() and not identity.is_symlink():
+        value = identity.read_text(encoding="utf-8").strip().lower()
+        if len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+            raise RuntimeError("invalid restored node installation identity")
+        os.chown(identity, nobody.pw_uid, nogroup.gr_gid)
+        identity.chmod(0o600)
+
+
 def apply_payload(extracted: Path) -> None:
     for relative, destination in DIRECTORY_MAPPINGS:
+        if relative == ACCOUNTING_SPOOL_RELATIVE and not (extracted / relative).is_dir():
+            # Legacy snapshot: keep the live spool (pending finals/identity)
+            # instead of replacing it with an empty directory.
+            continue
         replace_path(
             extracted / relative,
             destination,
             True,
         )
+    normalize_accounting_spool()
 
     for relative, destination in FILE_MAPPINGS:
         replace_path(
