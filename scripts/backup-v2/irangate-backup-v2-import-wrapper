@@ -256,6 +256,21 @@ if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
+if grep -q '"extras_restored": true' "$CORE_LOG"; then
+    systemctl daemon-reload || true
+    if [[ -x /usr/local/sbin/irangate-ikev2 ]]; then
+        systemctl enable --now strongswan >/dev/null 2>&1 || true
+        /usr/local/sbin/irangate-ikev2 reload >/dev/null || {
+            echo "[backup-extras] IKEv2 EAP reload FAILED" >&2; exit 1;
+        }
+        /usr/bin/python3 /usr/local/sbin/irangate-ikev2-backup-guard --live || {
+            echo "[backup-extras] IKEv2 live credentials diverged" >&2; exit 1;
+        }
+    fi
+    echo "[backup-extras] runtime extras restored inside core rollback ✅" >&2
+    exit 0
+fi
+
 restore_item() {
     local rel="$1"
     local src="$ROOT$rel"

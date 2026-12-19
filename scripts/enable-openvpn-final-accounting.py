@@ -116,14 +116,26 @@ def replace_file(path,content):
     finally:
         Path(tmp).unlink(missing_ok=True)
 
+def mark_pending(reason):
+    try:
+        SPOOL.mkdir(mode=0o750,exist_ok=True)
+        (SPOOL/"activation-pending").write_text(
+            json.dumps({"reason":str(reason),"at":datetime.now().isoformat()})+"\n")
+        (SPOOL/"activation-pending").chmod(0o600)
+    except OSError:
+        pass
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--apply",action="store_true")
+    ap.add_argument("--force-restart",action="store_true",help="maintenance-window activation: restart busy listeners instead of deferring")
     ap.add_argument("--defer-if-busy",action="store_true",
                     help="leave activation pending when listeners are active or management status is unverified")
     args=ap.parse_args()
     if args.defer_if_busy and not args.apply:
         ap.error("--defer-if-busy requires --apply")
+    if args.force_restart and not args.apply:
+        ap.error("--force-restart requires --apply")
     if os.geteuid()!=0: raise SystemExit("Root required")
     if not Path(HOOK).is_file(): raise SystemExit("Install the updated master first")
 
@@ -147,12 +159,12 @@ def main():
         units=active_units()
     except (subprocess.CalledProcessError,OSError) as exc:
         if args.defer_if_busy:
-            print(f"OPENVPN_V7_DEFERRED: cannot inspect running OpenVPN listeners: {exc}")
+            mark_pending(exc); print(f"OPENVPN_V7_DEFERRED: cannot inspect running OpenVPN listeners: {exc}")
             return
         raise
     if not units:
         if args.defer_if_busy:
-            print("OPENVPN_V7_DEFERRED: no supported running OpenVPN listener")
+            mark_pending("no supported running OpenVPN listener"); print("OPENVPN_V7_DEFERRED: no supported running OpenVPN listener")
             return
         raise SystemExit("No supported running OpenVPN service found")
 
@@ -174,11 +186,11 @@ def main():
     # listener is a deferred task in automatic mode, never a forced restart.
     try:
         for unit,conf,new in plans:
-            if new!=conf.read_text():
+            if new!=conf.read_text() and not args.force_restart:
                 require_idle(int(plan(conf)[1].split(":")[1]))
     except NotIdle as exc:
         if args.defer_if_busy:
-            print(f"OPENVPN_V7_DEFERRED: {exc}")
+            mark_pending(exc); print(f"OPENVPN_V7_DEFERRED: {exc}")
             return
         raise
 
@@ -200,9 +212,10 @@ def main():
         replace_file(SPOOL/"listener-map.json",json.dumps(mapping))
         for unit,conf,new in plans:
             if new==conf.read_text(): continue
-            # Recheck immediately before each listener restart. If activity
-            # resumes, restore every changed configuration before deferring.
-            require_idle(int(plan(conf)[1].split(":")[1]))
+            # Recheck immediately before each listener restart unless the
+            # operator explicitly chose a maintenance-window forced restart.
+            if not args.force_restart:
+                require_idle(int(plan(conf)[1].split(":")[1]))
             changed.append((unit,conf))
             run("systemctl","stop",unit)
             replace_file(conf,new)
@@ -222,7 +235,7 @@ def main():
         else: replace_file(SPOOL/"listener-map.json",old_map)
         if not prior_enabled: enabled.unlink(missing_ok=True)
         if isinstance(exc,NotIdle) and args.defer_if_busy:
-            print(f"OPENVPN_V7_DEFERRED: {exc}")
+            mark_pending(exc); print(f"OPENVPN_V7_DEFERRED: {exc}")
             return
         raise
     print("Final accounting enabled; backup:",backup)

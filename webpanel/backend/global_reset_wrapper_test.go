@@ -12,7 +12,7 @@ import (
 
 func TestCallResetNodeAcknowledgement(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer test-token" {
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Error("invalid node control request")
 		}
 		if r.URL.Path != "/block-client" && r.URL.Path != "/unblock-client" {

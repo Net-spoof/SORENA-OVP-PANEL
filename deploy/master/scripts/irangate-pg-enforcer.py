@@ -87,7 +87,7 @@ def node_control_payload(node, path, name, instance=None, timeout=5):
         raise ValueError("missing_token")
     if instance is not None:
         url += "&" + urllib.parse.urlencode({"node_instance": instance})
-    req = urllib.request.Request(url, headers={
+    req = urllib.request.Request(url, data=b"", method="POST", headers={
         "Authorization": "Bearer " + token,
     })
     opener = urllib.request.build_opener(NoNodeRedirect(), urllib.request.ProxyHandler({}))
@@ -318,7 +318,7 @@ def node_kick_exact(source_id,name,remote,vip):
     if not url or not token:
         return False,"node control URL/token unavailable"
     url += "&real_address="+urllib.parse.quote(remote,safe="")+"&virtual_ip="+urllib.parse.quote(vip,safe="")
-    req = urllib.request.Request(url,headers={"Authorization":"Bearer "+token})
+    req = urllib.request.Request(url,data=b"",method="POST",headers={"Authorization":"Bearer "+token})
     try:
         opener = urllib.request.build_opener(NoNodeRedirect(),urllib.request.ProxyHandler({}))
         with opener.open(req,timeout=10) as response:
@@ -445,7 +445,7 @@ def get_block_nodes():
     nodes = [node for node in get_nodes() if is_remote_node(node)]
     if not nodes:
         return []
-    with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+    with ThreadPoolExecutor(max_workers=min(32, len(nodes))) as pool:
         return list(pool.map(probe, nodes))
 
 
@@ -488,13 +488,20 @@ def remote_actions(name, action, nodes=None):
                 "transport":node_transport_identity(node)}
     if not nodes:
         return []
-    with ThreadPoolExecutor(max_workers=min(8,len(nodes))) as pool:
+    with ThreadPoolExecutor(max_workers=min(32,len(nodes))) as pool:
         return list(pool.map(invoke,nodes))
 
 
-def guarded_budget(value, default=12):
+def guarded_budget(value, default=128):
+    """Actions per enforcer cycle.
+
+    The old 12-action ceiling made a mass quota crossing take minutes.
+    Actions remain individually guarded/acknowledged; the larger bounded
+    budget only removes artificial serialization. Operators can lower it
+    with SURENA_ENFORCER_ACTION_BUDGET on small hosts.
+    """
     try:
-        return min(64,max(3,int(value)))
+        return min(1024,max(3,int(value)))
     except (TypeError,ValueError):
         return default
 
@@ -1094,7 +1101,7 @@ def guard_enforcer_self_test():
     assert min_api_client_count(0) == 0
     assert min_api_client_count(1) == 1
     assert min_api_client_count(475) == 356
-    assert guarded_budget('1000') == 64 and guarded_budget('0') == 3 and guarded_budget('bad') == 12
+    assert guarded_budget('10000') == 1024 and guarded_budget('0') == 3 and guarded_budget('bad') == 128
     previous = {"local": True, "ikev2": {"ok": False},
                 "nodes": [{"node": "finland", "ok": True},
                           {"node": "azerbaijan", "ok": False}]}
@@ -1302,7 +1309,7 @@ mode = ("GUARDED-APPLY" if args.guarded_apply else
         "APPLY" if args.apply else "DRY-RUN")
 print("mode =", mode)
 panel_clients = LazyPanelClients(load_live_panel_clients) if guarded else {}
-max_guarded_actions = guarded_budget(os.environ.get('SURENA_ENFORCER_ACTION_BUDGET','12'))
+max_guarded_actions = guarded_budget(os.environ.get('SURENA_ENFORCER_ACTION_BUDGET','128'))
 applied_guarded_actions = 0
 guarded_eligible_blocks = 0
 guarded_eligible_unblocks = 0
@@ -1366,7 +1373,7 @@ with conn.cursor() as cur:
         action = "SKIP_ALREADY_BLOCKED" if is_blocked else "WOULD_BLOCK"
         # IRANGATE_SKIP_ALREADY_BLOCKED_RUNTIME_V1
         # Already-blocked clients must not be killed or reconciled repeatedly.
-        print(f"{action} name={name} reason={reason} used={gb(used)} limit={gb(limitb)} expire_at={expire_at}")
+        print(f"{action} name={name} reason={reason} used={gb(used)} limit={gb(limitb)} overshoot_bytes={max(0,int(used or 0)-int(limitb or 0)) if limitb else 0} expire_at={expire_at}")
 
         if guarded and not is_blocked:
             if applied_guarded_actions >= new_action_limit:

@@ -88,7 +88,7 @@ func logRevocation(clientName, reason string, success bool, errMsg string) {
 
 	os.MkdirAll(filepath.Dir(RevocationLogPath), 0755)
 	if data, err := json.MarshalIndent(logs, "", "  "); err == nil {
-		os.WriteFile(RevocationLogPath, data, 0644)
+		os.WriteFile(RevocationLogPath, data, 0600)
 	}
 
 	if success {
@@ -272,7 +272,7 @@ func fastEnforceStopClient(
 	if err := os.WriteFile(
 		tempPath,
 		newData,
-		0644,
+		0600,
 	); err != nil {
 		return err
 	}

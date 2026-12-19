@@ -144,7 +144,7 @@
     <script src="js/sidebar.js?v=surena-20261009-v1"></script>
     <script>
         if (!checkAuth()) throw new Error('Authentication required');
-        if ((localStorage.getItem('role') || 'root') === 'delegated_admin') window.location.replace('clients.html');
+        if ((sessionStorage.getItem('role') || 'root') === 'delegated_admin') window.location.replace('clients.html');
         document.getElementById('sidebar-container').innerHTML = createSidebar('admins');
 
         let admins = [];
@@ -152,7 +152,7 @@
         let clientsLoaded = false;
         let clientsLoadingPromise = null;
 
-        const authHeaders = () => ({'Content-Type':'application/json','Authorization':'Bearer ' + (localStorage.getItem('token') || '')});
+        const authHeaders = () => ({'Content-Type':'application/json','Authorization':'Bearer ' + (sessionStorage.getItem('token') || '')});
         const asNumber = value => Number.isFinite(Number(value)) ? Number(value) : 0;
 
         function quotaMultiplier(unit) {

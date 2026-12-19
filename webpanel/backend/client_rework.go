@@ -252,7 +252,7 @@ func clientReworkWriteJSON(path string, data map[string]interface{}) error {
 		return err
 	}
 	temporary := path + ".rework.tmp"
-	if err := os.WriteFile(temporary, encoded, 0644); err != nil {
+	if err := os.WriteFile(temporary, encoded, 0600); err != nil {
 		return err
 	}
 	return os.Rename(temporary, path)

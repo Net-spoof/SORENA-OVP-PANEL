@@ -15,7 +15,7 @@ import (
 
 const (
 	backupV2Root      = "/opt/irangate/backups/v2"
-	backupV2MaxUpload = int64(512 << 20)
+	backupV2MaxUpload = int64(4 << 30) // streamed to a private workspace; Telegram parts reassemble to the same archive
 )
 
 var backupV2ArchivePathRE = regexp.MustCompile(`/[^\s]+irangate-backup-v2-[^\s]+\.tar\.gz`)
@@ -69,7 +69,9 @@ func exportBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	backupPath, err := func() (string, error) {
 		defer backupExecutionMu.Unlock()
 		pass, err := readBackupPassphrase()
-		if err != nil { return "", fmt.Errorf("backup encryption passphrase must be configured: %w", err) }
+		if err != nil {
+			return "", fmt.Errorf("backup encryption passphrase must be configured: %w", err)
+		}
 		return createProtectedBackup("", pass)
 	}()
 	if err != nil {
@@ -113,12 +115,22 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 	// Stream multipart into a locked private workspace instead of allowing
 	// net/http to spill plaintext to anonymous files in /tmp.
 	work, err := newBackupWorkspace(backupV2Root, ".import-work-")
-	if err != nil { sendError(w, "Failed to create import workspace", http.StatusInternalServerError); return }
+	if err != nil {
+		sendError(w, "Failed to create import workspace", http.StatusInternalServerError)
+		return
+	}
 	removeTempOnReturn := true
-	defer func() { if removeTempOnReturn { _ = work.cleanup() } }()
+	defer func() {
+		if removeTempOnReturn {
+			_ = work.cleanup()
+		}
+	}()
 	tempPath := filepath.Join(work.dir, "upload.tar.gz")
 	name, fields, err := receiveBackupMultipart(r, tempPath)
-	if err != nil { sendError(w, "Backup upload is invalid or too large", http.StatusBadRequest); return }
+	if err != nil {
+		sendError(w, "Backup upload is invalid or too large", http.StatusBadRequest)
+		return
+	}
 	encrypted := strings.HasSuffix(strings.ToLower(name), ".tar.gz.enc")
 	if !encrypted && fields["allow_legacy_raw"] != "1" {
 		sendError(w, "Explicit administrator consent required for unencrypted legacy backup", http.StatusBadRequest)
@@ -163,7 +175,7 @@ func importBackupV2Handler(w http.ResponseWriter, r *http.Request) {
 			backupExecutionMu.Unlock()
 			sendError(
 				w,
-				"Failed to start tracked backup restore: " + jobErr.Error(),
+				"Failed to start tracked backup restore: "+jobErr.Error(),
 				http.StatusInternalServerError,
 			)
 			return

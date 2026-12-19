@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // The tick publishes by atomic rename. Reuse an immutable decoded index only
@@ -68,4 +69,17 @@ func globalUsageRawTotals() map[string]json.RawMessage {
 	globalUsageSnapshot.info = after
 	globalUsageSnapshot.totals = root.Totals
 	return root.Totals
+}
+
+// globalUsageMirrorAge reports the age of the published usage mirror.
+// ok=false means the mirror is missing/unreadable. Callers that make
+// quota decisions must treat a stale mirror as unknown, not as current
+// usage: the tick publishes every ~10s, so anything older than
+// delegatedMirrorMaxAge means accounting is stalled.
+func globalUsageMirrorAge(now time.Time) (age time.Duration, ok bool) {
+	info, err := os.Stat(filepath.Join(DataBaseDir, "traffic", "global_usage_totals.json"))
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, false
+	}
+	return now.Sub(info.ModTime()), true
 }

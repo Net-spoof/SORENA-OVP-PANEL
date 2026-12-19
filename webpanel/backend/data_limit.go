@@ -1,4 +1,5 @@
 package main
+
 import (
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 )
+
 type DataLimitConfig struct {
 	ClientName string    `json:"client_name"`
 	LimitBytes int64     `json:"limit_bytes"`
@@ -21,12 +23,14 @@ type ClientDataUsage struct {
 	BytesReceived int64  `json:"bytes_received"`
 	TotalBytes    int64  `json:"total_bytes"`
 }
+
 var DataLimitConfigPath = func() string {
 	if dir := os.Getenv("IRANGATE_DATA_DIR"); dir != "" {
 		return filepath.Join(dir, "webpanel", "data_limits.json")
 	}
 	return "/opt/irangate/webpanel/data_limits.json"
 }()
+
 func LoadDataLimits() (map[string]DataLimitConfig, error) {
 	limits := make(map[string]DataLimitConfig)
 	data, err := os.ReadFile(DataLimitConfigPath)
@@ -49,7 +53,7 @@ func SaveDataLimits(limits map[string]DataLimitConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(DataLimitConfigPath, data, 0644)
+	return os.WriteFile(DataLimitConfigPath, data, 0600)
 }
 func SetClientDataLimit(clientName string, limitBytes int64, enabled bool) error {
 	limits, err := LoadDataLimits()

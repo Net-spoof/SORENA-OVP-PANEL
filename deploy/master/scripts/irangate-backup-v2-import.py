@@ -2198,6 +2198,61 @@ def restore_wireguard_store(root, wg_dest=Path("/etc/irangate/wireguard-master.j
             stats_path.unlink(missing_ok=True)
 
 
+EXACT_CLONE_EXTRA_PATHS = (
+    "etc/swanctl/conf.d/irangate-ikev2-mschapv2.conf",
+    "etc/swanctl/private/irangate-ca-key.pem",
+    "etc/swanctl/private/irangate-server-key.pem",
+    "etc/swanctl/x509ca/irangate-ca-cert.pem",
+    "etc/swanctl/x509/irangate-server-cert.pem",
+    "etc/sysctl.d/99-irangate-ikev2.conf",
+    "opt/irangate/ikev2/users.tsv",
+    "opt/irangate/traffic/ikev2_current_stats.json",
+    "opt/irangate/traffic/ikev2_last_seen.json",
+    "opt/irangate/traffic/global_usage_totals.json",
+    "opt/irangate/webpanel/server.json",
+    "etc/sing-box/irangate-routing.json",
+    "opt/irangate/panel-proxy.env",
+    "etc/systemd/system/irangate-webpanel.service.d/proxy.conf",
+)
+EXACT_CLONE_EXTRA_TREES = ("opt/irangate/routing",)
+
+
+def restore_runtime_extras(root: Path, dest_root: Path = Path("/")) -> bool:
+    """Restore runtime extras inside the core transaction/rollback.
+
+    Only data/config/credential paths are restored. Installed executables and
+    systemd units are never downgraded from an archive. For exact-clone
+    archives, a managed path absent from the archive is absent after restore;
+    legacy archives preserve destination files they never captured.
+    """
+    extras = root / "extras" / "runtime"
+    if not extras.is_dir():
+        return False
+    exact = False
+    try:
+        manifest = json.loads((root / "manifest.json").read_text())
+        exact = bool(manifest.get("exact_clone"))
+    except Exception:
+        exact = False
+    for rel in EXACT_CLONE_EXTRA_PATHS:
+        source = extras / rel
+        destination = dest_root / rel
+        if source.is_file() and not source.is_symlink():
+            atomic_restore_file(source, destination)
+            if "private" in rel or rel.endswith("users.tsv") or rel.endswith(".env"):
+                destination.chmod(0o600)
+        elif exact:
+            remove_path(destination)
+    for rel in EXACT_CLONE_EXTRA_TREES:
+        source = extras / rel
+        destination = dest_root / rel
+        if source.is_dir():
+            atomic_restore_tree(source, destination)
+        elif exact:
+            remove_path(destination)
+    return True
+
+
 def restore_filesystem(root: Path) -> None:
     restore_wireguard_store(root)
     log(
@@ -2265,12 +2320,20 @@ def restore_filesystem(root: Path) -> None:
     for name in (
         "telegram_config.json",
         "telegram_backup_schedule.json",
+        "notification_settings.json",
+        "data_limits.json",
+        "backup_schedule.json",
     ):
         restore_optional_file(
             webpanel_source / name,
             webpanel_destination / name,
             remove_if_missing=False,
         )
+
+    for name in ("analytics", "autoactions", "devices"):
+        source = webpanel_source / name
+        if source.is_dir():
+            atomic_restore_tree(source, webpanel_destination / name)
 
     templates_source = (
         webpanel_source
@@ -2396,12 +2459,21 @@ def restore_filesystem(root: Path) -> None:
     )
 
 
-    # Preserve destination deployment credentials and access settings. The
-    # archived environment is informational; never reactivate a legacy JWT
-    # secret or source host/port on an isolated replacement server.
-    validate_destination_panel_env()
-    Path("/etc/irangate/webpanel.env").chmod(0o600)
-    log("preserved destination secure webpanel.env")
+    # Exact-clone restore: the archived panel identity (IP/domain/host,
+    # listener and JWT settings) is the identity the operator asked to move
+    # to the new server. No replacement IP/domain is requested. A weak or
+    # missing archived JWT is still refused, and the pre-restore safety
+    # archive makes this reversible through rollback.
+    archived_env = root / "config" / "webpanel.env"
+    if archived_env.is_file():
+        validate_destination_panel_env(archived_env)
+        atomic_restore_file(archived_env, Path("/etc/irangate/webpanel.env"))
+        Path("/etc/irangate/webpanel.env").chmod(0o600)
+        log("restored exact archived webpanel.env identity")
+    else:
+        validate_destination_panel_env()
+        Path("/etc/irangate/webpanel.env").chmod(0o600)
+        log("legacy archive has no webpanel.env; preserved destination env")
 
 
     log(
@@ -2917,6 +2989,7 @@ def restore_from_archive_root(
     restore_filesystem(
         root
     )
+    extras_restored = restore_runtime_extras(root)
     restore_wireguard_routing_data(root)
 
     port_location_result = (
@@ -2937,6 +3010,7 @@ def restore_from_archive_root(
     rebuild_restored_web_access()
 
     result = post_restore_check()
+    result["extras_restored"] = extras_restored
     result.update(connection_result)
     result.update(port_location_result)
     # A legacy archive lacks the proof required for V7. Preserve its
@@ -2947,6 +3021,23 @@ def restore_from_archive_root(
         log("OPENVPN_V7_MAINTENANCE_REQUIRED: legacy archive; reconcile accounting and activate in an idle maintenance window")
 
     return result
+
+
+def schedule_panel_restart() -> bool:
+    """Restart the panel shortly after restore so schedules/settings reload."""
+    if os.environ.get("SURENA_BACKUP_NO_PANEL_RESTART") == "1":
+        return False
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        return False
+    try:
+        subprocess.run(
+            ["systemd-run", "--on-active=5s", "--unit=irangate-panel-restore-restart",
+             "systemctl", "restart", "irangate-webpanel.service"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def perform_restore(
@@ -3073,11 +3164,19 @@ def perform_restore(
                     import_root
                 )
 
+                pending_nodes = node_restore.get("pending") or []
                 result = dict(validation)
 
                 result.update(
                     {
-                        "restore_success": True,
+                        "restore_success": not pending_nodes,
+                        "partial_success": bool(pending_nodes),
+                        "requires_node_retry": bool(pending_nodes),
+                        "exact_clone": True,
+                        "warning": (
+                            "Shut down the old server before using this clone "
+                            "to avoid duplicate panel/node/Telegram identity."
+                        ),
                         "rollback_performed": False,
                         "safety_backup": str(
                             safety_archive
@@ -3158,6 +3257,8 @@ def perform_restore(
                 start_units(
                     active_timers
                 )
+                if mutation_started:
+                    schedule_panel_restart()
                 if not mutation_started and wg_active:
                     subprocess.run(["systemctl","start",wg_unit],check=True)
 

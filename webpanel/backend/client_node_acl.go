@@ -211,7 +211,7 @@ func setRemoteNodeAccess(
 	}
 
 	request, err := http.NewRequest(
-		http.MethodGet,
+		http.MethodPost,
 		endpoint,
 		nil,
 	)

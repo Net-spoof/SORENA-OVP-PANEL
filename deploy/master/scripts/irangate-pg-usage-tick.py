@@ -24,6 +24,7 @@ ACCOUNTING_V3_MARKER = Path("/opt/irangate/traffic/pg_usage_accounting_v3.marker
 ACCOUNTING_V4_MARKER = Path("/opt/irangate/traffic/pg_usage_accounting_v4.marker")
 ACCOUNTING_V5_MARKER = Path("/opt/irangate/traffic/pg_usage_accounting_v5.marker")
 ACCOUNTING_V6_MARKER = Path("/opt/irangate/traffic/pg_usage_accounting_v6.marker")
+NODE_FINAL_ACK_RECEIPTS = Path("/opt/irangate/traffic/node_final_ack_receipts.json")
 
 
 def load_env():
@@ -118,6 +119,110 @@ def parse_lab_node_uuid_snapshot(data,expected_source="uuid-qa"):
             _node_event={k:e[k] for k in ("event_id","client_name","connected_since_time_t","real_address","virtual_ip","bytes_received","bytes_sent","total_bytes")})
         merged[token]=(identity,row)
     return source,[row for _,row in merged.values()]
+
+
+
+def parse_production_node_row(x):
+    """Validate one sync-published production UUID row for the DB ledger."""
+    import ipaddress
+    if not isinstance(x,dict) or x.get("accounting_kind")!="node_session_uuid_v1":
+        raise ValueError("invalid production node row kind")
+    install=str(x.get("node_installation_id") or "")
+    token=str(x.get("session_uuid") or "")
+    name=str(x.get("client_name") or x.get("name") or "").strip()
+    epoch=x.get("connected_since_time_t")
+    rx,tx=x.get("current_received"),x.get("current_sent")
+    connected=x.get("connected")
+    remote=str(x.get("real_address") or "");vip=str(x.get("virtual_ip") or "")
+    host,sep,port=remote.rpartition(":")
+    try:
+        address=str(ipaddress.ip_address(host.strip("[]")))
+        canonical_vip=str(ipaddress.IPv4Address(vip))
+    except ValueError as exc:
+        raise ValueError("invalid production node address") from exc
+    endpoint=("["+address+"]" if ":" in address else address)+":"+str(int(port)) if sep and port.isdigit() else ""
+    if (not re.fullmatch(r"[0-9a-f]{32}",install)
+            or not re.fullmatch(r"[0-9a-f]{32}",token)
+            or not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}",name)
+            or name in (".","..","ca","server")
+            or type(epoch) is not int or not 946684800<=epoch<=time.time()+60
+            or type(rx) is not int or type(tx) is not int or min(rx,tx)<0
+            or rx+tx>2**63-1 or x.get("current_total")!=rx+tx
+            or type(connected) is not bool or remote!=endpoint or vip!=canonical_vip):
+        raise ValueError("invalid production node identity/counters")
+    event=x.get("final_event")
+    exact=False
+    if event is not None:
+        if not isinstance(event,dict):
+            raise ValueError("invalid production final event")
+        disconnected=event.get("disconnected_at_time_t")
+        erx,etx=event.get("bytes_received"),event.get("bytes_sent")
+        if (event.get("event_id")!=token or event.get("session_uuid")!=token
+                or event.get("installation_id")!=install
+                or event.get("client_name")!=name
+                or event.get("connected_since_time_t")!=epoch
+                or type(disconnected) is not int or disconnected<epoch-60
+                or disconnected>time.time()+300
+                or event.get("real_address")!=remote or event.get("virtual_ip")!=vip
+                or type(erx) is not int or type(etx) is not int or min(erx,etx)<0
+                or event.get("total_bytes")!=erx+etx or event.get("final") is not True
+                or connected):
+            raise ValueError("production final event mismatch")
+        # The published watermark may exceed the exact final if a live sample
+        # was already billed; it must never be below the exact final.
+        if rx<erx or tx<etx:
+            raise ValueError("production watermark below exact final")
+        exact=True
+    identity=(name,epoch,remote,vip)
+    return dict(x,_source_id="node-uuid:"+install,_node_uuid=token,
+        _node_production=True,_node_final_exact=exact,
+        _node_identity=hashlib.sha256(json.dumps(identity,separators=(",",":")).encode()).hexdigest(),
+        _node_event=event,client_name=name,current_received=rx,
+        current_sent=tx,current_total=rx+tx,connected=connected,
+        real_address=remote,virtual_ip=vip,
+        connected_since=datetime.fromtimestamp(epoch,timezone.utc).isoformat(),
+        session_id=token)
+
+
+def merge_node_ack_receipts(existing,new,limit=10000):
+    merged={}
+    for receipt in list(existing or [])+list(new or []):
+        if not isinstance(receipt,dict):
+            continue
+        event=receipt.get("event") if isinstance(receipt.get("event"),dict) else receipt
+        if not isinstance(event,dict):
+            continue
+        key=(str(event.get("installation_id") or ""),str(event.get("event_id") or ""))
+        if all(re.fullmatch(r"[0-9a-f]{32}",part) for part in key):
+            merged[key]={"installation_id":key[0],"event":event}
+    if len(merged)>limit:
+        raise ValueError("node final ack receipt backlog exceeds limit")
+    return [merged[key] for key in sorted(merged)]
+
+
+def write_node_ack_receipts(new_receipts):
+    if not new_receipts:
+        return
+    try:
+        existing=json.loads(NODE_FINAL_ACK_RECEIPTS.read_text())
+        if isinstance(existing,dict):
+            existing=existing.get("receipts",[])
+    except (OSError,ValueError):
+        existing=[]
+    merged=merge_node_ack_receipts(existing,new_receipts)
+    NODE_FINAL_ACK_RECEIPTS.parent.mkdir(parents=True,exist_ok=True)
+    tmp=NODE_FINAL_ACK_RECEIPTS.with_name(NODE_FINAL_ACK_RECEIPTS.name+".tmp")
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as handle:
+            json.dump(merged,handle,separators=(",",":"),sort_keys=True)
+            handle.write("\n");handle.flush();os.fsync(handle.fileno())
+        os.chmod(tmp,0o600);os.replace(tmp,NODE_FINAL_ACK_RECEIPTS)
+        directory=os.open(NODE_FINAL_ACK_RECEIPTS.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def isolated_lab_identity(name):
@@ -876,6 +981,22 @@ def self_test_accounting_identity():
     assert not request_quota_enforcement(run) and run.call_count == 1
     run = Mock(side_effect=[Mock(returncode=0), Mock(returncode=0)])
     assert request_quota_enforcement(run) and run.call_args.args[0][-2:] == ["--no-block", "irangate-pg-enforcer.service"]
+    install_id="1"*32;session_uuid="2"*32;epoch=int(time.time())-10
+    production=parse_production_node_row({
+        "accounting_kind":"node_session_uuid_v1","node_installation_id":install_id,
+        "session_uuid":session_uuid,"client_name":"alice",
+        "connected_since_time_t":epoch,"current_received":150,"current_sent":250,
+        "current_total":400,"connected":False,"real_address":"192.0.2.1:1234",
+        "virtual_ip":"10.88.0.2","final_event":{
+            "event_id":session_uuid,"session_uuid":session_uuid,
+            "installation_id":install_id,"client_name":"alice",
+            "connected_since_time_t":epoch,"disconnected_at_time_t":epoch+5,
+            "real_address":"192.0.2.1:1234","virtual_ip":"10.88.0.2",
+            "bytes_received":150,"bytes_sent":250,"total_bytes":400,"final":True}})
+    assert production["_source_id"]=="node-uuid:"+install_id
+    assert production["_node_final_exact"] and production["current_total"]==400
+    receipt={"installation_id":install_id,"event":production["_node_event"]}
+    assert merge_node_ack_receipts([receipt],[receipt])==[receipt]
     print("accounting_identity_self_test = PASS")
 
 ap = argparse.ArgumentParser()
@@ -947,6 +1068,8 @@ items.extend(row for _,row in final_batch)
 lab_source=None
 lab_rows=[]
 lab_complete=False
+complete_node_sources=set()
+production_final_receipts=[]
 if args.node_uuid_lab:
     lab_source,lab_rows=load_lab_node_uuid_snapshot(NODE.with_name("node_uuid_lab_stats.json"))
     lab_complete=True
@@ -960,6 +1083,16 @@ elif runtime_config:
         # Never fall back to legacy counters for the migrated source.
         # Other sources still get their normal accounting transaction.
 for x in load_fresh_node_json(NODE):
+    if x.get("accounting_kind")=="node_inventory_v1":
+        if x.get("inventory_complete") is True:
+            complete_node_sources.add(str(pick(x,"source_id","node_id") or ""))
+        continue
+    if x.get("accounting_kind")=="node_session_uuid_v1":
+        try:
+            items.append(parse_production_node_row(x))
+        except (ValueError,TypeError,KeyError) as exc:
+            print("ACCOUNTING_WARNING invalid_production_node_row",type(exc).__name__)
+        continue
     if "_node_uuid" in x:
         raise ValueError("UUID counter in legacy snapshot")
     x["_source_id"] = str(
@@ -1020,6 +1153,21 @@ with conn.cursor() as cur:
             cur.execute("SELECT source_id,client_name FROM traffic_sources WHERE source_id=ANY(%s)",(list(expected_names),))
             if any(expected_names[sid]!=name for sid,name in cur.fetchall()):
                 raise RuntimeError("UUID reused for different account")
+    production_rows=[x for x in items if x.get("_node_production")]
+    if production_rows:
+        expected={}
+        for row in production_rows:
+            source_id=row["_source_id"]+"@v7-"+row["_node_uuid"]
+            if source_id in expected and expected[source_id]!=row["client_name"]:
+                row["_node_conflict"]=True
+            expected.setdefault(source_id,row["client_name"])
+        cur.execute("SELECT source_id,client_name FROM traffic_sources WHERE source_id=ANY(%s)",(list(expected),))
+        existing_names=dict(cur.fetchall())
+        for row in production_rows:
+            source_id=row["_source_id"]+"@v7-"+row["_node_uuid"]
+            if source_id in existing_names and existing_names[source_id]!=row["client_name"]:
+                row["_node_conflict"]=True
+                print("ACCOUNTING_WARNING production_uuid_identity_conflict",source_id)
     canonical_dir = Path("/opt/irangate/database/clients")
     if not canonical_dir.is_dir():
         raise RuntimeError("Canonical client inventory missing")
@@ -1075,7 +1223,11 @@ with conn.cursor() as cur:
     # Accounting stream ids remain separate from runtime source ids.
     snapshot_sources = sorted(
         set(["local", "wireguard"])
-        | {str(x.get("_source_id")) for x in items if x.get("_source_id") and x.get("_source_id") != "ikev2"}
+        | {str(x.get("_source_id")) for x in items
+           if x.get("_source_id") and x.get("_source_id") != "ikev2"
+           and (not x.get("_node_production")
+                or str(x.get("_source_id")) in complete_node_sources)}
+        | complete_node_sources
         | ({"ikev2"} if ike_snapshot_complete else set())
         | ({lab_source} if lab_complete else set())
     )
@@ -1100,7 +1252,10 @@ with conn.cursor() as cur:
     names = set()
     for x in items:
         name = str(name_of(x) or "").strip()
-        if (not name or name.upper() == "UNDEF" or (known_clients.get(name) == "deleted" and not x.get("_ikev2_final"))
+        production_final = bool(x.get("_node_production") and not x.get("connected"))
+        if (not name or name.upper() == "UNDEF" or x.get("_node_conflict")
+                or (known_clients.get(name) == "deleted"
+                    and not x.get("_ikev2_final") and not production_final)
                 or (name not in known_clients and name not in canonical_names)):
             continue
         source = str(x["_source_id"])
@@ -1137,7 +1292,8 @@ with conn.cursor() as cur:
                 )
             continue
 
-        if (known_clients.get(name) == "deleted" and not x.get("_ikev2_final")) or (name not in known_clients and name not in canonical_names):
+        production_final = bool(x.get("_node_production") and not x.get("connected"))
+        if x.get("_node_conflict") or ((known_clients.get(name) == "deleted" and not x.get("_ikev2_final") and not production_final) or (name not in known_clients and name not in canonical_names)):
             continue
         source = str(x["_source_id"])
         mode = counter_mode(source)
@@ -1190,7 +1346,11 @@ with conn.cursor() as cur:
             return action_name
 
         if "_node_uuid" in x:
-            if not (args.node_uuid_lab or runtime_config) or source!=lab_source or migration_mode or local_v5_migration or local_v6_migration:
+            production=bool(x.get("_node_production"))
+            if production:
+                if migration_mode or local_v5_migration or local_v6_migration:
+                    raise RuntimeError("Complete legacy accounting migrations before production Node UUID accounting")
+            elif not (args.node_uuid_lab or runtime_config) or source!=lab_source or migration_mode or local_v5_migration or local_v6_migration:
                 raise RuntimeError("UUID lab path or accounting migration invalid")
             identity=x["_node_identity"]
             live_session="node-uuid-live:"+identity
@@ -1199,17 +1359,31 @@ with conn.cursor() as cur:
                 if old[0] not in (live_session,final_session):
                     raise RuntimeError("UUID identity conflict")
                 if old[0]==final_session:
-                    if rx>old[1] or tx>old[2] or (not connected and (rx!=old[1] or tx!=old[2])):
+                    if connected:
+                        if not production and (rx>old[1] or tx>old[2]):
+                            raise RuntimeError("conflicting finalized UUID counters")
+                        # Stale live presence after a final/provisional final
+                        # never resurrects or re-bills the session.
+                        rx,tx=old[1],old[2]
+                        active_count-=len(observed_presence)
+                        observed_presence=[]
+                        connected=False
+                    elif not production and (rx!=old[1] or tx!=old[2]):
                         raise RuntimeError("conflicting finalized UUID counters")
-                    active_count-=len(observed_presence)
-                    observed_presence=[]
-                    connected=False
-                elif not connected and (rx<old[1] or tx<old[2]):
+                    # Production exact finals may increase a provisional
+                    # watermark; tracked_local_delta charges only the increase
+                    # and never decreases an already-billed watermark.
+                elif not connected and (rx<old[1] or tx<old[2]) and not production:
                     raise RuntimeError("final UUID counter decreased")
             session=live_session if connected else final_session
             rx,tx,drx,dtx,dtotal=tracked_local_delta(old,rx,tx)
             total=rx+tx
             action=add_usage_delta("NODE_UUID_TRACKED_DELTA",drx,dtx,dtotal)
+            if production and x.get("_node_final_exact"):
+                production_final_receipts.append({
+                    "installation_id":x["_node_event"]["installation_id"],
+                    "event":x["_node_event"],
+                })
         elif source == "local" and accounting_source.startswith("local@v7-"):
             if local_v6_migration or local_v5_migration:
                 raise RuntimeError("Complete legacy accounting migrations before enabling final counters")
@@ -1453,7 +1627,8 @@ with conn.cursor() as cur:
     cur.execute("""
         UPDATE traffic_sources SET connected = false
         WHERE connected = true
-          AND (source_id LIKE 'local@%' OR source_id LIKE 'ikev2@%')
+          AND (source_id LIKE 'local@%' OR source_id LIKE 'ikev2@%'
+               OR source_id LIKE 'node-uuid:%@v7-%')
           AND updated_at < now() - interval '90 seconds'
     """)
 
@@ -1476,6 +1651,13 @@ if args.apply:
             "V5_MIGRATION_REFUSED_NONZERO_DELTA bytes=" + str(added_total)
         )
     conn.commit()
+    if production_final_receipts:
+        try:
+            write_node_ack_receipts(production_final_receipts)
+        except (OSError,ValueError) as exc:
+            # DB commit succeeded; unacknowledged finals will replay and the
+            # DB watermark makes that replay idempotent.
+            print("NODE_FINAL_ACK_RECEIPT_DEFERRED",type(exc).__name__,flush=True)
     if runtime_config and runtime_config.get("main_ack") and lab_complete:
         try:
             acknowledge_runtime_finals(env["IRANGATE_DB_DSN"],runtime_config,lab_rows)

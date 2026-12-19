@@ -89,13 +89,13 @@ func panelProxyStatusHandler(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"message": "Panel proxy status retrieved",
 		"data": map[string]interface{}{
-			"enabled":       dropinErr == nil && proxyURL != "",
-			"proxy_url":     proxyURL,
-			"env_file":      panelProxyEnvFile,
-			"dropin_file":   panelProxyDropinFile,
-			"service_env":   strings.TrimSpace(string(envOut)),
-			"service":       "irangate-webpanel",
-			"note":          "This affects irangate-webpanel outbound HTTP/HTTPS requests and child processes, not OpenVPN client traffic.",
+			"enabled":     dropinErr == nil && proxyURL != "",
+			"proxy_url":   proxyURL,
+			"env_file":    panelProxyEnvFile,
+			"dropin_file": panelProxyDropinFile,
+			"service_env": strings.TrimSpace(string(envOut)),
+			"service":     "irangate-webpanel",
+			"note":        "This affects irangate-webpanel outbound HTTP/HTTPS requests and child processes, not OpenVPN client traffic.",
 		},
 	})
 }
@@ -126,7 +126,7 @@ func writePanelProxyDropin() error {
 EnvironmentFile=-/opt/irangate/panel-proxy.env
 `
 
-	return os.WriteFile(panelProxyDropinFile, []byte(content), 0644)
+	return os.WriteFile(panelProxyDropinFile, []byte(content), 0600)
 }
 
 func scheduleWebpanelRestart() {
@@ -184,8 +184,8 @@ func panelProxyApplyHandler(w http.ResponseWriter, r *http.Request) {
 		"message": "Panel proxy saved. Webpanel restart scheduled.",
 		"data": map[string]interface{}{
 			"proxy_url": u.String(),
-			"env_file": panelProxyEnvFile,
-			"dropin": panelProxyDropinFile,
+			"env_file":  panelProxyEnvFile,
+			"dropin":    panelProxyDropinFile,
 		},
 	})
 }
@@ -249,9 +249,9 @@ func panelProxyTestHandler(w http.ResponseWriter, r *http.Request) {
 			"success": false,
 			"message": "Proxy test failed",
 			"data": map[string]interface{}{
-				"proxy_url": u.String(),
-				"test_url":  testURL,
-				"error":     err.Error(),
+				"proxy_url":  u.String(),
+				"test_url":   testURL,
+				"error":      err.Error(),
 				"latency_ms": elapsed.Milliseconds(),
 			},
 		})

@@ -355,7 +355,7 @@ func writeJSONFile(path string, data interface{}) error {
 	}
 
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
 		return err
 	}
 
@@ -407,7 +407,7 @@ func resetNum(m map[string]interface{}, keys ...string) float64 {
 
 func blockLocalClient(name string) {
 	_ = os.MkdirAll("/etc/openvpn/blocked-clients", 0755)
-	_ = os.WriteFile(filepath.Join("/etc/openvpn/blocked-clients", name), []byte("blocked\n"), 0644)
+	_ = os.WriteFile(filepath.Join("/etc/openvpn/blocked-clients", name), []byte("blocked\n"), 0600)
 }
 
 func unblockLocalClient(name string) {
@@ -461,22 +461,43 @@ func loadResetNodes() []resetNode {
 	return nil
 }
 
-func blockRemoteNodes(name string) {
+func blockRemoteNodes(name string) { _ = blockRemoteNodesAck(name) }
+
+func unblockRemoteNodes(name string) { _ = unblockRemoteNodesAck(name) }
+
+// Ack-aware variants: a node that does not acknowledge is an error, so
+// callers with a retry state machine can keep the operation pending
+// instead of believing the client is blocked everywhere.
+func blockRemoteNodesAck(name string) error {
+	failed := []string{}
 	for _, node := range loadResetNodes() {
 		if node.IsLocal {
 			continue
 		}
-		callResetNode(node, "/block-client", name)
+		if !callResetNode(node, "/block-client", name) {
+			failed = append(failed, node.ID)
+		}
 	}
+	if len(failed) > 0 {
+		return fmt.Errorf("node block not acknowledged by: %s", strings.Join(failed, ","))
+	}
+	return nil
 }
 
-func unblockRemoteNodes(name string) {
+func unblockRemoteNodesAck(name string) error {
+	failed := []string{}
 	for _, node := range loadResetNodes() {
 		if node.IsLocal {
 			continue
 		}
-		callResetNode(node, "/unblock-client", name)
+		if !callResetNode(node, "/unblock-client", name) {
+			failed = append(failed, node.ID)
+		}
 	}
+	if len(failed) > 0 {
+		return fmt.Errorf("node unblock not acknowledged by: %s", strings.Join(failed, ","))
+	}
+	return nil
 }
 
 func callResetNode(node resetNode, path string, name string) bool {
@@ -490,7 +511,7 @@ func callResetNode(node resetNode, path string, name string) bool {
 	}
 
 	target := u.Scheme + "://" + net.JoinHostPort(u.Hostname(), "5024") + path + "?name=" + url.QueryEscape(name)
-	req, err := http.NewRequest("GET", target, nil)
+	req, err := http.NewRequest(http.MethodPost, target, nil)
 	if err != nil {
 		return false
 	}

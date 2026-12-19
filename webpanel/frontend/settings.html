@@ -585,7 +585,7 @@
             const options = {
                 method: method,
                 headers: {
-                    'Authorization': 'Bearer ' + localStorage.getItem('token')
+                    'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                 }
             };
 
@@ -742,7 +742,7 @@
             const address = document.getElementById("wireguardAddress");
             input.disabled = button.disabled = flag.disabled = port.disabled = dns.disabled = mtu.disabled = address.disabled = true;
             try {
-                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + localStorage.getItem('token')}});
+                const res = await fetch('/api/wireguard/status', {headers: {'Authorization': 'Bearer ' + sessionStorage.getItem('token')}});
                 const result = await res.json();
                 if (!res.ok || !result.success) throw new Error('Unavailable');
                 const data = result.data;
@@ -784,7 +784,7 @@
             };
             button.disabled = true;
             try {
-                const response = await fetch('/api/settings/wireguard', {method: 'PUT', headers: {'Authorization': 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+                const response = await fetch('/api/settings/wireguard', {method: 'PUT', headers: {'Authorization': 'Bearer ' + sessionStorage.getItem('token'), 'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
                 const result = await response.json();
                 if (!response.ok || !result.success) throw new Error(result.message || 'Failed to save WireGuard domain');
                 showToast('WireGuard settings saved', 'success');
@@ -1133,8 +1133,8 @@
                 );
             }
 
-            if (archive.size === 0 || archive.size > 512 * 1024 * 1024) {
-                throw new Error('Archive must be non-empty and at most 512 MiB.');
+            if (archive.size === 0 || archive.size > 4 * 1024 * 1024 * 1024) {
+                throw new Error('Archive must be non-empty and at most 4 GiB.');
             }
             return archive;
         }
@@ -1251,7 +1251,7 @@
                     ' | Nodes: ' + (details.node_count ?? '?');
 
                 if (!confirm(
-                    'RESTORE WILL OVERWRITE LIVE DATABASE, CLIENTS, VPN KEYS, NODE SETTINGS AND USAGE STATE. ' +
+                    'EXACT-CLONE RESTORE WILL OVERWRITE LIVE DATABASE, CLIENTS, VPN KEYS, NODE SETTINGS, USAGE STATE AND THE ORIGINAL IP/DOMAIN SETTINGS. No new IP/domain is required. Shut down the old server before using this clone to avoid duplicate panel/node/Telegram identity. ' +
                     'A pre-restore safety backup will be attempted. Continue?'
                 )) {
                     return;
@@ -1438,11 +1438,11 @@
 
 
         function panelProxyToken() {
-            return localStorage.getItem('token') ||
+            return sessionStorage.getItem('token') ||
                    sessionStorage.getItem('token') ||
-                   localStorage.getItem('authToken') ||
                    sessionStorage.getItem('authToken') ||
-                   localStorage.getItem('jwt') ||
+                   sessionStorage.getItem('authToken') ||
+                   sessionStorage.getItem('jwt') ||
                    sessionStorage.getItem('jwt') ||
                    '';
         }

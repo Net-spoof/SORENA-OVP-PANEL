@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the actual embedded control implementation without touching a VPN."""
-import ast,csv,hashlib,ipaddress,os,re,socket,stat,threading,time
+import ast,csv,hashlib,hmac,ipaddress,os,re,socket,stat,threading,time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -57,13 +57,13 @@ import json, urllib.request, urllib.error
 from urllib.parse import urlparse, parse_qs, urlencode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock
-wanted_http={"send_json","auth_ok"}
+wanted_http={"send_json","auth_ok","parse_master_allowlist","valid_node_token","bearer_auth_ok","client_ip_allowed","require_master","security_status","tls_enabled","accounting_installation_id","remove_marker","durable_marker","fsync_dir"}
 http_nodes=[n for n in ast.parse(code).body
             if (isinstance(n,ast.FunctionDef) and n.name in wanted_http)
             or (isinstance(n,ast.ClassDef) and n.name=="H")]
-assert len(http_nodes)==3
-ns.update(json=json,urlparse=urlparse,parse_qs=parse_qs,
-          BaseHTTPRequestHandler=BaseHTTPRequestHandler,TOKEN="test-token")
+assert len(http_nodes)==14
+ns.update(hmac=hmac,json=json,Path=Path,tempfile=__import__("tempfile"),urlparse=urlparse,parse_qs=parse_qs,
+          BaseHTTPRequestHandler=BaseHTTPRequestHandler,TOKEN="t"*64,MASTER_ALLOWLIST=(),TLS_MODE_RAW="off",TLS_CLIENT_CA_FILE="",BIND_HOST="127.0.0.1",ACCOUNTING_ROOT=Path("/nonexistent-surena-test"))
 exec(compile(ast.Module(body=http_nodes,type_ignores=[]),"control-http","exec"),ns)
 server=ThreadingHTTPServer(("127.0.0.1",0),ns["H"])
 thread=threading.Thread(target=server.serve_forever,daemon=True)
@@ -71,8 +71,9 @@ thread.start()
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 base="http://127.0.0.1:"+str(server.server_address[1])
 args=dict(name="alice",real_address="192.0.2.1:1234",virtual_ip="10.88.0.2")
-def request(path,token="test-token"):
-    req=urllib.request.Request(base+path,headers={"Authorization":"Bearer "+token})
+def request(path,token="t"*64):
+    method="POST" if path.split("?")[0] in ("/kick-session","/deny-node-client","/allow-node-client","/block-client","/block-client-if-present","/unblock-client") else "GET"
+    req=urllib.request.Request(base+path,method=method,data=b"" if method=="POST" else None,headers={"Authorization":"Bearer "+token})
     try:
         with opener.open(req,timeout=3) as response:
             return response.status,json.load(response)

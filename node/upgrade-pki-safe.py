@@ -1,89 +1,401 @@
 #!/usr/bin/env python3
-"""Upgrade only node PKI helpers and Agent, without reinstalling OpenVPN."""
+"""Safely upgrade an existing SURENA node without reinstalling OpenVPN/PKI.
+
+Default mode is a read-only preflight.  ``--apply`` upgrades the PKI helpers,
+Agent and Control API, enforces a strong NODE_TOKEN and a Master allowlist,
+and installs the production accounting hook/spool.  Activating accounting for
+new OpenVPN sessions changes server.conf and therefore requires the explicit
+maintenance-window flags ``--activate-accounting --restart-openvpn``.
+"""
 import argparse
 import fcntl
+import ipaddress
 import os
+import pwd
+import re
+import secrets
 import shutil
+import ssl
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
 
-ROOT=Path(__file__).resolve().parent
-AGENT="irangate-node-agent.service"
-FILES={
-    Path("/usr/local/sbin/irangate-node-pki-compat"):None,
-    Path("/usr/local/bin/irangate-node-client"):"CLIENT_TOOL_EOF",
-    Path("/usr/local/sbin/irangate-node-restore-v1"):"NODE_RESTORE_HELPER_EOF",
-    Path("/opt/irangate-node-agent/agent.py"):"AGENT_PY_EOF",
+ROOT = Path(__file__).resolve().parent
+AGENT = "irangate-node-agent.service"
+CONTROL = "irangate-node-control.service"
+OPENVPN = "openvpn-server@server.service"
+ENV_FILE = Path("/etc/irangate-node-agent.env")
+SERVER_CONF = Path("/etc/openvpn/server/server.conf")
+ACCOUNTING_DIR = Path("/var/lib/surena-node-accounting")
+ACCOUNTING_HOOK = Path("/usr/local/sbin/irangate-node-accounting-hook.py")
+TOKEN_RE = re.compile(r"[A-Za-z0-9._~:+/=-]{32,512}\Z")
+FILES = {
+    Path("/usr/local/sbin/irangate-node-pki-compat"): None,
+    Path("/usr/local/bin/irangate-node-client"): "CLIENT_TOOL_EOF",
+    Path("/usr/local/sbin/irangate-node-restore-v1"): "NODE_RESTORE_HELPER_EOF",
+    Path("/opt/irangate-node-agent/agent.py"): "AGENT_PY_EOF",
+    Path("/opt/irangate-node-agent/node_control_server.py"): "CONTROL_PY_EOF",
+    ACCOUNTING_HOOK: "ACCOUNTING_HOOK_FILE",
 }
-def run(*args,**kw):
-    subprocess.run([str(x) for x in args],check=True,timeout=180,**kw)
+# The hook is new in this upgrade and may legitimately be absent beforehand.
+OPTIONAL_EXISTING = {ACCOUNTING_HOOK}
+
+
+def run(*args, **kw):
+    subprocess.run([str(x) for x in args], check=True, timeout=180, **kw)
+
 
 def payloads():
-    source=(ROOT/"install-node.sh").read_text()
-    result={}
-    for target,tag in FILES.items():
-        if tag:
-            start="<<'"+tag+"'\n"
-            end="\n"+tag+"\n"
-            if source.count(start)!=1: raise RuntimeError("Ambiguous installer payload "+tag)
-            result[target]=source.split(start,1)[1].split(end,1)[0]+"\n"
+    source = (ROOT / "install-node.sh").read_text()
+    result = {}
+    for target, tag in FILES.items():
+        if tag == "ACCOUNTING_HOOK_FILE":
+            result[target] = (ROOT / "accounting-hook.py").read_text()
+        elif tag:
+            start = "<<'" + tag + "'\n"
+            end = "\n" + tag + "\n"
+            if source.count(start) != 1:
+                raise RuntimeError("Ambiguous installer payload " + tag)
+            result[target] = source.split(start, 1)[1].split(end, 1)[0] + "\n"
         else:
-            result[target]=(ROOT/"easyrsa-compat.py").read_text()
-        if target.suffix==".py" or tag!="CLIENT_TOOL_EOF":
-            compile(result[target],str(target),"exec")
+            result[target] = (ROOT / "easyrsa-compat.py").read_text()
+        if target.suffix == ".py" or tag != "CLIENT_TOOL_EOF":
+            compile(result[target], str(target), "exec")
     return result
 
-def install(path,content):
-    fd,tmp=tempfile.mkstemp(prefix=".pki-update-",dir=path.parent)
+
+def parse_env(path=ENV_FILE):
+    values = {}
+    if not path.is_file() or path.is_symlink():
+        raise RuntimeError("Missing or unsafe node env file: " + str(path))
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = (value[1:-1].replace("\\$", "\0").replace("\\`", "\1")
+                     .replace('\\"', '"').replace("\\\\", "\\")
+                     .replace("\0", "$").replace("\1", "`"))
+        elif len(value) >= 2 and value[0] == value[-1] == "'":
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+
+
+def render_env(values):
+    order = [
+        "NODE_TOKEN", "NODE_PUBLIC_HOST", "NODE_OVPN_PORT", "NODE_OVPN_PROTO",
+        "NODE_LOCATION", "NODE_NAME", "NODE_AGENT_PORT", "NODE_CONTROL_PORT",
+        "NODE_OPENVPN_LISTEN_PORT", "NODE_MASTER_ALLOWLIST", "NODE_BIND_HOST",
+        "NODE_TLS_MODE", "NODE_TLS_CERT_FILE", "NODE_TLS_KEY_FILE",
+        "NODE_TLS_CLIENT_CA_FILE",
+    ]
+    lines = []
+    seen = set()
+    for key in order + sorted(values):
+        if key in seen or key not in values:
+            continue
+        value = str(values[key])
+        if "\n" in value or "\r" in value:
+            raise RuntimeError("Invalid newline in env value " + key)
+        if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", value):
+            rendered = value
+        else:
+            rendered = '"' + (value.replace("\\", "\\\\").replace('"', '\\"')
+                              .replace("$", "\\$").replace("`", "\\`")) + '"'
+        lines.append(key + "=" + rendered)
+        seen.add(key)
+    return "\n".join(lines) + "\n"
+
+
+def valid_token(token):
+    return isinstance(token, str) and len(token.encode()) >= 32 and bool(TOKEN_RE.fullmatch(token))
+
+
+def validate_allowlist(value):
+    items = [item.strip() for item in str(value or "").split(",") if item.strip()]
+    if not items:
+        raise RuntimeError(
+            "Master allowlist is required; pass --master-allowlist <IP/CIDR,...> "
+            "or --allow-loopback-only for a loopback tunnel"
+        )
+    for item in items:
+        try:
+            network = ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise RuntimeError("Invalid Master allowlist entry") from exc
+        if network.prefixlen == 0:
+            raise RuntimeError("Master allowlist must not be 0.0.0.0/0 or ::/0")
+    return ",".join(items)
+
+
+def validate_security_env(values):
+    if not valid_token(values.get("NODE_TOKEN", "")):
+        raise RuntimeError(
+            "Existing NODE_TOKEN is empty/short/invalid; coordinate a Master "
+            "token rotation and pass --rotate-token or --token-file"
+        )
+    allowlist = values.get("NODE_MASTER_ALLOWLIST") or values.get("NODE_ALLOWED_MASTER_IPS") or ""
+    values["NODE_MASTER_ALLOWLIST"] = validate_allowlist(allowlist)
+    bind = values.get("NODE_BIND_HOST") or "0.0.0.0"
     try:
-        with os.fdopen(fd,"w") as out:
-            os.fchmod(out.fileno(),0o755);out.write(content);out.flush();os.fsync(out.fileno())
-        os.replace(tmp,path)
-    finally: Path(tmp).unlink(missing_ok=True)
+        ipaddress.ip_address(bind)
+    except ValueError as exc:
+        raise RuntimeError("NODE_BIND_HOST must be an IP literal") from exc
+    values["NODE_BIND_HOST"] = bind
+    allowlist_networks = [ipaddress.ip_network(item.strip(), strict=False)
+                          for item in values["NODE_MASTER_ALLOWLIST"].split(",") if item.strip()]
+    if ipaddress.ip_address(bind).version == 4 and any(n.version == 6 for n in allowlist_networks):
+        raise RuntimeError("IPv6 Master allowlist requires an IPv6 NODE_BIND_HOST (for example ::)")
+    mode = (values.get("NODE_TLS_MODE") or "off").strip().lower()
+    if mode not in ("off", "required"):
+        raise RuntimeError("NODE_TLS_MODE must be off or required")
+    values["NODE_TLS_MODE"] = mode
+    cert = values.get("NODE_TLS_CERT_FILE", "")
+    key = values.get("NODE_TLS_KEY_FILE", "")
+    client_ca = values.get("NODE_TLS_CLIENT_CA_FILE", "")
+    if mode == "required":
+        if not cert or not key or not Path(cert).is_file() or not Path(key).is_file():
+            raise RuntimeError("TLS required but certificate/key is missing")
+        if stat.S_IMODE(Path(key).stat().st_mode) & 0o027:
+            raise RuntimeError("TLS private key permissions are too open")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        if client_ca:
+            if not Path(client_ca).is_file():
+                raise RuntimeError("TLS client CA is missing")
+            context.load_verify_locations(cafile=client_ca)
+    elif cert or key or client_ca:
+        raise RuntimeError("TLS files are configured but NODE_TLS_MODE is off")
+    return values
+
+
+def accounting_server_conf(text):
+    """Return server.conf with production hooks, refusing custom hooks."""
+    lines = text.splitlines()
+    kept = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            kept.append(line)
+            continue
+        fields = stripped.split(None, 1)
+        directive = fields[0]
+        value = fields[1].strip().strip('"') if len(fields) > 1 else ""
+        if directive in ("client-connect", "client-disconnect"):
+            allowed = {
+                "/etc/openvpn/irangate-client-connect.sh",
+                str(ACCOUNTING_HOOK) + " connect",
+                str(ACCOUNTING_HOOK) + " disconnect",
+            }
+            if value not in allowed:
+                raise RuntimeError("Existing custom OpenVPN hook requires manual integration")
+            continue
+        if directive in ("status-version", "script-security"):
+            continue
+        kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    kept.extend([
+        "",
+        "status-version 3",
+        "script-security 2",
+        f'client-connect "{ACCOUNTING_HOOK} connect"',
+        f'client-disconnect "{ACCOUNTING_HOOK} disconnect"',
+        "",
+    ])
+    return "\n".join(kept)
+
+
+def accounting_is_active(text):
+    return (
+        f'client-connect "{ACCOUNTING_HOOK} connect"' in text
+        and f'client-disconnect "{ACCOUNTING_HOOK} disconnect"' in text
+    )
+
+
+def install(path, content, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".node-update-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            os.fchmod(out.fileno(), mode)
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def ensure_accounting_spool():
+    nobody = pwd.getpwnam("nobody")
+    nogroup = pwd.getpwnam("nobody").pw_gid
+    try:
+        import grp
+        nogroup = grp.getgrnam("nogroup").gr_gid
+    except (ImportError, KeyError):
+        pass
+    ACCOUNTING_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(ACCOUNTING_DIR, 0, nogroup)
+    os.chmod(ACCOUNTING_DIR, 0o711)
+    for name in ("starts", "finals", "done", "quarantine"):
+        path = ACCOUNTING_DIR / name
+        path.mkdir(exist_ok=True)
+        if path.is_symlink() or not path.is_dir():
+            raise RuntimeError("Unsafe accounting spool directory")
+        os.chown(path, nobody.pw_uid, nogroup)
+        os.chmod(path, 0o700)
+    identity = ACCOUNTING_DIR / "installation-id"
+    if not identity.exists():
+        install(identity, secrets.token_hex(16) + "\n", 0o600)
+    value = identity.read_text().strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise RuntimeError("Invalid existing node installation identity")
+    os.chown(identity, nobody.pw_uid, nogroup)
+    os.chmod(identity, 0o600)
+    return value
+
 
 def main():
-    ap=argparse.ArgumentParser()
-    ap.add_argument("--apply",action="store_true")
-    args=ap.parse_args()
-    if os.geteuid()!=0: raise SystemExit("Root required")
-    data=payloads()
-    for path,tag in FILES.items():
-        if path.is_symlink() or (tag and not path.is_file()):
-            raise RuntimeError("Missing or unsafe existing node runtime: "+str(path))
-    run("systemctl","is-active","--quiet",AGENT)
-    run("systemctl","is-active","--quiet","openvpn-server@server.service")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--master-allowlist", default="")
+    ap.add_argument("--allow-loopback-only", action="store_true")
+    ap.add_argument("--bind-host", default="")
+    ap.add_argument("--rotate-token", action="store_true",
+                    help="Generate a new strong token; update Master with the printed value")
+    ap.add_argument("--token-file", default="",
+                    help="Root-only file containing the coordinated new token")
+    ap.add_argument("--activate-accounting", action="store_true")
+    ap.add_argument("--restart-openvpn", action="store_true")
+    args = ap.parse_args()
+    if os.geteuid() != 0:
+        raise SystemExit("Root required")
+    if args.activate_accounting != args.restart_openvpn:
+        raise SystemExit("--activate-accounting and --restart-openvpn must be used together")
+    if args.rotate_token and args.token_file:
+        raise SystemExit("Use only one of --rotate-token and --token-file")
+
+    data = payloads()
+    for path in data:
+        if path.is_symlink() or (path not in OPTIONAL_EXISTING and not path.is_file()):
+            raise RuntimeError("Missing or unsafe existing node runtime: " + str(path))
+    if not SERVER_CONF.is_file() or SERVER_CONF.is_symlink():
+        raise RuntimeError("Missing or unsafe OpenVPN server.conf")
+    env = parse_env()
+    generated_token = ""
+    if args.rotate_token:
+        generated_token = secrets.token_hex(32)
+        env["NODE_TOKEN"] = generated_token
+    elif args.token_file:
+        token_path = Path(args.token_file)
+        info = token_path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise RuntimeError("--token-file must be a root-only regular file (0600)")
+        env["NODE_TOKEN"] = token_path.read_text().strip()
+    if args.master_allowlist:
+        env["NODE_MASTER_ALLOWLIST"] = args.master_allowlist
+    elif args.allow_loopback_only:
+        env["NODE_MASTER_ALLOWLIST"] = "127.0.0.1"
+    if args.bind_host:
+        env["NODE_BIND_HOST"] = args.bind_host
+    env = validate_security_env(env)
+    current_conf = SERVER_CONF.read_text()
+    desired_conf = accounting_server_conf(current_conf) if args.activate_accounting else current_conf
+    active = accounting_is_active(current_conf)
+
+    run("systemctl", "is-active", "--quiet", AGENT)
+    run("systemctl", "is-active", "--quiet", CONTROL)
+    run("systemctl", "is-active", "--quiet", OPENVPN)
     with tempfile.TemporaryDirectory() as tmp:
-        script=Path(tmp)/"client.sh";script.write_text(data[Path("/usr/local/bin/irangate-node-client")])
-        run("bash","-n",script)
+        script = Path(tmp) / "client.sh"
+        script.write_text(data[Path("/usr/local/bin/irangate-node-client")])
+        run("bash", "-n", script)
     with Path("/run/irangate-node-pki.lock").open("a+") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        run("python3",ROOT/"easyrsa-compat.py","--validate-only","--force")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run("python3", ROOT / "easyrsa-compat.py", "--validate-only", "--force")
         if not args.apply:
-            print("PKI_UPGRADE_PREFLIGHT_OK; no changes made")
+            print("NODE_UPGRADE_PREFLIGHT_OK; no changes made")
+            print("ACCOUNTING_ACTIVE=" + ("yes" if active else "no"))
+            if not active:
+                print("Accounting activation still requires --apply --activate-accounting --restart-openvpn")
             return
-        backup=Path(tempfile.mkdtemp(prefix="surena-node-pki-",dir="/root"))
-        for path in data:
-            if path.exists(): shutil.copy2(path,backup/path.name)
-        changed=[]
+        backup = Path(tempfile.mkdtemp(prefix="surena-node-upgrade-", dir="/root"))
+        os.chmod(backup, 0o700)
+        # Keep an explicit manifest so rollback does not guess by filename.
+        manifest = {}
+        for path in list(data) + [ENV_FILE, SERVER_CONF]:
+            if path.exists():
+                saved = backup / ("saved-" + str(len(manifest)))
+                shutil.copy2(path, saved)
+                manifest[str(path)] = str(saved)
+        changed = []
+        openvpn_restarted = False
         try:
-            # The helper modifies only .cnf files and saves originals itself.
-            run("python3",ROOT/"easyrsa-compat.py","--force")
-            if all(path.is_file() and path.read_text()==content for path,content in data.items()):
-                print("PKI_UPGRADE_OK; helpers already current; Agent and OpenVPN not restarted")
+            run("python3", ROOT / "easyrsa-compat.py", "--force")
+            installation_id = ensure_accounting_spool()
+            code_current = all(
+                path.is_file() and path.read_text() == content
+                for path, content in data.items()
+            )
+            env_current = ENV_FILE.read_text() == render_env(env)
+            conf_current = current_conf == desired_conf
+            if code_current and env_current and conf_current and not generated_token:
+                print("NODE_UPGRADE_OK; already current; services not restarted")
+                print("NODE_INSTALLATION_ID=" + installation_id)
+                print("ACCOUNTING_ACTIVE=" + ("yes" if active else "no"))
                 return
-            run("systemctl","stop",AGENT)
-            for path,content in data.items():
-                changed.append(path);install(path,content)
-            run("systemctl","start",AGENT)
-            run("systemctl","is-active","--quiet",AGENT)
-            run("systemctl","is-active","--quiet","openvpn-server@server.service")
+            run("systemctl", "stop", AGENT)
+            run("systemctl", "stop", CONTROL)
+            for path, content in data.items():
+                changed.append(path)
+                install(path, content)
+            changed.append(ENV_FILE)
+            install(ENV_FILE, render_env(env), 0o600)
+            if args.activate_accounting and not conf_current:
+                changed.append(SERVER_CONF)
+                install(SERVER_CONF, desired_conf, 0o644)
+                run("systemctl", "restart", OPENVPN)
+                openvpn_restarted = True
+                run("systemctl", "is-active", "--quiet", OPENVPN)
+            run("systemctl", "start", AGENT)
+            run("systemctl", "start", CONTROL)
+            run("systemctl", "is-active", "--quiet", AGENT)
+            run("systemctl", "is-active", "--quiet", CONTROL)
+            if not args.activate_accounting:
+                run("systemctl", "is-active", "--quiet", OPENVPN)
         except BaseException:
-            for path in changed:
-                old=backup/path.name
-                if old.is_file(): shutil.copy2(old,path)
-                else: path.unlink(missing_ok=True)
-            subprocess.run(["systemctl","start",AGENT],check=False)
+            for raw_path in reversed(changed):
+                saved = manifest.get(str(raw_path))
+                if saved and Path(saved).is_file():
+                    shutil.copy2(saved, raw_path)
+                else:
+                    raw_path.unlink(missing_ok=True)
+            if openvpn_restarted:
+                subprocess.run(["systemctl", "restart", OPENVPN], check=False)
+            subprocess.run(["systemctl", "start", AGENT], check=False)
+            subprocess.run(["systemctl", "start", CONTROL], check=False)
             raise
-        print("PKI_UPGRADE_OK; OpenVPN was not restarted; code backup:",backup)
-if __name__=="__main__": main()
+        print("NODE_UPGRADE_OK; code/env backup:", backup)
+        print("NODE_INSTALLATION_ID=" + installation_id)
+        print("ACCOUNTING_ACTIVE=" + ("yes" if accounting_is_active(SERVER_CONF.read_text()) else "no"))
+        if not accounting_is_active(SERVER_CONF.read_text()):
+            print("WARNING: accounting hook installed but not active; schedule --activate-accounting --restart-openvpn")
+        if generated_token:
+            print("NEW_NODE_TOKEN=" + generated_token)
+            print("Update this token in Master immediately; the old token no longer works.")
+
+
+if __name__ == "__main__":
+    main()

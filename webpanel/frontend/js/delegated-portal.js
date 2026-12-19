@@ -179,7 +179,7 @@
         return;
     }
 
-    const isDelegated = (localStorage.getItem('role') || 'root') === 'delegated_admin';
+    const isDelegated = (sessionStorage.getItem('role') || 'root') === 'delegated_admin';
     const rootCreateSidebar = window.createSidebar;
 
     // Display quotas after exhaustion instead of logging a reseller out.
@@ -233,7 +233,7 @@
         }
 
         async function syncDelegatedQuotaState() {
-            const token = localStorage.getItem('token');
+            const token = sessionStorage.getItem('token');
             if (!token) return;
             try {
                 const response = await fetch('/api/me', {
@@ -319,12 +319,12 @@
     }
 
     window.createSidebar = function createDelegatedAwareSidebar(activePage) {
-        const role = localStorage.getItem('role') || 'root';
+        const role = sessionStorage.getItem('role') || 'root';
         if (role !== 'delegated_admin') {
             return rootCreateSidebar(activePage);
         }
 
-        const username = localStorage.getItem('username') || 'Admin';
+        const username = sessionStorage.getItem('username') || 'Admin';
         return `
             <button class="sidebar-toggle" onclick="toggleSidebar()">
                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">

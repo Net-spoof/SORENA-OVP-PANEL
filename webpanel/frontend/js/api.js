@@ -4,7 +4,11 @@ const API_BASE = window.location.origin + '/api';
 
 class API {
     constructor() {
-        this.token = localStorage.getItem('token');
+        // Purge any JWT left in localStorage by older versions: the token
+        // now lives only in sessionStorage (tab-scoped, 8h server expiry).
+        ['token','expires_at','username','role','authToken','jwt','irangate_token']
+            .forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+        this.token = sessionStorage.getItem('token');
         this.cache = new Map();
         this.cacheEpoch = 0;
         this.cacheTimeout = 30000; // 30 seconds default
@@ -12,7 +16,7 @@ class API {
 
     // Check if token is expired
     isTokenExpired() {
-        const expiresAt = localStorage.getItem('expires_at');
+        const expiresAt = sessionStorage.getItem('expires_at');
         if (!expiresAt) {
             return true; // No expiration date means expired
         }
@@ -28,7 +32,7 @@ class API {
     async refreshTokenIfNeeded() {
         if (this.isTokenExpired()) {
             console.warn('Token expired or about to expire. Logging out...');
-            localStorage.clear();
+            sessionStorage.clear();
             window.location.href = 'index.html';
             return false;
         }
@@ -68,7 +72,7 @@ class API {
                 // Handle HTTP errors
                 if (response.status === 401) {
                     // Token expired or invalid
-                    localStorage.clear();
+                    sessionStorage.clear();
                     window.location.href = 'index.html';
                     return { success: false, message: 'Authentication required' };
                 }
@@ -89,7 +93,7 @@ class API {
             
             if (data && data.success === false && response.status === 401) {
                 // Token expired or invalid
-                localStorage.clear();
+                sessionStorage.clear();
                 window.location.href = 'index.html';
                 return null;
             }
@@ -349,7 +353,7 @@ class API {
         if (password) formData.append('backup_password', password);
         if (allowLegacyRaw) formData.append('allow_legacy_raw', '1');
 
-        const token = localStorage.getItem('token');
+        const token = sessionStorage.getItem('token');
         const path = validateOnly
             ? '/backup/import?validate_only=1'
             : '/backup/import';
@@ -394,7 +398,7 @@ class API {
         const response = await fetch(`${API_BASE}/backup/import?async=1`, {
             method: 'POST',
             headers: {
-                'Authorization': 'Bearer ' + localStorage.getItem('token')
+                'Authorization': 'Bearer ' + sessionStorage.getItem('token')
             },
             body: formData
         });
@@ -415,7 +419,7 @@ class API {
             `${API_BASE}/backup/import/status/${encodeURIComponent(jobID)}`,
             {
                 headers: {
-                    'Authorization': 'Bearer ' + localStorage.getItem('token')
+                    'Authorization': 'Bearer ' + sessionStorage.getItem('token')
                 }
             }
         );
@@ -437,13 +441,13 @@ const api = new API();
 
 // Helper functions
 function checkAuth() {
-    const token = localStorage.getItem('token');
+    const token = sessionStorage.getItem('token');
     if (!token) {
         window.location.href = 'index.html';
         return false;
     }
 
-    const role = localStorage.getItem('role') || 'root';
+    const role = sessionStorage.getItem('role') || 'root';
     const currentPage = (window.location.pathname.split('/').pop() || '').split('?')[0];
     if (role === 'delegated_admin') {
         const allowedPages = new Set(['dealer-dashboard.html', 'clients.html', 'usage.html']);
@@ -457,7 +461,7 @@ function checkAuth() {
 }
 
 function logout() {
-    localStorage.clear();
+    sessionStorage.clear();
     window.location.href = 'index.html';
 }
 

@@ -150,7 +150,11 @@ def read_status_files():
         if path in extra and any(not valid_session(dict(row,status_file=canonical,schema_version=SCHEMA_VERSION,counter_kind=COUNTER_KIND)) for row in parsed):
             parsed = read_management(extra[path])
         for client in parsed:
+            # The same user can legitimately be connected through two
+            # listeners. Listener identity and OpenVPN client_id are part
+            # of session identity; omitting them silently drops a family.
             key = (
+                canonical, client.get("client_id", ""),
                 client["client_name"], client["real_address"],
                 client["connected_since"], client["virtual_ip"],
             )
@@ -199,12 +203,20 @@ def choose_snapshot(file_rows, management_reader=read_management, captured_at=No
         return file_payload, file_rejected, "status_files"
 
     management_rows = management_reader()
+    # Management 7505 only describes the main listener family. Keep valid
+    # multi-port file rows and replace only main-listener rows when the
+    # management snapshot is better; never discard a whole listener family.
+    main_files = {"/etc/openvpn/openvpn-status.log",
+                  "/etc/openvpn/openvpn-status-server.log",
+                  "/etc/openvpn/openvpn-status-server-tcp-443.log"}
+    extra_rows = [r for r in file_rows if r.get("status_file") not in main_files]
+    merged_rows = extra_rows + management_rows
     management_payload, management_rejected = make_payload(
-        management_rows, captured_at
+        merged_rows, captured_at
     )
     management_valid = len(management_payload["sessions"])
     if management_valid > file_valid:
-        return management_payload, management_rejected, "management_status3"
+        return management_payload, management_rejected, "management_status3+status_files"
     return file_payload, file_rejected, "status_files"
 
 
@@ -271,7 +283,7 @@ END
         file_v1_rows, lambda: mgmt_rows, stamp
     )
     assert (len(payload["sessions"]), quarantined, origin) == (
-        10, 0, "management_status3"
+        10, 0, "management_status3+status_files"
     )
     assert all(
         row["counter_kind"] == "openvpn_session"
@@ -303,7 +315,7 @@ END
         [v2_row, *file_v1_rows], lambda: mgmt_rows, stamp
     )
     assert len(mixed["sessions"]) == 10 and invalid == 0
-    assert origin == "management_status3"
+    assert origin == "management_status3+status_files"
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         config = Path(d) / "locations.json"
@@ -331,6 +343,13 @@ END
     assert rejected==1 and [r["client_name"] for r in rows]==["tracked","legacy"]
     assert rows[0]["final_accounting_id"]=="a"*32
     assert authenticated_rows([pending],set(),lambda row:(None,False))==([pending],0)
+    # A valid multi-port family must survive main-listener management fallback.
+    extra_row = dict(b[0], client_name="extra", client_id="99",
+                     status_file="/etc/openvpn/openvpn-status-port-turkey.log")
+    merged, invalid, origin = choose_snapshot(
+        [extra_row, *file_v1_rows], lambda: mgmt_rows, stamp)
+    assert len(merged["sessions"]) == 11 and invalid == 0
+    assert any(r["client_name"] == "extra" for r in merged["sessions"])
     print("OPENVPN_V7_ADMISSION_STATUS_REGRESSION=PASS")
     print("local_status_snapshot_self_test = PASS")
 

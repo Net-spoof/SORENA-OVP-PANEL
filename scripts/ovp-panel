@@ -285,7 +285,7 @@ server {
     listen [::]:443 ssl;
     server_name ${panel_domain};
 
-    client_max_body_size 512m;
+    client_max_body_size 4096m;
 
     ssl_certificate ${panel_cert}/fullchain.pem;
     ssl_certificate_key ${panel_cert}/privkey.pem;

@@ -1267,7 +1267,9 @@ def write_manifest(
         "source_hostname": socket.gethostname(),
         "source_commit": current_git_commit(),
         "backup_profile": backup_profile(),
-        "components": sorted(components),
+        "components": sorted(set(components) | {"exact-clone-state"}),
+        "exact_clone": True,
+        "exact_clone_identity_preserved": True,
         "migration_notes": {
             "postgres_dump_format": "custom",
             "database_credentials_included": False,
@@ -1549,6 +1551,9 @@ def main() -> int:
             # schedule together with the rest of the panel state.
             "telegram_config.json",
             "telegram_backup_schedule.json",
+            "notification_settings.json",
+            "data_limits.json",
+            "backup_schedule.json",
             "server.json",
             "subscriptions.json",
             "users.json",
@@ -1570,6 +1575,14 @@ def main() -> int:
             ),
             webpanel_dst / "templates",
         )
+        # Exact-clone state that used to be omitted: device inventory,
+        # analytics history and automation rules are part of the panel the
+        # operator expects to see after moving servers.
+        for name in ("analytics", "autoactions", "devices"):
+            copy_optional(
+                Path("/opt/irangate/webpanel") / name,
+                webpanel_dst / name,
+            )
 
         components.append(
             "webpanel-runtime"

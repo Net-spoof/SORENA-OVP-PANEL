@@ -115,7 +115,7 @@
     <script src="js/api.js?v=delegated-portal-20260911-v2"></script>
     <script>
         if (!checkAuth()) throw new Error('Authentication required');
-        if ((localStorage.getItem('role') || 'root') !== 'delegated_admin') window.location.replace('dashboard.html');
+        if ((sessionStorage.getItem('role') || 'root') !== 'delegated_admin') window.location.replace('dashboard.html');
         document.getElementById('sidebar-container').innerHTML = createSidebar('usage');
 
         let quotaChart = null;

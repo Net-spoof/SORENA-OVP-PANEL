@@ -7,6 +7,9 @@ AGENT_DIR="/opt/irangate-node-agent"
 CLIENT_DIR="$AGENT_DIR/clients"
 EASYRSA_DIR="/etc/openvpn/easy-rsa"
 SERVER_DIR="/etc/openvpn/server"
+ACCOUNTING_DIR="/var/lib/surena-node-accounting"
+ACCOUNTING_HOOK="/usr/local/sbin/irangate-node-accounting-hook.py"
+TLS_DIR="/etc/irangate-node-agent/tls"
 
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -27,6 +30,64 @@ ask() {
   echo "${ans:-$def}"
 }
 
+validate_node_token() {
+  local token="$1"
+  [[ "$token" =~ ^[A-Za-z0-9._~:+/=-]{32,512}$ ]] || {
+    echo "NODE_TOKEN must be at least 32 bytes and use only A-Za-z0-9._~:+/=-" >&2
+    return 1
+  }
+}
+
+validate_port() {
+  local label="$1" value="$2"
+  [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 1 && value <= 65535 )) || {
+    echo "$label must be a TCP/UDP port between 1 and 65535" >&2
+    return 1
+  }
+}
+
+validate_master_allowlist() {
+  local value="$1"
+  if ! command -v python3 >/dev/null 2>&1; then
+    [[ "$value" =~ ^[0-9A-Fa-f:.,/]+$ && "$value" != *"0.0.0.0/0"* && "$value" != *"::/0"* ]] || {
+      echo "Master allowlist is invalid" >&2; return 1;
+    }
+    return 0
+  fi
+  [ -n "$value" ] || {
+    echo "Master allowlist is required; use 127.0.0.1 for a loopback tunnel" >&2
+    return 1
+  }
+  python3 - "$value" <<'PY_ALLOWLIST'
+import ipaddress, sys
+items = [item.strip() for item in sys.argv[1].split(",") if item.strip()]
+if not items:
+    raise SystemExit("Master allowlist is empty")
+for item in items:
+    network = ipaddress.ip_network(item, strict=False)
+    if network.prefixlen == 0:
+        raise SystemExit("Master allowlist must not be 0.0.0.0/0 or ::/0")
+PY_ALLOWLIST
+}
+
+validate_bind_host() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    [[ "$1" =~ ^[0-9A-Fa-f:.]+$ ]] || { echo "Bind host is invalid" >&2; return 1; }
+    return 0
+  fi
+  python3 - "$1" <<'PY_BIND'
+import ipaddress, sys
+ipaddress.ip_address(sys.argv[1])
+PY_BIND
+}
+
+validate_tls_mode() {
+  case "$1" in
+    off|required) ;;
+    *) echo "TLS mode must be off or required" >&2; return 1 ;;
+  esac
+}
+
 install_packages() {
   if [ "$NODE_OFFLINE" = 1 ]; then
     local cmd
@@ -40,22 +101,91 @@ install_packages() {
   apt install -y openvpn easy-rsa curl jq python3 python3-pip iptables netcat-openbsd openssl util-linux
 }
 
+env_quote() {
+  local value="$1"
+  if [[ "$value" =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then
+    printf '%s' "$value"
+  else
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//\$/\\$}
+    value=${value//\`/\\\`}
+    printf '"%s"' "$value"
+  fi
+}
+
 write_env() {
-  cat > "$ENV_FILE" <<EOF
-NODE_TOKEN=$NODE_TOKEN
-NODE_PUBLIC_HOST=$NODE_PUBLIC_HOST
-NODE_OVPN_PORT=$NODE_OVPN_PORT
-NODE_OVPN_PROTO=$NODE_OVPN_PROTO
-NODE_LOCATION=$NODE_LOCATION
-NODE_NAME=$NODE_NAME
-NODE_AGENT_PORT=$NODE_AGENT_PORT
-NODE_OPENVPN_LISTEN_PORT=$NODE_OPENVPN_LISTEN_PORT
-EOF
+  local tmp
+  tmp="$(mktemp /etc/.irangate-node-agent.env.XXXXXX)"
+  chmod 0600 "$tmp"
+  {
+    printf 'NODE_TOKEN=%s\n' "$NODE_TOKEN"
+    printf 'NODE_PUBLIC_HOST=%s\n' "$(env_quote "$NODE_PUBLIC_HOST")"
+    printf 'NODE_OVPN_PORT=%s\n' "$NODE_OVPN_PORT"
+    printf 'NODE_OVPN_PROTO=%s\n' "$(env_quote "$NODE_OVPN_PROTO")"
+    printf 'NODE_LOCATION=%s\n' "$(env_quote "$NODE_LOCATION")"
+    printf 'NODE_NAME=%s\n' "$(env_quote "$NODE_NAME")"
+    printf 'NODE_AGENT_PORT=%s\n' "$NODE_AGENT_PORT"
+    printf 'NODE_CONTROL_PORT=5024\n'
+    printf 'NODE_OPENVPN_LISTEN_PORT=%s\n' "$NODE_OPENVPN_LISTEN_PORT"
+    printf 'NODE_MASTER_ALLOWLIST=%s\n' "$NODE_MASTER_ALLOWLIST"
+    printf 'NODE_BIND_HOST=%s\n' "$NODE_BIND_HOST"
+    printf 'NODE_TLS_MODE=%s\n' "$NODE_TLS_MODE"
+    if [ "$NODE_TLS_MODE" = required ]; then
+      printf 'NODE_TLS_CERT_FILE=%s/server.crt\n' "$TLS_DIR"
+      printf 'NODE_TLS_KEY_FILE=%s/server.key\n' "$TLS_DIR"
+    fi
+  } > "$tmp"
+  mv -f -- "$tmp" "$ENV_FILE"
   chmod 0600 "$ENV_FILE"
 }
 
 write_pki_compat() {
   install -m 0755 "$IRANGATE_NODE_SCRIPT_DIR/easyrsa-compat.py" /usr/local/sbin/irangate-node-pki-compat
+}
+
+setup_accounting() {
+  [ -f "$IRANGATE_NODE_SCRIPT_DIR/accounting-hook.py" ] || {
+    echo "Complete node repository required: accounting-hook.py missing" >&2
+    return 1
+  }
+  install -d -o root -g nogroup -m 0711 "$ACCOUNTING_DIR"
+  install -d -o nobody -g nogroup -m 0700 \
+    "$ACCOUNTING_DIR/starts" "$ACCOUNTING_DIR/finals" \
+    "$ACCOUNTING_DIR/done" "$ACCOUNTING_DIR/quarantine"
+  if [ ! -f "$ACCOUNTING_DIR/installation-id" ]; then
+    local tmp
+    tmp="$(mktemp "$ACCOUNTING_DIR/.installation-id.XXXXXX")"
+    openssl rand -hex 16 > "$tmp"
+    chown nobody:nogroup "$tmp"
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$ACCOUNTING_DIR/installation-id"
+  fi
+  chown nobody:nogroup "$ACCOUNTING_DIR/installation-id"
+  chmod 0600 "$ACCOUNTING_DIR/installation-id"
+  install -m 0755 "$IRANGATE_NODE_SCRIPT_DIR/accounting-hook.py" "$ACCOUNTING_HOOK"
+}
+
+setup_tls_certificate() {
+  [ "$NODE_TLS_MODE" = required ] || return 0
+  install -d -o root -g root -m 0700 "$TLS_DIR"
+  if [ ! -f "$TLS_DIR/server.crt" ] || [ ! -f "$TLS_DIR/server.key" ]; then
+    local san="DNS:localhost,IP:127.0.0.1"
+    if [[ "$PUBLIC_IP" =~ ^[0-9.]+$ ]]; then
+      san="$san,IP:$PUBLIC_IP"
+    fi
+    if [[ "$NODE_PUBLIC_HOST" =~ ^[0-9.]+$ ]]; then
+      san="$san,IP:$NODE_PUBLIC_HOST"
+    elif [[ "$NODE_PUBLIC_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then
+      san="$san,DNS:$NODE_PUBLIC_HOST"
+    fi
+    openssl req -x509 -newkey rsa:3072 -sha256 -days 825 -nodes \
+      -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.crt" \
+      -subj "/CN=SURENA Node" -addext "subjectAltName=$san" >/dev/null 2>&1
+  fi
+  chmod 0600 "$TLS_DIR/server.key"
+  chmod 0644 "$TLS_DIR/server.crt"
+  NODE_TLS_FINGERPRINT="$(openssl x509 -in "$TLS_DIR/server.crt" -noout -fingerprint -sha256 | cut -d= -f2)"
 }
 
 setup_openvpn() {
@@ -131,14 +261,15 @@ group nogroup
 persist-key
 persist-tun
 
-status-version 2
+status-version 3
 status /etc/openvpn/openvpn-status.log 10
 log-append /var/log/openvpn.log
 verb 3
 explicit-exit-notify 1
 
 script-security 2
-client-connect /etc/openvpn/irangate-client-connect.sh
+client-connect "$ACCOUNTING_HOOK connect"
+client-disconnect "$ACCOUNTING_HOOK disconnect"
 management 127.0.0.1 7505
 EOF
 }
@@ -1374,7 +1505,7 @@ NODE_RESTORE_HELPER_EOF
 write_agent() {
   cat > "$AGENT_DIR/agent.py" <<'AGENT_PY_EOF'
 #!/usr/bin/env python3
-import hashlib, hmac, json, os, re, subprocess, time, sys
+import hashlib, hmac, ipaddress, json, os, re, socket, ssl, stat, subprocess, time, sys
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -1386,7 +1517,154 @@ NODE_OVPN_PROTO = os.environ.get("NODE_OVPN_PROTO", "udp")
 NODE_LOCATION = os.environ.get("NODE_LOCATION", "NODE")
 NODE_NAME = os.environ.get("NODE_NAME", "SURENA Node")
 NODE_AGENT_PORT = int(os.environ.get("NODE_AGENT_PORT", "8091"))
-CLIENT_DIR = Path("/opt/irangate-node-agent/clients")
+CLIENT_DIR = Path(os.environ.get("NODE_CLIENT_DIR", "/opt/irangate-node-agent/clients"))
+
+# ===== SURENA_NODE_SECURITY_V1 =====
+# Fail closed: a missing/short token, invalid allowlist/bind/TLS setting, or a
+# non-allowlisted Master must never fall back to an open HTTP API.  Loopback is
+# always allowed for a local SSH/private tunnel; every other source must be in
+# NODE_MASTER_ALLOWLIST (comma-separated IPs/CIDRs).  An empty allowlist is
+# therefore loopback-only, not public.
+MASTER_ALLOWLIST_RAW = (os.environ.get("NODE_MASTER_ALLOWLIST") or os.environ.get("NODE_ALLOWED_MASTER_IPS") or "").strip()
+BIND_HOST = (os.environ.get("NODE_AGENT_BIND_HOST") or os.environ.get("NODE_BIND_HOST") or "0.0.0.0").strip()
+TLS_MODE_RAW = (os.environ.get("NODE_TLS_MODE") or ("required" if os.environ.get("NODE_TLS_ENABLED", "").strip().lower() in ("1", "true", "yes", "on") else "off")).strip().lower()
+TLS_CERT_FILE = os.environ.get("NODE_TLS_CERT_FILE", "").strip()
+TLS_KEY_FILE = os.environ.get("NODE_TLS_KEY_FILE", "").strip()
+TLS_CLIENT_CA_FILE = os.environ.get("NODE_TLS_CLIENT_CA_FILE", "").strip()
+ACCOUNTING_ROOT = Path(os.environ.get("NODE_ACCOUNTING_SPOOL", "/var/lib/surena-node-accounting"))
+
+def parse_master_allowlist(value):
+    networks = []
+    for item in str(value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError as exc:
+            raise ValueError("invalid NODE_MASTER_ALLOWLIST entry") from exc
+    return tuple(networks)
+
+MASTER_ALLOWLIST = parse_master_allowlist(MASTER_ALLOWLIST_RAW)
+
+def valid_node_token(token):
+    return (isinstance(token, str) and len(token.encode("utf-8")) >= 32
+            and len(token) <= 512
+            and re.fullmatch(r"[A-Za-z0-9._~:+/=-]+", token) is not None)
+
+def tls_enabled():
+    if TLS_MODE_RAW in ("required", "1", "true", "yes", "on"):
+        return True
+    if TLS_MODE_RAW in ("off", "0", "false", "no", ""):
+        return False
+    raise ValueError("invalid NODE_TLS_MODE")
+
+def validate_runtime_config():
+    if not valid_node_token(globals().get("TOKEN", "")):
+        raise RuntimeError("NODE_TOKEN must be at least 32 bytes; refusing to start")
+    try:
+        ipaddress.ip_address(BIND_HOST)
+    except ValueError as exc:
+        raise RuntimeError("node API bind host must be an IP literal") from exc
+    if tls_enabled():
+        if not TLS_CERT_FILE or not TLS_KEY_FILE:
+            raise RuntimeError("NODE_TLS_MODE=required needs NODE_TLS_CERT_FILE and NODE_TLS_KEY_FILE")
+        for path in (TLS_CERT_FILE, TLS_KEY_FILE, TLS_CLIENT_CA_FILE):
+            if path and not Path(path).is_file():
+                raise RuntimeError("configured TLS file is missing")
+        key_mode = stat.S_IMODE(Path(TLS_KEY_FILE).stat().st_mode)
+        if key_mode & 0o027:
+            raise RuntimeError("TLS private key permissions are too open")
+    elif TLS_CERT_FILE or TLS_KEY_FILE or TLS_CLIENT_CA_FILE:
+        raise RuntimeError("TLS files are configured but NODE_TLS_MODE is off")
+    return True
+
+def bearer_auth_ok(handler):
+    token = globals().get("TOKEN", "")
+    if not valid_node_token(token):
+        return False
+    parts = handler.headers.get("Authorization", "").strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1] or any(c.isspace() for c in parts[1]):
+        return False
+    presented = hashlib.sha256(parts[1].encode("utf-8")).digest()
+    expected = hashlib.sha256(token.encode("utf-8")).digest()
+    return hmac.compare_digest(presented, expected)
+
+def client_ip_allowed(handler):
+    try:
+        address = ipaddress.ip_address(handler.client_address[0])
+    except (ValueError, IndexError, TypeError):
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_loopback:
+        return True
+    return any(address.version == network.version and address in network for network in MASTER_ALLOWLIST)
+
+def require_master(handler):
+    if not client_ip_allowed(handler):
+        send_json(handler, 403, {"success": False, "message": "Master source not allowlisted"})
+        return False
+    if not bearer_auth_ok(handler):
+        send_json(handler, 401, {"success": False, "message": "Unauthorized"})
+        return False
+    return True
+
+def accounting_installation_id():
+    try:
+        value = (ACCOUNTING_ROOT / "installation-id").read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return ""
+    return value if re.fullmatch(r"[0-9a-f]{32}", value) else ""
+
+def accounting_enabled():
+    if not accounting_installation_id():
+        return False
+    try:
+        conf = Path(os.environ.get("NODE_SERVER_CONF", "/etc/openvpn/server/server.conf")).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return ("irangate-node-accounting-hook.py connect" in conf
+            and "irangate-node-accounting-hook.py disconnect" in conf)
+
+def security_status():
+    return {
+        "security_version": 1,
+        "master_allowlist_configured": bool(MASTER_ALLOWLIST),
+        "loopback_only": not bool(MASTER_ALLOWLIST),
+        "tls_enabled": tls_enabled(),
+        "mtls_enabled": bool(TLS_CLIENT_CA_FILE),
+        "bind_host": BIND_HOST,
+        "accounting_spool_ready": bool(accounting_installation_id()),
+        "accounting_enabled": accounting_enabled(),
+        "accounting_version": 1 if accounting_enabled() else 0,
+        "installation_id": accounting_installation_id(),
+    }
+
+class _NodeThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        return
+
+class _ThreadingHTTPServerV6(_NodeThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+def make_http_server(handler, port):
+    validate_runtime_config()
+    if not 0 <= int(port) <= 65535:
+        raise RuntimeError("invalid node API port")
+    server_class = _ThreadingHTTPServerV6 if ":" in BIND_HOST else _NodeThreadingHTTPServer
+    server = server_class((BIND_HOST, int(port)), handler)
+    if tls_enabled():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(TLS_CERT_FILE, TLS_KEY_FILE)
+        if TLS_CLIENT_CA_FILE:
+            context.load_verify_locations(cafile=TLS_CLIENT_CA_FILE)
+            context.verify_mode = ssl.CERT_REQUIRED
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    return server
+# ===== /SURENA_NODE_SECURITY_V1 =====
+
 
 def safe_name(name):
     value=str(name or "")
@@ -1410,6 +1688,8 @@ def send_json(h, code, payload):
     h.send_response(code)
     h.send_header("Content-Type", "application/json; charset=utf-8")
     h.send_header("Content-Length", str(len(body)))
+    h.send_header("Cache-Control", "no-store")
+    h.send_header("X-Content-Type-Options", "nosniff")
     h.end_headers()
     h.wfile.write(body)
 
@@ -1438,7 +1718,7 @@ def irangate_backup_hmac(message):
 
 
 def irangate_backup_request_ok(handler, method, path):
-    if not TOKEN or len(TOKEN) < 16:
+    if not valid_node_token(TOKEN):
         return False
 
     raw_timestamp = handler.headers.get("X-IranGate-Timestamp", "").strip()
@@ -1490,6 +1770,8 @@ def irangate_send_binary_file(handler, path, filename):
 
 
 def irangate_handle_backup_export(handler):
+    if not client_ip_allowed(handler):
+        return send_json(handler, 403, {"success": False, "message": "Master source not allowlisted"})
     if not irangate_backup_request_ok(handler, "GET", BACKUP_EXPORT_PATH):
         return send_json(
             handler,
@@ -1558,7 +1840,7 @@ BACKUP_RESTORE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def irangate_backup_restore_request_ok(handler, digest):
-    if not TOKEN or len(TOKEN) < 16:
+    if not valid_node_token(TOKEN):
         return False
 
     raw_timestamp = handler.headers.get("X-IranGate-Timestamp", "").strip()
@@ -1579,6 +1861,8 @@ def irangate_backup_restore_request_ok(handler, digest):
 
 
 def irangate_handle_backup_restore(handler):
+    if not client_ip_allowed(handler):
+        return send_json(handler, 403, {"success": False, "message": "Master source not allowlisted"})
     expected_digest = handler.headers.get(
         "X-IranGate-Content-SHA256",
         "",
@@ -1699,56 +1983,69 @@ def irangate_send_json(handler, code, payload):
     handler.wfile.write(body)
 
 def irangate_auth_ok(handler):
-    import os
-    token = os.environ.get("NODE_TOKEN", "").strip()
-    if not token:
-        return True
-    auth = handler.headers.get("Authorization", "").strip()
-    return auth == ("Bearer " + token)
+    return bearer_auth_ok(handler)
+
+def _accounting_start_for(name, epoch, vip, remote):
+    """Return the durable session UUID for one status row, or '' if unknown.
+
+    Never guess: the alias index and immutable token record must agree on
+    identity, endpoint route, installation and open state.
+    """
+    install_id = accounting_installation_id()
+    if not install_id or not epoch:
+        return ""
+    identity = ["/etc/openvpn/openvpn-status.log", name, epoch, vip]
+    alias = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    try:
+        index = json.loads((ACCOUNTING_ROOT / "starts" / (alias + ".json")).read_text(encoding="utf-8"))
+        token = index.get("token", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", str(token)):
+            return ""
+        record = json.loads((ACCOUNTING_ROOT / "starts" / ("token-" + token + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if (index.get("identity") != identity or record.get("identity") != identity
+            or index.get("alias") != alias or record.get("alias") != alias
+            or index.get("installation_id") != install_id
+            or record.get("installation_id") != install_id
+            or record.get("token") != token or record.get("session_uuid") != token
+            or record.get("endpoint") != remote
+            or record.get("routes", {}).get(remote) != token
+            or record.get("closed")
+            or (ACCOUNTING_ROOT / "finals" / (token + ".json")).exists()
+            or (ACCOUNTING_ROOT / "done" / token).exists()):
+        return ""
+    return token
 
 def irangate_parse_status_file():
-    import os, time
     path = os.environ.get("OPENVPN_STATUS_LOG_PATH", "/etc/openvpn/openvpn-status.log")
+    info = os.stat(path)
+    age = time.time() - info.st_mtime
+    if age < -30 or age > 30:
+        raise ValueError("OpenVPN status file is stale")
     clients = []
-
-    if not os.path.exists(path):
-        return clients
-
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
             if not line.startswith("CLIENT_LIST,"):
                 continue
-
             parts = line.split(",")
             if len(parts) < 8:
                 continue
-
             def to_int(x):
                 try:
                     return int(x)
                 except Exception:
                     return 0
-
             common_name = parts[1]
             real_address = parts[2]
             virtual_address = parts[3]
-            # OpenVPN status v3 columns:
-            # 0 CLIENT_LIST
-            # 1 Common Name
-            # 2 Real Address
-            # 3 Virtual Address
-            # 4 Virtual IPv6 Address
-            # 5 Bytes Received
-            # 6 Bytes Sent
-            # 7 Connected Since
-            # 8 Connected Since time_t
-            # 9 Username
-            # 10 Client ID
-            # 11 Peer ID
             bytes_received = to_int(parts[5]) if len(parts) > 5 else 0
             bytes_sent = to_int(parts[6]) if len(parts) > 6 else 0
-
+            epoch = to_int(parts[8]) if len(parts) > 8 else 0
+            if not safe_name(common_name) or min(bytes_received, bytes_sent) < 0:
+                continue
+            session_uuid = _accounting_start_for(common_name, epoch, virtual_address, real_address)
             clients.append({
                 "common_name": common_name,
                 "client_name": common_name,
@@ -1759,31 +2056,40 @@ def irangate_parse_status_file():
                 "bytes_sent": bytes_sent,
                 "total_bytes": bytes_received + bytes_sent,
                 "connected_since": parts[7] if len(parts) > 7 else "",
-                "connected_since_time_t": to_int(parts[8]) if len(parts) > 8 else 0,
+                "connected_since_time_t": epoch,
                 "username": parts[9] if len(parts) > 9 else "",
+                "session_uuid": session_uuid,
+                "event_id": session_uuid,
+                "accounting_identity": "session_uuid" if session_uuid else "legacy",
+                "installation_id": accounting_installation_id(),
                 "last_updated": int(time.time()),
                 "status": "connected",
+                "connected": True,
             })
-
     return clients
 
 def irangate_handle_usage(handler):
-    import os, time
-
-    if not irangate_auth_ok(handler):
-        return irangate_send_json(handler, 401, {
+    if not require_master(handler):
+        return
+    try:
+        clients = irangate_parse_status_file()
+    except (OSError, ValueError):
+        return irangate_send_json(handler, 503, {
             "success": False,
-            "message": "Unauthorized",
+            "message": "OpenVPN usage inventory unavailable or stale",
+            "complete": False,
         })
-
-    clients = irangate_parse_status_file()
-
+    status = security_status()
     return irangate_send_json(handler, 200, {
         "success": True,
         "message": "OpenVPN usage retrieved",
         "node": os.environ.get("NODE_NAME", ""),
         "location": os.environ.get("NODE_LOCATION", ""),
         "timestamp": int(time.time()),
+        "sampled_at": int(time.time()),
+        "complete": True,
+        "accounting_version": status["accounting_version"],
+        "installation_id": status["installation_id"],
         "clients": clients,
         "data": clients,
     })
@@ -1793,8 +2099,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def handle_error(self, request, client_address):
+        # A failed TLS pin/handshake or a Master disconnect is not a server
+        # fault and must not flood the journal with tracebacks.
+        return
+
     def auth_ok(self):
-        return (not TOKEN) or self.headers.get("Authorization", "") == f"Bearer {TOKEN}"
+        return bearer_auth_ok(self)
 
     def read_json(self):
         n = int(self.headers.get("Content-Length", "0") or 0)
@@ -1813,8 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] in ("/usage", "/clients", "/openvpn/status"):
             return irangate_handle_usage(self)
 
-        if not self.auth_ok():
-            return send_json(self, 401, {"success": False, "message": "Unauthorized"})
+        if not require_master(self):
+            return
 
         path = urlparse(self.path).path
 
@@ -1827,7 +2138,8 @@ class Handler(BaseHTTPRequestHandler):
                 "ovpn_port": NODE_OVPN_PORT,
                 "ovpn_proto": NODE_OVPN_PROTO,
                 "agent_port": NODE_AGENT_PORT,
-                "status": "ok"
+                "status": "ok",
+                **security_status(),
             })
 
         if path == "/capabilities":
@@ -1836,6 +2148,8 @@ class Handler(BaseHTTPRequestHandler):
                 "client_rework": True,
                 "client_rework_version": 3,
                 "pki_compatibility_version": 1,
+                "control_mutations_post_only": True,
+                **security_status(),
             })
 
         m = re.match(r"^/clients/([^/]+)/download$", path)
@@ -1858,8 +2172,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == BACKUP_RESTORE_PATH:
             return irangate_handle_backup_restore(self)
 
-        if not self.auth_ok():
-            return send_json(self, 401, {"success": False, "message": "Unauthorized"})
+        if not require_master(self):
+            return
 
         if path in ("/clients", "/clients/rework"):
             try:
@@ -1914,7 +2228,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     CLIENT_DIR.mkdir(parents=True, exist_ok=True)
-    ThreadingHTTPServer(("0.0.0.0", NODE_AGENT_PORT), Handler).serve_forever()
+    make_http_server(Handler, NODE_AGENT_PORT).serve_forever()
 AGENT_PY_EOF
 
   chmod +x "$AGENT_DIR/agent.py"
@@ -1923,7 +2237,7 @@ AGENT_PY_EOF
 write_control_server() {
   cat > "$AGENT_DIR/node_control_server.py" <<'CONTROL_PY_EOF'
 #!/usr/bin/env python3
-import os, json, re, subprocess, ipaddress, csv, socket, time, threading
+import os, json, re, subprocess, ipaddress, csv, socket, ssl, time, threading
 import hashlib, heapq, stat, fcntl, tempfile, hmac
 from datetime import datetime
 from pathlib import Path
@@ -1932,27 +2246,161 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = os.environ.get("NODE_TOKEN", "").strip()
 PORT = int(os.environ.get("NODE_CONTROL_PORT", "5024"))
-BLOCK_DIR = Path("/etc/openvpn/blocked-clients")
-BLOCK_DIR.mkdir(parents=True, exist_ok=True)
-QUOTA_CERT_DIR = Path("/etc/openvpn/easy-rsa/pki/issued")
-QUOTA_PROFILE_DIR = Path("/opt/irangate-node-agent/clients")
-BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+BLOCK_DIR = Path(os.environ.get("NODE_BLOCK_DIR", "/etc/openvpn/blocked-clients"))
+QUOTA_CERT_DIR = Path(os.environ.get("NODE_QUOTA_CERT_DIR", "/etc/openvpn/easy-rsa/pki/issued"))
+QUOTA_PROFILE_DIR = Path(os.environ.get("NODE_CLIENT_DIR", "/opt/irangate-node-agent/clients"))
+BOOT_ID = Path(os.environ.get("NODE_BOOT_ID_PATH", "/proc/sys/kernel/random/boot_id"))
+DENY_DIR = Path(os.environ.get("NODE_DENY_DIR", "/etc/openvpn/node-denied-clients"))
 
-DENY_DIR = Path("/etc/openvpn/node-denied-clients")
-DENY_DIR.mkdir(parents=True, exist_ok=True)
+# ===== SURENA_NODE_SECURITY_V1 =====
+# Fail closed: a missing/short token, invalid allowlist/bind/TLS setting, or a
+# non-allowlisted Master must never fall back to an open HTTP API.  Loopback is
+# always allowed for a local SSH/private tunnel; every other source must be in
+# NODE_MASTER_ALLOWLIST (comma-separated IPs/CIDRs).  An empty allowlist is
+# therefore loopback-only, not public.
+MASTER_ALLOWLIST_RAW = (os.environ.get("NODE_MASTER_ALLOWLIST") or os.environ.get("NODE_ALLOWED_MASTER_IPS") or "").strip()
+BIND_HOST = (os.environ.get("NODE_CONTROL_BIND_HOST") or os.environ.get("NODE_BIND_HOST") or "0.0.0.0").strip()
+TLS_MODE_RAW = (os.environ.get("NODE_TLS_MODE") or ("required" if os.environ.get("NODE_TLS_ENABLED", "").strip().lower() in ("1", "true", "yes", "on") else "off")).strip().lower()
+TLS_CERT_FILE = os.environ.get("NODE_TLS_CERT_FILE", "").strip()
+TLS_KEY_FILE = os.environ.get("NODE_TLS_KEY_FILE", "").strip()
+TLS_CLIENT_CA_FILE = os.environ.get("NODE_TLS_CLIENT_CA_FILE", "").strip()
+ACCOUNTING_ROOT = Path(os.environ.get("NODE_ACCOUNTING_SPOOL", "/var/lib/surena-node-accounting"))
 
-def send_json(h, code, obj):
+def parse_master_allowlist(value):
+    networks = []
+    for item in str(value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError as exc:
+            raise ValueError("invalid NODE_MASTER_ALLOWLIST entry") from exc
+    return tuple(networks)
+
+MASTER_ALLOWLIST = parse_master_allowlist(MASTER_ALLOWLIST_RAW)
+
+def valid_node_token(token):
+    return (isinstance(token, str) and len(token.encode("utf-8")) >= 32
+            and len(token) <= 512
+            and re.fullmatch(r"[A-Za-z0-9._~:+/=-]+", token) is not None)
+
+def tls_enabled():
+    if TLS_MODE_RAW in ("required", "1", "true", "yes", "on"):
+        return True
+    if TLS_MODE_RAW in ("off", "0", "false", "no", ""):
+        return False
+    raise ValueError("invalid NODE_TLS_MODE")
+
+def validate_runtime_config():
+    if not valid_node_token(globals().get("TOKEN", "")):
+        raise RuntimeError("NODE_TOKEN must be at least 32 bytes; refusing to start")
+    try:
+        ipaddress.ip_address(BIND_HOST)
+    except ValueError as exc:
+        raise RuntimeError("node API bind host must be an IP literal") from exc
+    if tls_enabled():
+        if not TLS_CERT_FILE or not TLS_KEY_FILE:
+            raise RuntimeError("NODE_TLS_MODE=required needs NODE_TLS_CERT_FILE and NODE_TLS_KEY_FILE")
+        for path in (TLS_CERT_FILE, TLS_KEY_FILE, TLS_CLIENT_CA_FILE):
+            if path and not Path(path).is_file():
+                raise RuntimeError("configured TLS file is missing")
+        key_mode = stat.S_IMODE(Path(TLS_KEY_FILE).stat().st_mode)
+        if key_mode & 0o027:
+            raise RuntimeError("TLS private key permissions are too open")
+    elif TLS_CERT_FILE or TLS_KEY_FILE or TLS_CLIENT_CA_FILE:
+        raise RuntimeError("TLS files are configured but NODE_TLS_MODE is off")
+    return True
+
+def bearer_auth_ok(handler):
+    token = globals().get("TOKEN", "")
+    if not valid_node_token(token):
+        return False
+    parts = handler.headers.get("Authorization", "").strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1] or any(c.isspace() for c in parts[1]):
+        return False
+    presented = hashlib.sha256(parts[1].encode("utf-8")).digest()
+    expected = hashlib.sha256(token.encode("utf-8")).digest()
+    return hmac.compare_digest(presented, expected)
+
+def client_ip_allowed(handler):
+    try:
+        address = ipaddress.ip_address(handler.client_address[0])
+    except (ValueError, IndexError, TypeError):
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_loopback:
+        return True
+    return any(address.version == network.version and address in network for network in MASTER_ALLOWLIST)
+
+def require_master(handler):
+    if not client_ip_allowed(handler):
+        send_json(handler, 403, {"success": False, "message": "Master source not allowlisted"})
+        return False
+    if not bearer_auth_ok(handler):
+        send_json(handler, 401, {"success": False, "message": "Unauthorized"})
+        return False
+    return True
+
+def accounting_installation_id():
+    try:
+        value = (ACCOUNTING_ROOT / "installation-id").read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return ""
+    return value if re.fullmatch(r"[0-9a-f]{32}", value) else ""
+
+def security_status():
+    return {
+        "security_version": 1,
+        "master_allowlist_configured": bool(MASTER_ALLOWLIST),
+        "loopback_only": not bool(MASTER_ALLOWLIST),
+        "tls_enabled": tls_enabled(),
+        "mtls_enabled": bool(TLS_CLIENT_CA_FILE),
+        "bind_host": BIND_HOST,
+        "accounting_version": 1 if accounting_installation_id() else 0,
+        "installation_id": accounting_installation_id(),
+    }
+
+class _NodeThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        return
+
+class _ThreadingHTTPServerV6(_NodeThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+def make_http_server(handler, port):
+    validate_runtime_config()
+    if not 0 <= int(port) <= 65535:
+        raise RuntimeError("invalid node API port")
+    server_class = _ThreadingHTTPServerV6 if ":" in BIND_HOST else _NodeThreadingHTTPServer
+    server = server_class((BIND_HOST, int(port)), handler)
+    if tls_enabled():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(TLS_CERT_FILE, TLS_KEY_FILE)
+        if TLS_CLIENT_CA_FILE:
+            context.load_verify_locations(cafile=TLS_CLIENT_CA_FILE)
+            context.verify_mode = ssl.CERT_REQUIRED
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    return server
+# ===== /SURENA_NODE_SECURITY_V1 =====
+
+
+def send_json(h, code, obj, headers=None):
     b = json.dumps(obj, ensure_ascii=False).encode()
     h.send_response(code)
     h.send_header("Content-Type", "application/json; charset=utf-8")
     h.send_header("Content-Length", str(len(b)))
+    h.send_header("Cache-Control", "no-store")
+    h.send_header("X-Content-Type-Options", "nosniff")
+    for key, value in (headers or {}).items():
+        h.send_header(key, value)
     h.end_headers()
     h.wfile.write(b)
 
 def auth_ok(h):
-    if not TOKEN:
-        return True
-    return h.headers.get("Authorization", "").strip() == "Bearer " + TOKEN
+    return bearer_auth_ok(h)
 
 def clean_name(name):
     name = (name or "").strip()
@@ -2457,169 +2905,263 @@ def main_lab_ack_batch(root,events):
             refused.append(event["event_id"])
     return {"success":True,"version":1,"accepted":accepted,"refused":refused}
 
+
+# ===== SURENA_NODE_PRODUCTION_FINAL_ACCOUNTING_V1 =====
+# Production spool is separate from the lab capture journal.  No QA account,
+# capture marker or lab acknowledgement is involved.  Finals remain on disk
+# until the Master proves (by sending the exact event back after its DB
+# commit) that they can be acknowledged; ack receipts make replay idempotent.
+def production_installation_id(root):
+    value = (Path(root) / "installation-id").read_text(encoding="utf-8").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ValueError("invalid node installation identity")
+    return value
+
+def verified_production_final(root, token):
+    root = Path(root)
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("invalid session UUID")
+    install_id = production_installation_id(root)
+    row = capture_json(root / "finals" / (token + ".json"))
+    start = capture_json(root / "starts" / ("token-" + token + ".json"))
+    name = row.get("client_name")
+    epoch = row.get("connected_since_time_t")
+    disconnected = row.get("disconnected_at_time_t")
+    vip = str(ipaddress.IPv4Address(row.get("virtual_ip", "")))
+    remote = row.get("real_address", "")
+    host, sep, port = str(remote).rpartition(":")
+    if not sep or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("invalid final endpoint")
+    address = str(ipaddress.ip_address(host.strip("[]")))
+    endpoint = ("[" + address + "]" if ":" in address else address) + ":" + str(int(port))
+    identity = ["/etc/openvpn/openvpn-status.log", name, epoch, vip]
+    alias = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    if (not isinstance(name, str) or clean_name(name) != name
+            or type(epoch) is not int or not 946684800 <= epoch <= time.time() + 60
+            or type(disconnected) is not int or disconnected < epoch - 60
+            or disconnected > time.time() + 300
+            or row.get("schema_version") != 1
+            or row.get("counter_kind") != "node_openvpn_session"
+            or row.get("event_id") != token or row.get("session_uuid") != token
+            or row.get("final_accounting_id") != token
+            or row.get("installation_id") != install_id
+            or row.get("status_file") != identity[0]
+            or row.get("connected") is not False or row.get("final") is not True
+            or row.get("virtual_ip") != vip or remote != endpoint
+            or start.get("schema_version") != 1
+            or start.get("installation_id") != install_id
+            or start.get("token") != token or start.get("session_uuid") != token
+            or start.get("identity") != identity or start.get("alias") != alias
+            or start.get("endpoint") != endpoint or start.get("closed") is not True):
+        raise ValueError("unverified production final event")
+    rx, tx = row.get("bytes_received"), row.get("bytes_sent")
+    if (type(rx) is not int or type(tx) is not int or min(rx, tx) < 0
+            or rx + tx > 2**63 - 1 or row.get("total_bytes") != rx + tx
+            or row.get("current_received") != rx or row.get("current_sent") != tx
+            or row.get("current_total") != rx + tx):
+        raise ValueError("invalid production final counters")
+    return {
+        "event_id": token,
+        "session_uuid": token,
+        "installation_id": install_id,
+        "client_name": name,
+        "connected_since_time_t": epoch,
+        "disconnected_at_time_t": disconnected,
+        "real_address": endpoint,
+        "virtual_ip": vip,
+        "bytes_received": rx,
+        "bytes_sent": tx,
+        "total_bytes": rx + tx,
+        "final": True,
+    }
+
+def spool_counts(root):
+    root = Path(root)
+    counts = {}
+    for key, directory, pattern in (
+        ("pending_finals", root / "finals", r"[0-9a-f]{32}\.json"),
+        ("quarantined_disconnects", root / "quarantine", r"unmatched-[0-9a-f]{32}\.event"),
+    ):
+        count = 0
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if re.fullmatch(pattern, entry.name):
+                        count += 1
+                        if count >= 10000:
+                            break
+        except OSError:
+            count = 0
+        counts[key] = count
+    return counts
+
+def production_final_page(root, after="", limit=FINAL_CAPTURE_LIMIT):
+    root = Path(root)
+    install_id = production_installation_id(root)
+    if after and not re.fullmatch(r"[0-9a-f]{32}", after):
+        raise ValueError("invalid cursor")
+    if type(limit) is not int or not 1 <= limit <= FINAL_CAPTURE_LIMIT:
+        raise ValueError("invalid limit")
+    with os.scandir(root / "finals") as entries:
+        tokens = heapq.nsmallest(limit + 1, (e.name[:-5] for e in entries
+            if re.fullmatch(r"[0-9a-f]{32}\.json", e.name) and e.name[:-5] > after))
+    rows = [verified_production_final(root, token) for token in tokens[:limit]]
+    return {
+        "success": True,
+        "version": 2,
+        "production": True,
+        "complete": True,
+        "installation_id": install_id,
+        "events": rows,
+        "next_after": tokens[limit - 1] if len(tokens) > limit else None,
+        **spool_counts(root),
+    }
+
+def production_ack(root, event):
+    root = Path(root)
+    if not isinstance(event, dict):
+        raise ValueError("invalid acknowledgement event")
+    token = event.get("event_id") or event.get("session_uuid")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("invalid acknowledgement UUID")
+    fd = os.open(root / "starts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        marker = root / "done" / token
+        final = root / "finals" / (token + ".json")
+        already = marker.exists()
+        if already:
+            receipt = capture_json(marker)
+            if receipt.get("kind") != "production-ack-v1" or receipt.get("event") != event:
+                raise ValueError("acknowledgement conflict")
+        else:
+            verified = verified_production_final(root, token)
+            if verified != event:
+                raise ValueError("acknowledgement does not match final")
+            receipt = {
+                "kind": "production-ack-v1",
+                "event": verified,
+                "raw_final": capture_json(final),
+                "start": capture_json(root / "starts" / ("token-" + token + ".json")),
+                "acknowledged_at_time_t": int(time.time()),
+            }
+            if len(json.dumps(receipt).encode()) > 16384:
+                raise ValueError("receipt exceeds evidence limit")
+            tmpfd, tmp = tempfile.mkstemp(prefix=".production-ack-", dir=marker.parent)
+            try:
+                os.fchmod(tmpfd, 0o600)
+                with os.fdopen(tmpfd, "w", encoding="utf-8") as out:
+                    json.dump(receipt, out, separators=(",", ":"), sort_keys=True)
+                    out.flush(); os.fsync(out.fileno())
+                os.link(tmp, marker)
+                fsync_dir(marker.parent)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        fsync_dir(marker.parent)
+        if final.exists():
+            if verified_production_final(root, token) != event:
+                raise ValueError("final changed before cleanup")
+            final.unlink()
+            fsync_dir(final.parent)
+        return {"success": True, "event_id": token, "already_acknowledged": already,
+                "production": True, "evidence_retained": True}
+    finally:
+        os.close(fd)
+
+def production_ack_batch(root, events):
+    if not isinstance(events, list) or not 1 <= len(events) <= 128:
+        raise ValueError("invalid ack batch size")
+    if not all(isinstance(e, dict) and isinstance(e.get("event_id"), str) for e in events):
+        raise ValueError("invalid ack batch")
+    if len({e["event_id"] for e in events}) != len(events):
+        raise ValueError("duplicate ack UUID")
+    accepted, refused = [], []
+    for event in events:
+        try:
+            accepted.append(production_ack(root, event))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            refused.append(event["event_id"])
+    return {"success": True, "version": 2, "production": True,
+            "accepted": accepted, "refused": refused}
+
+def durable_marker(directory, name, content):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / name
+    fd, tmp = tempfile.mkstemp(prefix=".marker-", dir=directory)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(content)
+            out.flush(); os.fsync(out.fileno())
+        os.replace(tmp, marker)
+        fsync_dir(directory)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def remove_marker(directory, name):
+    directory = Path(directory)
+    try:
+        (directory / name).unlink()
+    except FileNotFoundError:
+        return
+    fsync_dir(directory)
+# ===== /SURENA_NODE_PRODUCTION_FINAL_ACCOUNTING_V1 =====
+
 class H(BaseHTTPRequestHandler):
+    MUTATION_PATHS = {
+        "/kick-session", "/deny-node-client", "/allow-node-client",
+        "/block-client", "/block-client-if-present", "/unblock-client",
+    }
+
     def log_message(self, *args):
         return
 
-    def do_POST(self):
-        if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
-            return send_json(self,401,{"success":False,"message":"Unauthorized"})
-        path=urlparse(self.path).path
-        if path not in ("/accounting/lab-ack","/accounting/main-lab-ack-batch"):
-            return send_json(self,404,{"success":False,"message":"Not found"})
+    def handle_error(self, request, client_address):
+        return
+
+    def read_json_body(self, limit=65536):
+        self.connection.settimeout(5)
+        raw_length = self.headers.get("Content-Length", "0")
         try:
-            self.connection.settimeout(5)
-            n=int(self.headers.get("Content-Length","0"))
-            if not 1<=n<=(65536 if path=="/accounting/main-lab-ack-batch" else 4096):
-                raise ValueError("invalid body length")
-            event=json.loads(self.rfile.read(n))
-            result=(main_lab_ack_batch(FINAL_CAPTURE_ROOT,event) if path=="/accounting/main-lab-ack-batch"
-                    else capture_ack(FINAL_CAPTURE_ROOT,event))
-            return send_json(self,200,result)
-        except (OSError,ValueError,TypeError,KeyError,AttributeError):
-            return send_json(self,409,{"success":False,"message":"Lab acknowledgement refused"})
+            length = int(raw_length)
+        except ValueError as exc:
+            raise ValueError("invalid body length") from exc
+        if length == 0:
+            return {}
+        if not 1 <= length <= limit:
+            raise ValueError("invalid body length")
+        data = json.loads(self.rfile.read(length))
+        if not isinstance(data, dict):
+            raise ValueError("JSON object required")
+        return data
 
-    def do_GET(self):
-        if not auth_ok(self):
-            return send_json(self, 401, {"success": False, "message": "Unauthorized"})
-
-        u = urlparse(self.path)
-        q = parse_qs(u.query)
-        name = clean_name((q.get("name") or [""])[0])
-
-        if u.path == "/health":
-            health = {"success": True, "status": "ok", "kick_session_api": 2}
-            if TOKEN:
-                health["block_client_api"] = 2
-                try:
-                    health.update(node_block_runtime())
-                except (OSError, RuntimeError):
-                    pass
-            return send_json(self, 200, health)
-
-        if u.path == "/accounting/lab-journal-checkpoint":
-            if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
-                return send_json(self,401,{"success":False,"message":"Unauthorized"})
-            try:
-                return send_json(self,200,capture_lab_archive(FINAL_CAPTURE_ROOT))
-            except (OSError,ValueError,TypeError,KeyError,AttributeError):
-                return send_json(self,503,{"success":False,"message":"Complete journal checkpoint unavailable"})
-
-        if u.path == "/accounting/main-lab-receipt":
-            if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN):
-                return send_json(self,401,{"success":False,"message":"Unauthorized"})
-            token=(q.get("event_id") or [""])[0]
-            try:
-                event=main_lab_receipt(FINAL_CAPTURE_ROOT,token)
-                return send_json(self,200,{"success":True,"version":1,"event":event})
-            except FileNotFoundError:
-                return send_json(self,404,{"success":False,"message":"Receipt pending"})
-            except (OSError,ValueError,TypeError,KeyError,AttributeError):
-                return send_json(self,409,{"success":False,"message":"Receipt unverified"})
-
-        if u.path == "/accounting/live-batch":
-            if not TOKEN:
-                return send_json(self,403,{"success":False,"message":"Token required"})
-            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file():
-                return send_json(self,404,{"success":False,"message":"Lab capture disabled"})
-            try:
-                return send_json(self,200,capture_live(FINAL_CAPTURE_ROOT,None))
-            except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
-                return send_json(self,503,{"success":False,"message":"Complete live evidence unavailable"})
-
-        if u.path == "/accounting/live":
-            if not TOKEN:
-                return send_json(self,403,{"success":False,"message":"Token required"})
-            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file() or not re.fullmatch(r"surenaext[0-9a-f]{12}",name):
-                return send_json(self,404,{"success":False,"message":"Lab capture client required"})
-            try:
-                return send_json(self,200,capture_live(FINAL_CAPTURE_ROOT,name))
-            except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
-                return send_json(self,503,{"success":False,"message":"Live evidence unavailable or unverified"})
-
-        if u.path == "/accounting/finals":
-            if not TOKEN:
-                return send_json(self,403,{"success":False,"message":"Token required"})
-            if not (FINAL_CAPTURE_ROOT/"capture-only").is_file():
-                return send_json(self,404,{"success":False,"message":"Capture-only export disabled"})
-            try:
-                after=(q.get("after") or [""])[0]
-                limit=int((q.get("limit") or [str(FINAL_CAPTURE_LIMIT)])[0])
-                if (after and not re.fullmatch(r"[0-9a-f]{32}",after)) or not 1<=limit<=FINAL_CAPTURE_LIMIT:
-                    raise ValueError("invalid page")
-            except ValueError:
-                return send_json(self,400,{"success":False,"message":"Invalid page"})
-            try:
-                page=capture_final_page(FINAL_CAPTURE_ROOT,after,limit)
-                return send_json(self,200,page)
-            except (OSError,ValueError,TypeError,KeyError,AttributeError):
-                return send_json(self,503,{"success":False,"message":"Final evidence unavailable or unverified"})
-
+    def handle_mutation(self, path, params):
+        name = clean_name(str(params.get("name") or ""))
         if not name:
             return send_json(self, 400, {"success": False, "message": "Invalid name"})
-
-        if u.path == "/kick-session":
-            if not TOKEN:
-                return send_json(self, 403, {"success":False,"message":"Token required"})
-            remote=(q.get("real_address") or [""])[0]
-            vip=(q.get("virtual_ip") or [""])[0]
-            ok=kill_exact_session(name,remote,vip)
-            return send_json(self,200 if ok else 409,{"success":ok,
-                "message":"Session terminated" if ok else "Session not verified",
-                "kick_session_api":2,"name":name,"real_address":remote,"virtual_ip":vip})
-
-        if u.path == "/deny-node-client":
-            (DENY_DIR / name).write_text("denied\n")
+        if path == "/kick-session":
+            remote = str(params.get("real_address") or "")
+            vip = str(params.get("virtual_ip") or "")
+            ok = kill_exact_session(name, remote, vip)
+            return send_json(self, 200 if ok else 409, {
+                "success": ok,
+                "message": "Session terminated" if ok else "Session not verified",
+                "kick_session_api": 2, "name": name,
+                "real_address": remote, "virtual_ip": vip,
+            })
+        if path == "/deny-node-client":
+            durable_marker(DENY_DIR, name, "denied\n")
             if not kill_client(name):
                 return send_json(self, 503, {"success": False, "message": "Access denied; management acknowledgement pending"})
-
-            return send_json(
-                self,
-                200,
-                {
-                    "success": True,
-                    "message": "node access denied",
-                    "name": name,
-                    "denied": True,
-                },
-            )
-
-        if u.path == "/allow-node-client":
-            try:
-                (DENY_DIR / name).unlink()
-            except FileNotFoundError:
-                pass
-
-            return send_json(
-                self,
-                200,
-                {
-                    "success": True,
-                    "message": "node access allowed",
-                    "name": name,
-                    "denied": False,
-                },
-            )
-
-        if u.path == "/node-client-access":
-            denied = (DENY_DIR / name).exists()
-
-            return send_json(
-                self,
-                200,
-                {
-                    "success": True,
-                    "name": name,
-                    "denied": denied,
-                },
-            )
-
-        if u.path in ("/block-client", "/block-client-if-present"):
+            return send_json(self, 200, {"success": True, "message": "node access denied", "name": name, "denied": True})
+        if path == "/allow-node-client":
+            remove_marker(DENY_DIR, name)
+            return send_json(self, 200, {"success": True, "message": "node access allowed", "name": name, "denied": False})
+        if path in ("/block-client", "/block-client-if-present"):
             expected_instance = None
-            if u.path == "/block-client-if-present":
-                if not TOKEN:
-                    return send_json(self, 403, {"success": False, "message": "Token required"})
-                expected_instance = (q.get("node_instance") or [""])[0]
+            if path == "/block-client-if-present":
+                expected_instance = str(params.get("node_instance") or "")
                 if not re.fullmatch(r"[a-f0-9]{64}", expected_instance):
                     return send_json(self, 400, {"success": False, "message": "Invalid node instance"})
             try:
@@ -2631,21 +3173,149 @@ class H(BaseHTTPRequestHandler):
             else:
                 result["block_client_api"] = 2
             return send_json(self, 200, result)
-
-        if u.path == "/unblock-client":
+        if path == "/unblock-client":
             if not MANAGEMENT_LOCK.acquire(timeout=1):
                 return send_json(self, 503, {"success": False, "message": "Client unblock pending"})
             try:
-                (BLOCK_DIR / name).unlink(missing_ok=True)
+                remove_marker(BLOCK_DIR, name)
             except OSError:
                 return send_json(self, 503, {"success": False, "message": "Client unblock pending"})
             finally:
                 MANAGEMENT_LOCK.release()
             return send_json(self, 200, {"success": True, "message": "unblocked", "name": name})
+        return send_json(self, 404, {"success": False, "message": "Not found"})
+
+    def do_POST(self):
+        if not require_master(self):
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path in ("/accounting/lab-ack", "/accounting/main-lab-ack-batch"):
+                limit = 65536 if path.endswith("batch") else 4096
+                # Lab endpoints historically accept a bare event/list.
+                self.connection.settimeout(5)
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= limit:
+                    raise ValueError("invalid body length")
+                event = json.loads(self.rfile.read(length))
+                result = (main_lab_ack_batch(FINAL_CAPTURE_ROOT, event)
+                          if path == "/accounting/main-lab-ack-batch"
+                          else capture_ack(FINAL_CAPTURE_ROOT, event))
+                return send_json(self, 200, result)
+            if path == "/accounting/finals/ack":
+                body = self.read_json_body(262144)
+                events = body.get("events")
+                if events is None and isinstance(body.get("event"), dict):
+                    events = [body["event"]]
+                return send_json(self, 200, production_ack_batch(ACCOUNTING_ROOT, events))
+            if path in self.MUTATION_PATHS:
+                body = self.read_json_body(8192)
+                params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+                params.update(body)
+                return self.handle_mutation(path, params)
+            return send_json(self, 404, {"success": False, "message": "Not found"})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return send_json(self, 409, {"success": False, "message": "Control request refused"})
+
+    def do_GET(self):
+        if not require_master(self):
+            return
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        name = clean_name((q.get("name") or [""])[0])
+
+        if u.path in self.MUTATION_PATHS:
+            return send_json(
+                self, 405,
+                {"success": False, "message": "Control mutations require POST"},
+                headers={"Allow": "POST"},
+            )
+
+        if u.path == "/health":
+            health = {
+                "success": True, "status": "ok", "kick_session_api": 2,
+                "block_client_api": 2, "control_mutations_post_only": True,
+                **security_status(),
+            }
+            if health["installation_id"]:
+                health.update(spool_counts(ACCOUNTING_ROOT))
+            try:
+                health.update(node_block_runtime())
+            except (OSError, RuntimeError):
+                pass
+            return send_json(self, 200, health)
+
+        if u.path == "/accounting/lab-journal-checkpoint":
+            try:
+                return send_json(self, 200, capture_lab_archive(FINAL_CAPTURE_ROOT))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return send_json(self, 503, {"success": False, "message": "Complete journal checkpoint unavailable"})
+
+        if u.path == "/accounting/main-lab-receipt":
+            token = (q.get("event_id") or [""])[0]
+            try:
+                event = main_lab_receipt(FINAL_CAPTURE_ROOT, token)
+                return send_json(self, 200, {"success": True, "version": 1, "event": event})
+            except FileNotFoundError:
+                return send_json(self, 404, {"success": False, "message": "Receipt pending"})
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return send_json(self, 409, {"success": False, "message": "Receipt unverified"})
+
+        if u.path == "/accounting/live-batch":
+            if not (FINAL_CAPTURE_ROOT / "capture-only").is_file():
+                return send_json(self, 404, {"success": False, "message": "Lab capture disabled; use Agent /usage for production live sessions"})
+            try:
+                return send_json(self, 200, capture_live(FINAL_CAPTURE_ROOT, None))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                return send_json(self, 503, {"success": False, "message": "Complete live evidence unavailable"})
+
+        if u.path == "/accounting/live":
+            if not (FINAL_CAPTURE_ROOT / "capture-only").is_file() or not re.fullmatch(r"surenaext[0-9a-f]{12}", name):
+                return send_json(self, 404, {"success": False, "message": "Lab capture client required"})
+            try:
+                return send_json(self, 200, capture_live(FINAL_CAPTURE_ROOT, name))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                return send_json(self, 503, {"success": False, "message": "Live evidence unavailable or unverified"})
+
+        if u.path == "/accounting/finals":
+            try:
+                after = (q.get("after") or [""])[0]
+                limit = int((q.get("limit") or [str(FINAL_CAPTURE_LIMIT)])[0])
+                if (after and not re.fullmatch(r"[0-9a-f]{32}", after)) or not 1 <= limit <= FINAL_CAPTURE_LIMIT:
+                    raise ValueError("invalid page")
+            except ValueError:
+                return send_json(self, 400, {"success": False, "message": "Invalid page"})
+            try:
+                if (FINAL_CAPTURE_ROOT / "capture-only").is_file():
+                    page = capture_final_page(FINAL_CAPTURE_ROOT, after, limit)
+                else:
+                    page = production_final_page(ACCOUNTING_ROOT, after, limit)
+                return send_json(self, 200, page)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return send_json(self, 503, {"success": False, "message": "Final evidence unavailable or unverified"})
+
+        if u.path == "/node-client-access":
+            if not name:
+                return send_json(self, 400, {"success": False, "message": "Invalid name"})
+            return send_json(self, 200, {
+                "success": True, "name": name,
+                "denied": (DENY_DIR / name).exists(),
+            })
 
         return send_json(self, 404, {"success": False, "message": "Not found"})
 
-ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+    def do_PUT(self):
+        return send_json(self, 405, {"success": False, "message": "Method not allowed"}, headers={"Allow": "GET, POST"})
+
+    def do_DELETE(self):
+        return send_json(self, 405, {"success": False, "message": "Method not allowed"}, headers={"Allow": "GET, POST"})
+
+if __name__ == "__main__":
+    BLOCK_DIR.mkdir(parents=True, exist_ok=True)
+    DENY_DIR.mkdir(parents=True, exist_ok=True)
+    make_http_server(H, PORT).serve_forever()
+
 CONTROL_PY_EOF
 
   chmod +x "$AGENT_DIR/node_control_server.py"
@@ -2663,6 +3333,7 @@ Type=simple
 EnvironmentFile=/etc/irangate-node-agent.env
 WorkingDirectory=/opt/irangate-node-agent
 ExecStart=/usr/bin/python3 /opt/irangate-node-agent/agent.py
+UMask=0077
 Restart=always
 RestartSec=3
 
@@ -2682,6 +3353,7 @@ EnvironmentFile=/etc/irangate-node-agent.env
 Environment=NODE_CONTROL_PORT=5024
 WorkingDirectory=/opt/irangate-node-agent
 ExecStart=/usr/bin/python3 /opt/irangate-node-agent/node_control_server.py
+UMask=0077
 Restart=always
 RestartSec=3
 
@@ -2708,11 +3380,34 @@ load_env() {
 set_var() {
   local key="$1"
   local val="$2"
-  if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
-    sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
-  else
-    echo "${key}=${val}" >> "$ENV_FILE"
-  fi
+  python3 - "$ENV_FILE" "$key" "$val" <<'PY_SET_VAR'
+import os, sys, tempfile
+from pathlib import Path
+path, key, value = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if "\n" in value or "\r" in value:
+    raise SystemExit("newline in env value")
+lines = path.read_text().splitlines() if path.exists() else []
+out, replaced = [], False
+for line in lines:
+    if line.startswith(key + "="):
+        if not replaced:
+            out.append(key + "=" + value)
+            replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    out.append(key + "=" + value)
+fd, tmp = tempfile.mkstemp(prefix=".node-env-", dir=path.parent)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write("\n".join(out) + "\n")
+        handle.flush(); os.fsync(handle.fileno())
+    os.replace(tmp, path)
+finally:
+    Path(tmp).unlink(missing_ok=True)
+PY_SET_VAR
+  chmod 0600 "$ENV_FILE"
 }
 
 restart_agent() {
@@ -2741,6 +3436,12 @@ show_status() {
   fi
 
   echo "Token: $masked_token"
+  echo "Master allowlist: ${NODE_MASTER_ALLOWLIST:-loopback only}"
+  echo "API bind host: ${NODE_BIND_HOST:-0.0.0.0}"
+  echo "API TLS mode: ${NODE_TLS_MODE:-off}"
+  if [ -r /var/lib/surena-node-accounting/installation-id ]; then
+    echo "Node installation ID: $(cat /var/lib/surena-node-accounting/installation-id)"
+  fi
   echo "OVPN remote in configs: ${NODE_PUBLIC_HOST:-}:${NODE_OVPN_PORT:-1194}/${NODE_OVPN_PROTO:-udp}"
   echo "OpenVPN listen port: ${NODE_OPENVPN_LISTEN_PORT:-1194}"
   echo
@@ -2761,11 +3462,49 @@ change_agent_port() {
 
 change_token() {
   load_env
-  read -rp "New shared token: " t
-  [ -z "$t" ] && echo "Empty token rejected" && return
+  local t generated=0
+  read -rsp "New shared token (blank generates a 64-hex token): " t
+  echo
+  if [ -z "$t" ]; then
+    t="$(openssl rand -hex 32)"
+    generated=1
+  fi
+  if ! [[ "$t" =~ ^[A-Za-z0-9._~:+/=-]{32,512}$ ]]; then
+    echo "Token rejected: at least 32 bytes, characters A-Za-z0-9._~:+/=- only"
+    return
+  fi
+  echo "Update the same token in Master before restarting the Node APIs."
+  read -rp "Type ROTATE to continue: " confirm
+  [ "$confirm" = ROTATE ] || { echo "Canceled"; return; }
   set_var NODE_TOKEN "$t"
   restart_node_apis
+  if [ "$generated" = 1 ]; then
+    echo "Generated token (store it in Master now): $t"
+  fi
   echo "Token changed and both Node APIs restarted"
+}
+
+change_master_allowlist() {
+  load_env
+  local value
+  read -rp "Master IP/CIDR allowlist, comma-separated [${NODE_MASTER_ALLOWLIST:-127.0.0.1}]: " value
+  value="${value:-${NODE_MASTER_ALLOWLIST:-127.0.0.1}}"
+  if ! python3 - "$value" <<'PY_ALLOWLIST_MENU'
+import ipaddress, sys
+items = [item.strip() for item in sys.argv[1].split(",") if item.strip()]
+if not items:
+    raise SystemExit(1)
+for item in items:
+    if ipaddress.ip_network(item, strict=False).prefixlen == 0:
+        raise SystemExit(1)
+PY_ALLOWLIST_MENU
+  then
+    echo "Allowlist rejected"
+    return
+  fi
+  set_var NODE_MASTER_ALLOWLIST "$value"
+  restart_node_apis
+  echo "Master allowlist updated; also restrict Agent/Control ports in the host firewall to these sources"
 }
 
 change_remote_host() {
@@ -2843,6 +3582,8 @@ uninstall_node() {
     fi
   done
   rm -f /etc/openvpn/irangate-client-connect.sh
+  rm -f /usr/local/sbin/irangate-node-accounting-hook.py
+  echo "Accounting spool retained at /var/lib/surena-node-accounting; remove it manually only after Master acknowledgement/export"
   rm -rf /etc/openvpn/blocked-clients
   rm -f /etc/irangate-node-agent.env
   rm -rf /opt/irangate-node-agent
@@ -2867,6 +3608,7 @@ while true; do
   echo "6) Change OpenVPN listen port on node"
   echo "7) Create test ovpn config"
   echo "8) Remove node completely"
+  echo "9) Change Master IP allowlist"
   echo "0) Exit"
   read -rp "Choice: " c
 
@@ -2879,6 +3621,7 @@ while true; do
     6) change_openvpn_listen_port ;;
     7) make_test_config ;;
     8) uninstall_node; exit 0 ;;
+    9) change_master_allowlist ;;
     0) exit 0 ;;
     *) echo "Invalid choice" ;;
   esac
@@ -2973,7 +3716,7 @@ main() {
     check_fresh_install_paths /etc/irangate/webpanel.env /etc/irangate-db.env /etc/openvpn/server.conf \
       "$AGENT_DIR/INSTALL_REVISION"
   fi
-  [ -f "$IRANGATE_NODE_SCRIPT_DIR/easyrsa-compat.py" ] || { echo "Complete node repository required" >&2; return 1; }
+  [ -f "$IRANGATE_NODE_SCRIPT_DIR/easyrsa-compat.py" ] && [ -f "$IRANGATE_NODE_SCRIPT_DIR/accounting-hook.py" ] || { echo "Complete node repository required" >&2; return 1; }
   if [ -e "$ENV_FILE" ] || [ -e "$SERVER_DIR/server.conf" ] || [ -e "$EASYRSA_DIR/pki/ca.crt" ]; then
     echo "Existing node detected; use node/upgrade-pki-safe.py, not a fresh install" >&2; return 1
   fi
@@ -2988,17 +3731,39 @@ main() {
   NODE_NAME="$(ask 'Node display name' 'Turkey')"
   NODE_LOCATION="$(ask 'Location code' 'TR')"
   NODE_AGENT_PORT="$(ask 'Agent API port' '8091')"
-
-  DEFAULT_TOKEN="$(openssl rand -hex 16 2>/dev/null || date +%s%N)"
-  NODE_TOKEN="$(ask 'Shared token between Master and Node' "$DEFAULT_TOKEN")"
-
+  validate_port "Agent API port" "$NODE_AGENT_PORT"
+  NODE_MASTER_ALLOWLIST="$(ask 'Master source IP/CIDR allowlist (comma-separated; 127.0.0.1 for loopback tunnel)' '127.0.0.1')"
+  validate_master_allowlist "$NODE_MASTER_ALLOWLIST"
+  NODE_BIND_HOST="$(ask 'Agent/Control bind IP (private/tunnel IP preferred; 0.0.0.0 relies on allowlist+firewall)' '0.0.0.0')"
+  validate_bind_host "$NODE_BIND_HOST"
+  if [[ "$NODE_MASTER_ALLOWLIST" == *:* && "$NODE_BIND_HOST" != *:* ]]; then
+    echo "IPv6 Master allowlist requires an IPv6 bind host (for example ::)" >&2
+    return 1
+  fi
+  NODE_TLS_MODE="$(ask 'API TLS mode: off or required (required only after Master CA/pinning is configured)' 'off')"
+  validate_tls_mode "$NODE_TLS_MODE"
+  DEFAULT_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  NODE_TOKEN="$(ask 'Shared secret (at least 32 bytes)' "$DEFAULT_TOKEN")"
+  validate_node_token "$NODE_TOKEN"
   NODE_OPENVPN_LISTEN_PORT="$(ask 'OpenVPN listen port on this node' '1194')"
+  validate_port "OpenVPN listen port" "$NODE_OPENVPN_LISTEN_PORT"
   NODE_PUBLIC_HOST="$(ask 'IP/Domain written inside ovpn config, use Iran tunnel IP if you have tunnel' "$PUBLIC_IP")"
   NODE_OVPN_PORT="$(ask 'Port written inside ovpn config, use Iran tunnel port if you have tunnel' "$NODE_OPENVPN_LISTEN_PORT")"
+  validate_port "Advertised OpenVPN port" "$NODE_OVPN_PORT"
   NODE_OVPN_PROTO="$(ask 'OpenVPN protocol' 'udp')"
+  [[ "$NODE_LOCATION" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { echo "Location code is invalid" >&2; return 1; }
+  [[ "$NODE_PUBLIC_HOST" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "Public host is invalid" >&2; return 1; }
+  [[ "$NODE_OVPN_PROTO" =~ ^(udp|tcp)$ ]] || { echo "OpenVPN protocol must be udp or tcp" >&2; return 1; }
+  [[ "$NODE_NAME" != *$'
+'* && "$NODE_NAME" != *$'
+'* ]] || { echo "Node name is invalid" >&2; return 1; }
 
   install_packages
+  validate_master_allowlist "$NODE_MASTER_ALLOWLIST"
+  validate_bind_host "$NODE_BIND_HOST"
   write_pki_compat
+  setup_accounting
+  setup_tls_certificate
   write_env
   ( flock -w 150 9 && setup_openvpn ) 9>/run/irangate-node-pki.lock
   setup_network
@@ -3018,11 +3783,37 @@ main() {
     write_install_record "$AGENT_DIR/INSTALL_REVISION" "$readiness_revision"
     echo "READINESS_NODE_INSTALLED=$readiness_revision"
   fi
+  local api_scheme=http api_host="$PUBLIC_IP"
+  if [ "$NODE_TLS_MODE" = required ]; then
+    api_scheme=https
+  fi
+  if [ "$NODE_BIND_HOST" != 0.0.0.0 ] && [ "$NODE_BIND_HOST" != :: ]; then
+    api_host="$NODE_BIND_HOST"
+  fi
+  if [[ "$api_host" == *:* && "$api_host" != \[* ]]; then
+    api_host="[$api_host]"
+  fi
   echo
   echo "DONE"
-  echo "Agent URL for panel: http://$PUBLIC_IP:$NODE_AGENT_PORT"
-  echo "Control URL for Master: http://$PUBLIC_IP:5024"
+  echo "Agent URL for panel: $api_scheme://$api_host:$NODE_AGENT_PORT"
+  echo "Control URL for Master: $api_scheme://$api_host:5024"
   echo "Token: $NODE_TOKEN"
+  echo "Node installation ID: $(cat "$ACCOUNTING_DIR/installation-id")"
+  echo "Master allowlist: $NODE_MASTER_ALLOWLIST"
+  echo "API bind host: $NODE_BIND_HOST"
+  echo "API TLS mode: $NODE_TLS_MODE"
+  if [ "$NODE_TLS_MODE" = required ]; then
+    echo "TLS certificate: $TLS_DIR/server.crt"
+    echo "TLS SHA256 fingerprint: ${NODE_TLS_FINGERPRINT:-}"
+    echo "Copy/pin this certificate on Master before relying on HTTPS; do not disable verification."
+  else
+    echo "WARNING: APIs are HTTP. Use a private network/SSH tunnel, or configure Master CA/pinning and enable NODE_TLS_MODE=required."
+  fi
+  echo "Firewall guidance (apply in your host/cloud firewall; installer does not rewrite it):"
+  echo "  Allow TCP $NODE_AGENT_PORT and 5024 only from: $NODE_MASTER_ALLOWLIST"
+  echo "  Example per Master CIDR: ufw allow from <MASTER_CIDR> to any port $NODE_AGENT_PORT proto tcp"
+  echo "  Example per Master CIDR: ufw allow from <MASTER_CIDR> to any port 5024 proto tcp"
+  echo "  Deny those ports from every other source."
   echo "Public IP: $PUBLIC_IP"
   echo "Config remote: $NODE_PUBLIC_HOST:$NODE_OVPN_PORT/$NODE_OVPN_PROTO"
   echo

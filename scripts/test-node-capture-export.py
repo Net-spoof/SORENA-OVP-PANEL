@@ -169,9 +169,9 @@ from urllib.parse import urlparse,parse_qs
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 tree=ast.parse(code)
 handler=[n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="H"]
-helpers=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("send_json","auth_ok")]
-assert len(handler)==1 and len(helpers)==2
-ns.update(hmac=hmac,urlparse=urlparse,parse_qs=parse_qs,BaseHTTPRequestHandler=BaseHTTPRequestHandler,TOKEN="test-token")
+helpers=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("send_json","auth_ok","parse_master_allowlist","valid_node_token","bearer_auth_ok","client_ip_allowed","require_master","security_status","tls_enabled","accounting_installation_id")]
+assert len(handler)==1 and len(helpers)==10
+ns.update(hmac=hmac,urlparse=urlparse,parse_qs=parse_qs,BaseHTTPRequestHandler=BaseHTTPRequestHandler,TOKEN="t"*64)
 exec(compile(ast.Module(body=helpers+handler,type_ignores=[]),"capture_http","exec"),ns)
 with tempfile.TemporaryDirectory() as d:
     root=Path(d)
@@ -183,8 +183,9 @@ with tempfile.TemporaryDirectory() as d:
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         def call(path,auth=True):
-            req=urllib.request.Request("http://127.0.0.1:"+str(server.server_port)+path,
-                headers={"Authorization":"Bearer test-token"} if auth else {})
+            method="POST" if path.startswith("/kick-session") else "GET"
+            req=urllib.request.Request("http://127.0.0.1:"+str(server.server_port)+path,method=method,data=b"" if method=="POST" else None,
+                headers={"Authorization":"Bearer "+"t"*64} if auth else {})
             try:
                 with opener.open(req,timeout=3) as r:return r.status,json.load(r)
             except urllib.error.HTTPError as e:return e.code,json.load(e)

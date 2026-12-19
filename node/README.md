@@ -21,7 +21,8 @@ Node سرور جداگانه‌ای است که با پنل مرکزی **SURENA 
 - سیستم‌عامل لینوکسی دارای `systemd` و دستگاه `TUN`
 - اینترنت برای دریافت کد پروژه و بسته‌های موردنیاز
 - پورت قابل دسترس برای OpenVPN؛ پیش‌فرض `1194/UDP`
-- ارتباط امن از Master به Agent و Control API
+- IP یا CIDR دقیق Master برای allowlist، یا تونل loopback/شبکه خصوصی
+- ارتباط امن از Master به Agent و Control API؛ راهنمای کامل: [مهاجرت امنیت و حسابداری](MIGRATION.md)
 
 ### نصب آنلاین Node
 
@@ -50,7 +51,9 @@ sudo bash node/install-node.sh --readiness "$rev"
 | Node display name | نام نمایشی، مانند `Germany 1` |
 | Location code | کد کشور، مانند `DE`، `FI`، `TR` |
 | Agent API port | درگاه مدیریتی؛ پیش‌فرض `8091/TCP` |
-| Shared secret | کلید اختصاصی احراز ارتباط با Master |
+| Shared secret | کلید اختصاصی حداقل ۳۲ بایتی؛ پیش‌فرض ۶۴ hex تصادفی |
+| Master allowlist | IP/CIDRهای مجاز Master؛ خالی/loopback یعنی فقط تونل محلی |
+| API bind/TLS | IP bind و حالت TLS؛ `required` فقط پس از تنظیم CA/pinning در Master |
 | OpenVPN listen port | پورت واقعی شنود نود؛ پیش‌فرض `1194/UDP` |
 | IP/Domain inside config | آدرس مقصدی که کاربران در فایل `.ovpn` دریافت می‌کنند |
 | Port inside config | پورت مقصد درج‌شده در فایل `.ovpn` |
@@ -73,7 +76,7 @@ sudo bash node/install-node.sh --readiness "$rev"
 | Node Agent | `8091/TCP` | فقط Master |
 | Node Control | `5024/TCP` | فقط Master |
 
-پورت‌های مدیریتی را در فایروال به IP مستر محدود کنید. برای ارتباط مدیریتی روی اینترنت عمومی، از تونل امن یا TLS مناسب استفاده کنید.
+پورت‌های مدیریتی را هم با `NODE_MASTER_ALLOWLIST` و هم در فایروال به IP مستر محدود کنید. عملیات تغییردهنده Control فقط `POST` هستند. برای اینترنت عمومی از تونل امن یا HTTPS با CA/pinning استفاده کنید؛ جزئیات و ترتیب استقرار در [MIGRATION.md](MIGRATION.md) است.
 
 ### مدیریت Node
 
@@ -95,6 +98,7 @@ sudo Serena-node
 6. تغییر پورت واقعی OpenVPN
 7. ساخت کانفیگ آزمایشی
 8. حذف Node (عملیات مخرب)
+9. تغییر Master IP allowlist
 
 پس از تغییر پورت Agent یا کلید مشترک، مشخصات Node را در پنل Master هم به‌روزرسانی کنید.
 
@@ -132,7 +136,8 @@ A **SURENA Node** is a separate server managed through the central **SURENA Mast
 - `systemd` and an enabled `TUN` device
 - Internet access for source files and package installation
 - A reachable OpenVPN listener (default `1194/UDP`)
-- A secure, restricted communication path from the Master to Node APIs
+- the exact Master IP/CIDR for the allowlist, or a loopback/private tunnel
+- a secure, restricted communication path from the Master to Node APIs; see [security/accounting migration](MIGRATION.md)
 
 ### Online Node Installation
 
@@ -157,7 +162,9 @@ Clone the **complete repository**. The Node installer requires helper files unde
 | Node display name | Friendly name, e.g., `Germany 1` |
 | Location code | Country/location identifier (`DE`, `FI`, `TR`) |
 | Agent API port | Management API; default `8091/TCP` |
-| Shared secret | Authentication key shared with the Master |
+| Shared secret | At least 32 bytes; default is 64 random hex characters |
+| Master allowlist | Allowed Master IPs/CIDRs; loopback means local tunnel only |
+| API bind/TLS | Bind IP and TLS mode; use `required` only after Master CA/pinning is configured |
 | OpenVPN listen port | Actual Node listener; default `1194/UDP` |
 | IP/Domain inside config | Host advertised in generated `.ovpn` profiles |
 | Port inside config | Port advertised in generated `.ovpn` profiles |
@@ -180,7 +187,7 @@ The installer prints the **Agent URL**, **Control URL**, shared secret, and adve
 | Node Agent | `8091/TCP` | Master only |
 | Node Control | `5024/TCP` | Master only |
 
-Restrict administrative API ports to the Master's IP address. Use an appropriate secure tunnel or TLS when administrative traffic crosses public networks.
+Restrict administrative API ports with both `NODE_MASTER_ALLOWLIST` and the host/cloud firewall. Control mutations are POST-only. Use a secure tunnel or HTTPS with CA/pinning on public networks; see [MIGRATION.md](MIGRATION.md) for deployment order.
 
 ### Node Management
 
@@ -188,7 +195,7 @@ Restrict administrative API ports to the Master's IP address. Use an appropriate
 sudo Serena-node
 ```
 
-The interactive menu provides service status, Agent port settings, shared secret changes, advertised host/port configuration, OpenVPN listener updates, test-profile generation, and Node removal. **Node removal is destructive.**
+The interactive menu provides service status, Agent port settings, shared secret and Master allowlist changes, advertised host/port configuration, OpenVPN listener updates, test-profile generation, and Node removal. **Node removal is destructive.**
 
 Changes to the Agent port or shared secret must also be reflected in the Master dashboard.
 
@@ -216,8 +223,8 @@ Node snapshot workflows support export and restore of relevant service state. Ke
 
 Use a complete checkout of this branch. Fresh online installation uses `sudo bash node/install-node.sh`; offline installation on a host with required packages already installed uses `sudo bash node/install-node.sh --offline`. The offline mode refuses missing dependencies/runtime files rather than fetching them. Install the matching Ubuntu local APT package bundle first when needed.
 
-Existing nodes: do **not** rerun the full installer or initialize the PKI. Run `sudo python3 node/upgrade-pki-safe.py` for a read-only preflight, then `sudo python3 node/upgrade-pki-safe.py --apply`. This upgrades the client helper, restore helper and Agent only, restarts the Agent but not OpenVPN, and keeps the old code under `/root/surena-node-pki-*`. Only incompatible/derived `.cnf` files are repaired, with original copies under `/opt/irangate-node-agent/easyrsa-config-safety/`. The compatibility check generates and verifies a certificate in a disposable independent CA; no test certificate is issued by the production CA. A custom OpenSSL configuration with external paths/includes requires manual review. An incomplete existing key/request is never deleted to make issuance appear successful.
+Existing nodes: do **not** rerun the full installer or initialize the PKI. Follow [MIGRATION.md](MIGRATION.md): run `sudo python3 node/upgrade-pki-safe.py --master-allowlist <MASTER_CIDR>` for a read-only preflight, then the same command with `--apply`. Production UUID/final accounting activation additionally requires `--activate-accounting --restart-openvpn` in a maintenance window. The upgrade also updates Agent/Control security, installs the accounting hook/spool, and keeps rollback material under `/root/surena-node-upgrade-*`. Only incompatible/derived `.cnf` files are repaired, with original copies under `/opt/irangate-node-agent/easyrsa-config-safety/`. The compatibility check generates and verifies a certificate in a disposable independent CA; no test certificate is issued by the production CA. A custom OpenSSL configuration with external paths/includes requires manual review. An incomplete existing key/request is never deleted to make issuance appear successful.
 
 For node replacement keep the original node ID, change only its endpoint and credentials as needed, and upgrade the destination before importing a node snapshot. Validation checks destination EasyRSA before mutation; apply and rollback normalize the restored `.cnf` using the destination runtime. Keep the existing CA and keys by restoring the node snapshot; an empty newly installed node necessarily has a different CA. Master update is required for the new immutable node-ID handler. The master and node upgrades are separate. Check the Agent journal for redacted PKI failure stage, exit code and diagnostic categories; raw private material is not returned by the Agent.
 
-The verified full offline bundle also accepts `--node` for a fresh node installation without installing Master services. Use a matching Ubuntu bundle. During snapshot restore the destination's explicitly configured `NODE_OPENVPN_LISTEN_PORT` is preserved; download profiles again if the advertised host/port changes. The existing upgrade preflight and apply remain `node/upgrade-pki-safe.py`; an unchanged repeat skips the Agent restart.
+The verified full offline bundle also accepts `--node` for a fresh node installation without installing Master services. Use a matching Ubuntu bundle. During snapshot restore the destination's explicitly configured `NODE_OPENVPN_LISTEN_PORT` is preserved; download profiles again if the advertised host/port changes. The existing upgrade preflight and apply remain `node/upgrade-pki-safe.py`; an unchanged repeat skips service restarts. See `node/MIGRATION.md` for token rotation, allowlist, TLS/mTLS, POST-only Control, final-accounting spool/ack, and node replacement.

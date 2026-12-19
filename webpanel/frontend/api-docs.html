@@ -136,7 +136,7 @@
 
                     <div>
                         <h3 class="font-semibold mb-2">JavaScript Example:</h3>
-                        <pre class="bg-navy-800 p-4 rounded overflow-x-auto"><code class="text-xs text-blue-400">const token = localStorage.getItem('token');
+                        <pre class="bg-navy-800 p-4 rounded overflow-x-auto"><code class="text-xs text-blue-400">const token = sessionStorage.getItem('token');
 const response = await fetch('/api/clients', {
   headers: { 'Authorization': `Bearer ${token}` }
 });

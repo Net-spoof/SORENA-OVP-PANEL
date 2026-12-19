@@ -1,9 +1,11 @@
 package main
+
 import (
 	"archive/zip"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"github.com/amiridev-org/irangate-ov/pkg/database"
 	"io"
 	"net/http"
 	"os"
@@ -11,8 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"github.com/amiridev-org/irangate-ov/pkg/database"
 )
+
 type BulkCreateRequest struct {
 	Clients []BulkClientData `json:"clients"`
 	Format  string           `json:"format"`
@@ -44,9 +46,14 @@ type BulkOperationResponse struct {
 type BulkOperationResult struct {
 	ClientName string `json:"client_name"`
 	Success    bool   `json:"success"`
-	Message    string `json:"message,omitempty"`
-	Error      string `json:"error,omitempty"`
+	// Pending means the operation was durably recorded but an external
+	// acknowledgement (node deny/kill, WireGuard, IKEv2, PostgreSQL
+	// retirement or policy sync) is still outstanding and must be retried.
+	Pending bool   `json:"pending,omitempty"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
+
 func bulkCreateClientsHandler(w http.ResponseWriter, r *http.Request) {
 	var req BulkCreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -125,6 +132,13 @@ func bulkCreateClientsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	sendSuccess(w, "Bulk client creation completed", response)
 }
+
+// bulkDeleteClientsHandler deletes through exactly the same path as the
+// single-client DELETE endpoint (deleteClientCore): retirement intent,
+// acked deny/kill on Master and every Node, WireGuard removal, IKEv2
+// credential deletion, certificate revocation and PostgreSQL retirement.
+// The previous implementation only removed the legacy DB row, leaving the
+// deleted client's configs able to reconnect until quota/expiry.
 func bulkDeleteClientsHandler(w http.ResponseWriter, r *http.Request) {
 	var req BulkDeleteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -139,47 +153,45 @@ func bulkDeleteClientsHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Maximum 100 clients allowed per bulk operation", http.StatusBadRequest)
 		return
 	}
-	db, err := database.New(database.GetDefaultDatabasePath())
-	if err != nil {
-		sendError(w, "Failed to initialize database", http.StatusInternalServerError)
-		return
-	}
-	var results []BulkOperationResult
-	successCount := 0
-	failureCount := 0
+	results := make([]BulkOperationResult, 0, len(req.ClientNames))
+	successCount, failureCount, pendingCount := 0, 0, 0
+	seen := map[string]bool{}
 	for _, clientName := range req.ClientNames {
-		result := BulkOperationResult{
-			ClientName: clientName,
+		result := BulkOperationResult{ClientName: clientName}
+		if seen[clientName] {
+			result.Success = false
+			result.Error = "Duplicate client name in request"
+			failureCount++
+			results = append(results, result)
+			continue
 		}
-		_, err := db.GetClient(clientName)
+		seen[clientName] = true
+		clientCreateIdentityMu.Lock()
+		err := deleteClientCore(clientName)
+		clientCreateIdentityMu.Unlock()
 		if err != nil {
 			result.Success = false
-			result.Error = "Client not found"
+			result.Error = err.Error()
+			if de, ok := err.(*clientDeleteError); ok && de.Pending {
+				result.Pending = true
+				pendingCount++
+			}
 			failureCount++
 		} else {
-			clientCreateIdentityMu.Lock()
-			err = prepareWireGuardClientDelete(clientName)
-			if err == nil { err = db.RemoveClient(clientName) }
-			if err == nil { _, err = runMasterWireGuardOptional("delete", clientName) }
-			clientCreateIdentityMu.Unlock()
-			if err != nil {
-				result.Success = false
-				result.Error = fmt.Sprintf("Failed to delete client: %v", err)
-				failureCount++
-			} else {
-				result.Success = true
-				result.Message = "Client deleted successfully"
-				successCount++
-			}
+			result.Success = true
+			result.Message = "Client deleted, access denied on Master/Nodes/WireGuard/IKEv2 and certificate revoked"
+			successCount++
 		}
 		results = append(results, result)
 	}
+	invalidateClientsCache()
 	response := BulkOperationResponse{
 		SuccessCount: successCount,
 		FailureCount: failureCount,
 		Results:      results,
 		Summary: map[string]interface{}{
 			"total_requested": len(req.ClientNames),
+			"pending_count":   pendingCount,
 			"success_rate":    float64(successCount) / float64(len(req.ClientNames)) * 100,
 		},
 	}
@@ -280,6 +292,17 @@ func bulkExportClientsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// bulkExtendClientsHandler extends the canonical client metadata
+// (expires_at), not only the legacy DB row. Extension is applied from
+// max(now, current expiry). Clients that were blocked only for expiry get
+// a persisted access-reconcile pending flag and a policy sync request, so
+// a bulk extension larger than the metadata-sync change ceiling
+// (max(10, 5% of clients) in irangate-pg-sync-clients.py) is not silently
+// lost: each client stays visibly pending until the enforcer confirms,
+// instead of the old behaviour where unblock waited for manual action.
+// Manual-disable, retirement-pending and admin-suspended clients are
+// extended but never unblocked by this path.
 func bulkExtendClientsHandler(w http.ResponseWriter, r *http.Request) {
 	var req BulkExtendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -298,47 +321,62 @@ func bulkExtendClientsHandler(w http.ResponseWriter, r *http.Request) {
 		sendError(w, "Extension days or months must be greater than 0", http.StatusBadRequest)
 		return
 	}
-	db, err := database.New(database.GetDefaultDatabasePath())
-	if err != nil {
-		sendError(w, "Failed to initialize database", http.StatusInternalServerError)
-		return
-	}
-	var results []BulkOperationResult
-	successCount := 0
-	failureCount := 0
+	results := make([]BulkOperationResult, 0, len(req.ClientNames))
+	successCount, failureCount, pendingCount := 0, 0, 0
+	now := time.Now().UTC()
 	for _, clientName := range req.ClientNames {
-		result := BulkOperationResult{
-			ClientName: clientName,
-		}
-		client, err := db.GetClient(clientName)
+		result := BulkOperationResult{ClientName: clientName}
+		client, err := readDelegatedClientData(clientName)
 		if err != nil {
 			result.Success = false
 			result.Error = "Client not found"
 			failureCount++
+			results = append(results, result)
+			continue
+		}
+		base := now
+		if raw, ok := client["expires_at"].(string); ok && raw != "" {
+			if parsed, perr := time.Parse(time.RFC3339, raw); perr == nil && parsed.After(base) {
+				base = parsed
+			}
+		}
+		newExpiry := base
+		if req.ExtensionMonths > 0 {
+			newExpiry = newExpiry.AddDate(0, req.ExtensionMonths, 0)
+		}
+		if req.ExtensionDays > 0 {
+			newExpiry = newExpiry.AddDate(0, 0, req.ExtensionDays)
+		}
+		client["expires_at"] = newExpiry.Format(time.RFC3339)
+		client["last_update"] = now.Format(time.RFC3339)
+		blockedOnlyByExpiry := !delegatedBool(client["wireguard_manual_disabled"]) &&
+			client[clientRetirementPendingKey] != true &&
+			!delegatedBool(client["admin_suspended"])
+		if blockedOnlyByExpiry {
+			// Persist the intent to re-evaluate access; the enforcer clears
+			// it only after confirming the runtime state.
+			client[clientAccessPendingKey] = true
+			result.Pending = true
+		}
+		if err := writeDelegatedClientData(clientName, client); err != nil {
+			result.Success = false
+			result.Pending = false
+			result.Error = fmt.Sprintf("Failed to extend client: %v", err)
+			failureCount++
 		} else {
-			newExpiry := client.ExpiresAt
-			if req.ExtensionMonths > 0 {
-				newExpiry = newExpiry.AddDate(0, req.ExtensionMonths, 0)
+			result.Success = true
+			result.Message = fmt.Sprintf("Client extended until %s", newExpiry.Format("2006-01-02"))
+			if result.Pending {
+				result.Message += "; access re-evaluation pending policy sync"
+				pendingCount++
+				queueClientAccessRetry(clientName)
 			}
-			if req.ExtensionDays > 0 {
-				newExpiry = newExpiry.AddDate(0, 0, req.ExtensionDays)
-			}
-			client.ExpiresAt = newExpiry
-			client.LastUpdate = time.Now()
-			err = db.UpdateClient(clientName, client)
-			if err != nil {
-				result.Success = false
-				result.Error = fmt.Sprintf("Failed to extend client: %v", err)
-				failureCount++
-			} else {
-				result.Success = true
-				result.Message = fmt.Sprintf("Client extended until %s",
-					newExpiry.Format("2006-01-02"))
-				successCount++
-			}
+			successCount++
 		}
 		results = append(results, result)
 	}
+	invalidateClientsCache()
+	requestClientPolicySync()
 	response := BulkOperationResponse{
 		SuccessCount: successCount,
 		FailureCount: failureCount,
@@ -347,6 +385,7 @@ func bulkExtendClientsHandler(w http.ResponseWriter, r *http.Request) {
 			"total_requested":  len(req.ClientNames),
 			"extension_days":   req.ExtensionDays,
 			"extension_months": req.ExtensionMonths,
+			"pending_count":    pendingCount,
 			"success_rate":     float64(successCount) / float64(len(req.ClientNames)) * 100,
 		},
 	}

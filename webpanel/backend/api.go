@@ -36,7 +36,7 @@ var (
 	NodesDBPath     = filepath.Join(DataBaseDir, "webpanel", "nodes.json")
 	TemplatesPath   = filepath.Join(DataBaseDir, "webpanel", "templates")
 	JWTSecret       = strings.TrimSpace(os.Getenv("JWT_SECRET"))
-	TokenExpiration = 24 * time.Hour
+	TokenExpiration = 8 * time.Hour
 )
 
 func readEnvOrDefault(key, def string) string {
@@ -462,6 +462,7 @@ func invalidateClientsCache() {
 	clientsCache.timestamp = time.Time{}
 	clientsCache.generation++
 	clientsCache.mutex.Unlock()
+	invalidateClientIndex()
 }
 
 func cacheClientsIfCurrent(generation uint64, clients []interface{}) bool {
@@ -516,6 +517,7 @@ func getClientsHandler(w http.ResponseWriter, r *http.Request) {
 	trafficStats, err := trafficDB.GetCurrentClientStats()
 	cumulativeTotals := trafficDB.loadCumulativeTotalsMap()
 	globalUsageTotals := delegatedGlobalUsageMap()
+	clientIndexByName := getClientIndex(clientIndexMaxAge).byName
 	parser := NewOpenVPNStatusParser()
 	currentlyConnected := make(map[string]bool)
 	connectedSince := make(map[string]time.Time)
@@ -552,44 +554,44 @@ func getClientsHandler(w http.ResponseWriter, r *http.Request) {
 						clientMap["traffic_used_bytes"] = authoritativeUsed
 						clientMap["traffic_used_bytes_authoritative"] = true
 					}
-					if token, err := ensureClientSubscriptionToken(name); err == nil {
-						clientMap["subscription_token"] = token
-						clientMap["subscription_url"] = buildSubscriptionURL(r, token)
-					}
-
-					clientJSONPath := filepath.Join(DataBaseDir, "database", "clients", name+".json")
-					if diskDataBytes, err := os.ReadFile(clientJSONPath); err == nil {
-						var diskData map[string]interface{}
-						if err := json.Unmarshal(diskDataBytes, &diskData); err == nil {
-							clientMap["wireguard_enabled"] = wireGuardSelected(diskData)
-							if nodes, ok := diskData["nodes"]; ok {
-								clientMap["nodes"] = nodes
-							}
-							if email, ok := diskData["email"]; ok {
-								clientMap["email"] = email
-							}
-							if expiresAt, ok := diskData["expires_at"]; ok {
-								clientMap["expires_at"] = expiresAt
-							}
-							if limit, ok := diskData["traffic_limit_bytes"]; ok {
-								clientMap["traffic_limit_bytes"] = limit
-							}
-							if connLimit, ok := diskData["connection_limit"]; ok {
-								clientMap["connection_limit"] = connLimit
-							}
-							if ownerAdmin, ok := diskData["owner_admin"]; ok {
-								clientMap["owner_admin"] = ownerAdmin
-							}
-							if adminSuspended, ok := diskData["admin_suspended"]; ok {
-								clientMap["admin_suspended"] = adminSuspended
-							}
-							if suspendReason, ok := diskData["admin_suspend_reason"]; ok {
-								clientMap["admin_suspend_reason"] = suspendReason
-							}
-							if persistedStatus, ok := diskData["status"]; ok {
-								clientMap["persisted_status"] = persistedStatus
-							}
+					// Metadata comes from the cached client index; the
+					// previous implementation re-read and re-parsed every
+					// client JSON (twice) on every cache miss.
+					if entry := clientIndexByName[name]; entry != nil {
+						if entry.SubscriptionTok != "" {
+							clientMap["subscription_token"] = entry.SubscriptionTok
+							clientMap["subscription_url"] = buildSubscriptionURL(r, entry.SubscriptionTok)
+						} else if token, err := ensureClientSubscriptionToken(name); err == nil {
+							clientMap["subscription_token"] = token
+							clientMap["subscription_url"] = buildSubscriptionURL(r, token)
 						}
+						clientMap["wireguard_enabled"] = entry.WireGuard
+						if entry.Nodes != nil {
+							clientMap["nodes"] = entry.Nodes
+						}
+						if entry.Email != "" {
+							clientMap["email"] = entry.Email
+						}
+						if entry.ExpiresAt != "" {
+							clientMap["expires_at"] = entry.ExpiresAt
+						}
+						if entry.TrafficLimit > 0 {
+							clientMap["traffic_limit_bytes"] = entry.TrafficLimit
+						}
+						if entry.ConnectionLimit != nil {
+							clientMap["connection_limit"] = entry.ConnectionLimit
+						}
+						if entry.Owner != "" {
+							clientMap["owner_admin"] = entry.Owner
+						}
+						clientMap["admin_suspended"] = entry.AdminSuspended
+						if entry.SuspendReason != "" {
+							clientMap["admin_suspend_reason"] = entry.SuspendReason
+						}
+						if entry.Status != "" {
+							clientMap["persisted_status"] = entry.Status
+						}
+						clientMap["access_retirement_pending"] = entry.RetirementPend
 					}
 
 					if _, ok := clientMap["nodes"]; !ok {
@@ -798,7 +800,7 @@ func persistCreatedClientMetadata(
 	if err := os.WriteFile(
 		tempPath,
 		payload,
-		0644,
+		0600,
 	); err != nil {
 		return fmt.Errorf(
 			"write temporary client metadata: %w",
@@ -808,7 +810,7 @@ func persistCreatedClientMetadata(
 
 	if err := os.Chmod(
 		tempPath,
-		0644,
+		0600,
 	); err != nil {
 		_ = os.Remove(tempPath)
 
@@ -844,9 +846,23 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 		OpenVPNPortLocations []string `json:"openvpn_port_locations,omitempty"`
 		WireGuardEnabled     bool     `json:"wireguard_enabled,omitempty"`
 		WireGuardLocations   []string `json:"wireguard_locations,omitempty"`
+		// Explicitly unsupported protocol requests must fail loudly instead
+		// of being silently ignored (which invites manual enablement that
+		// bypasses quota). See capacityReport/unsupportedProtocols.
+		WireGuardNodeEnabled bool `json:"wireguard_node_enabled,omitempty"`
+		IKEv2NodeEnabled     bool `json:"ikev2_node_enabled,omitempty"`
+		L2TPEnabled          bool `json:"l2tp_enabled,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		sendError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if req.WireGuardNodeEnabled || req.IKEv2NodeEnabled || req.L2TPEnabled {
+		sendError(w, "Unsupported protocol: WireGuard Node, IKEv2 Node and L2TP/IPsec are not supported and must not be enabled manually (no quota accounting/enforcement)", http.StatusBadRequest)
+		return
+	}
+	if !admissionAllowed() {
+		sendError(w, "Registered-client capacity reached; raise SORENA_MAX_REGISTERED_CLIENTS only after verifying panel performance at that scale", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -1035,60 +1051,84 @@ func runClientRetirementCommand(action, name string) ([]byte, error) {
 	return exec.CommandContext(ctx, "/usr/local/bin/irangate-pg-sync-clients.py", action, name).CombinedOutput()
 }
 
-func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
-	clientCreateIdentityMu.Lock()
-	defer clientCreateIdentityMu.Unlock()
-	vars := mux.Vars(r)
-	name := vars["name"]
+// clientDeleteError carries the HTTP status and whether the deletion is
+// pending (deny/revoke/retire not yet acknowledged everywhere). A pending
+// deletion is persisted on the client record
+// (access_retirement_pending + manual-disable) before any external step, so
+// the old config is denied on reconnect paths that consult metadata and the
+// operation is safely retryable with the same name.
+type clientDeleteError struct {
+	Status  int
+	Pending bool
+	Message string
+}
+
+func (e *clientDeleteError) Error() string { return e.Message }
+
+// deleteClientCore is the single real deletion path used by both the
+// single-client DELETE endpoint and bulk-delete. Caller must hold
+// clientCreateIdentityMu. Steps, in order: persist retirement intent,
+// deny+kill on Master and every Node with acknowledgement
+// (syncClientNodeACL), remove WireGuard peer/credential, delete IKEv2
+// credential and terminate its sessions, revoke the OpenVPN certificate
+// (irangate client remove), then retire the PostgreSQL identity. Any
+// failure stops the sequence and reports pending; nothing is reported
+// deleted until every step is acknowledged.
+func deleteClientCore(name string) error {
 	if !validNodeACLClientName(name) || !clientRetirementNamePattern.MatchString(name) || name == "." || name == ".." {
-		sendError(w, "Invalid client name", http.StatusBadRequest)
-		return
+		return &clientDeleteError{Status: http.StatusBadRequest, Message: "Invalid client name"}
 	}
 	if _, err := os.Stat(filepath.Join(DataBaseDir, "database", "clients")); err != nil {
-		sendError(w, "Canonical client inventory unavailable", http.StatusServiceUnavailable)
-		return
+		return &clientDeleteError{Status: http.StatusServiceUnavailable, Pending: true, Message: "Canonical client inventory unavailable"}
 	}
 	if client, err := readDelegatedClientData(name); err == nil {
 		client[clientRetirementPendingKey] = true
 		setManualAccessIntent(client, false)
 		if err := writeDelegatedClientData(name, client); err != nil {
-			sendClientAccessError(w, err)
-			return
+			return &clientDeleteError{Status: http.StatusInternalServerError, Pending: true, Message: "Unable to persist retirement intent; client not deleted"}
 		}
 	} else if !os.IsNotExist(err) {
-		sendClientAccessError(w, err)
-		return
+		return &clientDeleteError{Status: http.StatusInternalServerError, Pending: true, Message: "Unable to read client metadata; client not deleted"}
 	}
 	if err := syncClientNodeACL(name, nil); err != nil {
-		sendError(w, "Deletion paused: unable to deny access on every node; retry when nodes are reachable", http.StatusServiceUnavailable)
-		return
+		return &clientDeleteError{Status: http.StatusServiceUnavailable, Pending: true, Message: "Deletion paused: unable to deny access on every node; retry when nodes are reachable"}
 	}
 	if err := prepareWireGuardClientDelete(name); err != nil {
-		sendError(w, "WireGuard cleanup failed; client not deleted", http.StatusInternalServerError)
-		return
+		return &clientDeleteError{Status: http.StatusInternalServerError, Pending: true, Message: "WireGuard cleanup failed; client not deleted"}
 	}
 	if _, err := runMasterWireGuardOptional("delete", name); err != nil {
-		sendError(w, "WireGuard credential deletion pending", http.StatusServiceUnavailable)
-		return
+		return &clientDeleteError{Status: http.StatusServiceUnavailable, Pending: true, Message: "WireGuard credential deletion pending"}
 	}
 	if err := deleteIKEv2Access(name); err != nil {
-		sendError(w, "IKEv2 credential deletion or session termination pending", http.StatusServiceUnavailable)
-		return
+		return &clientDeleteError{Status: http.StatusServiceUnavailable, Pending: true, Message: "IKEv2 credential deletion or session termination pending"}
 	}
 	clientPath := filepath.Join(DataBaseDir, "database", "clients", name+".json")
 	if _, statErr := os.Stat(clientPath); !os.IsNotExist(statErr) {
 		cmd := exec.Command("irangate", "client", "remove", name)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
-			sendError(w, "Failed to remove client: "+string(output), http.StatusInternalServerError)
-			return
+			return &clientDeleteError{Status: http.StatusInternalServerError, Pending: true, Message: "Failed to remove client: " + string(output)}
 		}
 	}
-
 	invalidateClientsCache()
 	if output, err := runClientRetirementCommand("--retire-client", name); err != nil {
 		log.Printf("PostgreSQL retirement pending for %s: %v %s", name, err, output)
-		sendError(w, "Local client removed; PostgreSQL retirement pending. Retry deletion with the same name.", http.StatusServiceUnavailable)
+		return &clientDeleteError{Status: http.StatusServiceUnavailable, Pending: true, Message: "Local client removed; PostgreSQL retirement pending. Retry deletion with the same name."}
+	}
+	invalidateClientIndex()
+	return nil
+}
+
+func deleteClientHandler(w http.ResponseWriter, r *http.Request) {
+	clientCreateIdentityMu.Lock()
+	defer clientCreateIdentityMu.Unlock()
+	name := mux.Vars(r)["name"]
+	if err := deleteClientCore(name); err != nil {
+		if de, ok := err.(*clientDeleteError); ok {
+			sendError(w, de.Message, de.Status)
+			return
+		}
+		sendError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	sendSuccess(w, "Client removed and certificate revoked", map[string]string{"name": name})
@@ -1215,7 +1255,7 @@ func resetClientTrafficDisplay(
 		if err := os.WriteFile(
 			tempPath,
 			payload,
-			0644,
+			0600,
 		); err != nil {
 			return fmt.Errorf(
 				"write temporary %s: %w",
@@ -1507,6 +1547,13 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested 
 		}
 	}
 
+	if req.TrafficLimitBytes != nil {
+		if err := checkDelegatedQuotaReservation(clientData, *req.TrafficLimitBytes); err != nil {
+			sendError(w, err.Error(), http.StatusConflict)
+			return
+		}
+	}
+
 	applyAccess := req.Active != nil && (!*req.Active || !resetRequested)
 	if req.Active != nil && *req.Active && clientData[clientRetirementPendingKey] == true {
 		sendClientAccessError(w, errClientAccessBlocked)
@@ -1518,7 +1565,7 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested 
 
 	clientData["last_update"] = time.Now().UTC().Format(time.RFC3339)
 
-	if err := writeQuotaJSONAtomic(clientPath, clientData, 0644); err != nil {
+	if err := writeQuotaJSONAtomic(clientPath, clientData, 0600); err != nil {
 		sendError(w, "Failed to save client data", http.StatusInternalServerError)
 		return
 	}
@@ -1535,7 +1582,7 @@ func updateClientHandler(w http.ResponseWriter, r *http.Request, resetRequested 
 				os.WriteFile(
 					clientPath,
 					data,
-					0644,
+					0600,
 				)
 
 			aclRollbackErr :=
@@ -3435,9 +3482,11 @@ func ensureClientSubscriptionToken(name string) (string, error) {
 		return "", err
 	}
 
-	if err := os.WriteFile(clientPath, out, 0644); err != nil {
+	if err := os.WriteFile(clientPath, out, 0600); err != nil {
 		return "", err
 	}
+	_ = os.Chmod(clientPath, 0600)
+	invalidateClientIndex()
 
 	return token, nil
 }
@@ -3662,42 +3711,18 @@ OpenVPN user: %s
 }
 
 func findClientBySubscriptionToken(token string) (string, map[string]interface{}, error) {
-	if len(token) < 32 {
-		return "", nil, fmt.Errorf("invalid token")
+	name, ok := lookupSubscriptionToken(token)
+	if !ok {
+		return "", nil, fmt.Errorf("subscription not found")
 	}
-
-	clientsDir := filepath.Join(DataBaseDir, "database", "clients")
-	entries, err := os.ReadDir(clientsDir)
+	clientData, err := readDelegatedClientData(name)
 	if err != nil {
 		return "", nil, err
 	}
-
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-
-		path := filepath.Join(clientsDir, entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-
-		var clientData map[string]interface{}
-		if err := json.Unmarshal(data, &clientData); err != nil {
-			continue
-		}
-
-		if savedToken, ok := clientData["subscription_token"].(string); ok && savedToken == token {
-			name := strings.TrimSuffix(entry.Name(), ".json")
-			if jsonName, ok := clientData["name"].(string); ok && jsonName != "" {
-				name = jsonName
-			}
-			return name, applySubGlobalUsageToClientData(name, clientData), nil
-		}
+	if jsonName, ok := clientData["name"].(string); ok && jsonName != "" {
+		name = jsonName
 	}
-
-	return "", nil, fmt.Errorf("subscription not found")
+	return name, applySubGlobalUsageToClientData(name, clientData), nil
 }
 
 func subInt64(v interface{}) int64 {
@@ -4668,6 +4693,7 @@ func main() {
 	api.Use(delegatedAuthMiddleware)
 	api.Use(serializeClientWrites)
 	api.HandleFunc("/me", delegatedMeHandler).Methods("GET")
+	api.HandleFunc("/capacity", capacityHandler).Methods("GET")
 	api.HandleFunc("/delegated-admins", listDelegatedAdminsHandler).Methods("GET")
 	api.HandleFunc("/delegated-admins", createDelegatedAdminHandler).Methods("POST")
 	api.HandleFunc("/delegated-admins/{username}/add-traffic", addDelegatedAdminTrafficHandler).Methods("POST")
@@ -4848,7 +4874,18 @@ func main() {
 	}
 	addr := "127.0.0.1:" + portStr
 	log.Printf("SURENA Web Panel listening on %s; use a trusted TLS reverse proxy or SSH tunnel", addr)
-	if err := http.ListenAndServe(addr, panelHandler); err != nil {
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           panelSecurityMiddleware(panelHandler),
+		ReadHeaderTimeout: 10 * time.Second,
+		// ReadTimeout must tolerate the 512 MiB backup import on slow links;
+		// the per-route body ceiling still bounds abuse.
+		ReadTimeout:    30 * time.Minute,
+		WriteTimeout:   30 * time.Minute,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal("Failed to start server:", err)
 	}
 }
