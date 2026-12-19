@@ -1168,8 +1168,18 @@ def orphan_retirement_decision(name, reason, panel_clients, directory=None):
     if not isinstance(api, dict):
         return "skip", "PANEL_INVENTORY_UNAVAILABLE"
     key = name.casefold()
-    if any(isinstance(x, str) and x.casefold() == key for x in api):
+    if name in api:
         return "normal", "PANEL_PRESENT"
+    # Case-variant duplicate: DB row "Meeee" vs panel client "meeee".
+    # Exact-name guard can never match, so it would skip forever. When
+    # the panel twin is inactive, retiring the DB duplicate cannot
+    # break a live config; an active twin still skips fail-safe.
+    twins = [row for x, row in api.items()
+             if isinstance(x, str) and x.casefold() == key]
+    if twins:
+        if len(twins) == 1 and isinstance(twins[0], dict) and twins[0].get("active") is False:
+            return "retire", "CASE_VARIANT_INACTIVE_PANEL_TWIN"
+        return "skip", "CASE_VARIANT_PANEL_TWIN"
     if directory is None:
         try:
             directory = (Path(safe_web_env().get("IRANGATE_DATA_DIR") or "/opt/irangate")
@@ -1422,7 +1432,12 @@ def guard_enforcer_self_test():
         assert orphan_retirement_decision("active", "expired", inventory, directory) == (
             "normal", "PANEL_PRESENT")
         assert guard_quota_block("active", 100, now, "expired", inventory, directory) == (True, "OK")
-        assert orphan_retirement_decision("ACTIVE", "expired", inventory, directory)[0] == "normal"
+        assert orphan_retirement_decision("ACTIVE", "expired", inventory, directory)[0] == "skip"
+        inactive_twin = {"meeee": {"active": False}}
+        assert orphan_retirement_decision("Meeee", "expired", inactive_twin, directory) == (
+            "retire", "CASE_VARIANT_INACTIVE_PANEL_TWIN")
+        active_twin = {"meeee": {"active": True}}
+        assert orphan_retirement_decision("Meeee", "expired", active_twin, directory)[0] == "skip"
         assert orphan_retirement_decision("old", "manual", inventory, directory)[0] == "normal"
         # A stray canonical file vetoes confirmed_orphan() forever, but
         # says nothing about this candidate, absent from both inventories.
