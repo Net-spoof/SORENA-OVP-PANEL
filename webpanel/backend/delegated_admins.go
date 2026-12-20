@@ -371,10 +371,11 @@ func checkDelegatedReservation(admin DelegatedAdmin, newClientQuota int64, exclu
 	if newClientQuota <= 0 {
 		return fmt.Errorf("a finite traffic quota is required: the admin pool is finite, unlimited clients would oversell it")
 	}
-	reserved, unlimited := delegatedReservedBytes(admin.Username, excludeName)
-	if unlimited {
-		return fmt.Errorf("an existing client has no traffic quota; set quotas on all clients before adding more against a finite pool")
-	}
+	// Existing unlimited clients do not block new finite-quota clients:
+	// they reserve nothing, and the pool's hard usage cap still cuts every
+	// owned client when the admin pool is exhausted. Only the sum of
+	// finite reservations must fit the pool.
+	reserved, _ := delegatedReservedBytes(admin.Username, excludeName)
 	if reserved > admin.TrafficLimitBytes-newClientQuota {
 		return fmt.Errorf("quota reservation exceeds the admin pool: reserved=%d requested=%d pool=%d", reserved, newClientQuota, admin.TrafficLimitBytes)
 	}

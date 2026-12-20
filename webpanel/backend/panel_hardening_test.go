@@ -84,6 +84,7 @@ func TestDelegatedReservationCeiling(t *testing.T) {
 	dir := withIdentityTestDataDir(t)
 	writeTestClient(t, dir, "a", map[string]interface{}{"owner_admin": "agent", "traffic_limit_bytes": float64(600)})
 	writeTestClient(t, dir, "b", map[string]interface{}{"owner_admin": "agent", "traffic_limit_bytes": float64(300)})
+	writeTestClient(t, dir, "legacy-unlimited", map[string]interface{}{"owner_admin": "agent"})
 	admin := DelegatedAdmin{Username: "agent", TrafficLimitBytes: 1000}
 	if err := checkDelegatedReservation(admin, 100, ""); err != nil {
 		t.Fatalf("exactly-at-pool reservation rejected: %v", err)
