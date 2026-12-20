@@ -136,24 +136,30 @@ ensure_certificate() {
     [[ -n "$domain" ]] || return 1
 
     local cert_dir="/etc/letsencrypt/live/$domain"
+    local have_valid=0
+    local self_signed=0
 
     if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] &&
-        openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 86400 -noout >/dev/null; then
-        return 0
+        openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 86400 -noout >/dev/null 2>&1; then
+        have_valid=1
+        local issuer subject
+        issuer="$(openssl x509 -in "$cert_dir/fullchain.pem" -noout -issuer 2>/dev/null)"
+        subject="$(openssl x509 -in "$cert_dir/fullchain.pem" -noout -subject 2>/dev/null)"
+        [[ "${issuer#issuer=}" == "${subject#subject=}" ]] && self_signed=1
+        # A real CA certificate needs nothing. A temporary self-signed
+        # fallback (below) retries ACME on every rebuild so it is
+        # replaced automatically once DNS points at this server.
+        (( self_signed )) || return 0
     fi
 
     echo -e "${CYAN}Checking DNS for ${domain}...${NC}"
 
-    if ! getent ahosts "$domain" >/dev/null 2>&1; then
-        echo -e "${RED}Domain does not resolve: $domain${NC}"
-        return 1
-    fi
+    if getent ahosts "$domain" >/dev/null 2>&1; then
+        mkdir -p \
+            /var/www/certbot \
+            /etc/nginx/conf.d
 
-    mkdir -p \
-        /var/www/certbot \
-        /etc/nginx/conf.d
-
-    cat > /etc/nginx/conf.d/irangate-acme-temp.conf <<EOF
+        cat > /etc/nginx/conf.d/irangate-acme-temp.conf <<EOF
 server {
     listen 80;
     listen [::]:80;
@@ -169,29 +175,55 @@ server {
 }
 EOF
 
-    nginx -t || {
-        rm -f /etc/nginx/conf.d/irangate-acme-temp.conf
-        return 1
-    }
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx >/dev/null 2>&1 || true
 
-    systemctl reload nginx
+            # --force-renewal replaces a temporary self-signed fallback
+            # occupying the live directory; harmless for a fresh domain.
+            certbot certonly \
+                --non-interactive \
+                --agree-tos \
+                --register-unsafely-without-email \
+                --preferred-challenges http \
+                --webroot \
+                --webroot-path /var/www/certbot \
+                --force-renewal \
+                -d "$domain"
 
-    certbot certonly \
-        --non-interactive \
-        --agree-tos \
-        --register-unsafely-without-email \
-        --preferred-challenges http \
-        --webroot \
-        --webroot-path /var/www/certbot \
-        -d "$domain"
+            local rc=$?
 
-    local rc=$?
+            rm -f /etc/nginx/conf.d/irangate-acme-temp.conf
+            nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
 
-    rm -f /etc/nginx/conf.d/irangate-acme-temp.conf
+            if [[ "$rc" -eq 0 ]] &&
+                openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 0 -noout >/dev/null 2>&1; then
+                return 0
+            fi
+        else
+            rm -f /etc/nginx/conf.d/irangate-acme-temp.conf
+        fi
+    fi
 
-    nginx -t && systemctl reload nginx
+    # Exact-clone restore onto a new server happens before DNS moves, so
+    # ACME cannot succeed yet. Failing here rolled back the whole restore.
+    # Fall back to a temporary self-signed certificate so nginx and the
+    # panel come up; the next rebuild after DNS moves replaces it via
+    # ACME (see self_signed retry above).
+    if (( have_valid )); then
+        echo -e "${YELLOW}Keeping temporary self-signed certificate for ${domain}; move DNS here and rebuild nginx to obtain a real certificate.${NC}" >&2
+        return 0
+    fi
 
-    [[ "$rc" -eq 0 ]] && openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 0 -noout >/dev/null
+    echo -e "${YELLOW}Could not obtain a CA certificate for ${domain} yet (DNS may not point here); using a temporary self-signed certificate.${NC}" >&2
+    mkdir -p "$cert_dir"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$cert_dir/privkey.pem" \
+        -out "$cert_dir/fullchain.pem" \
+        -days 30 \
+        -subj "/CN=${domain}" \
+        -addext "subjectAltName=DNS:${domain}" >/dev/null 2>&1 || return 1
+    chmod 600 "$cert_dir/privkey.pem"
+    openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 0 -noout >/dev/null 2>&1
 }
 
 render_nginx() {
@@ -3680,8 +3712,8 @@ managed_update_panel() (
     local panel_env=/etc/irangate/webpanel.env
     local remote=https://github.com/Net-spoof/SORENA-OVP-PANEL.git
     local api=https://api.github.com/repos/Net-spoof/SORENA-OVP-PANEL
-    local branch=l2tp-dev
-    local readiness_branch=l2tp-dev
+    local branch=perf/pg-accounting-scale
+    local readiness_branch=fix/production-readiness-20261216
     local blockers_branch=fix/production-blockers-20261218
     local enroll_option=--update-readiness
     local current latest baseline adopted_current adopted_rev extra response probe answer
@@ -3749,7 +3781,7 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
         echo "Latest source: $latest"
     fi
     if [[ "$branch" == "$readiness_branch" ]]; then
-        echo "Final release channel (l2tp-dev)."
+        echo "PR #36 candidate channel. Production readiness has not been verified."
     elif [[ "$branch" == "$blockers_branch" ]]; then
         echo "PR #37 candidate channel. Production readiness has not been verified; update every Node in the same maintenance window."
     fi
