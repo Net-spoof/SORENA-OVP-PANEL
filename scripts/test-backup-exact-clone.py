@@ -86,8 +86,28 @@ spec2.loader.exec_module(export_mod)
 with tempfile.TemporaryDirectory() as td:
     clients = Path(td) / "clients"
     clients.mkdir()
-    (clients / "alice.json").write_text('{"name":"alice"}')
+    (clients / "alice.json").write_text(
+        '{"name":"alice","traffic_used_bytes":10,"last_connection":"t1",'
+        '"traffic_limit_bytes":100,"subscription_token":"tok"}'
+    )
     before = export_mod.mutation_fingerprint((clients,))
+    assert before == export_mod.mutation_fingerprint((clients,))
+    # Live usage/presence churn must not fail export on a busy panel.
+    (clients / "alice.json").write_text(
+        '{"name":"alice","traffic_used_bytes":999,"last_connection":"t2",'
+        '"traffic_limit_bytes":100,"subscription_token":"tok"}'
+    )
+    assert before == export_mod.mutation_fingerprint((clients,))
+    # Identity/quota mutation is still detected.
+    (clients / "alice.json").write_text(
+        '{"name":"alice","traffic_used_bytes":999,"last_connection":"t2",'
+        '"traffic_limit_bytes":200,"subscription_token":"tok"}'
+    )
+    assert before != export_mod.mutation_fingerprint((clients,))
+    (clients / "alice.json").write_text(
+        '{"name":"alice","traffic_used_bytes":10,"last_connection":"t1",'
+        '"traffic_limit_bytes":100,"subscription_token":"tok"}'
+    )
     assert before == export_mod.mutation_fingerprint((clients,))
     (clients / "bob.json").write_text('{"name":"bob"}')
     after = export_mod.mutation_fingerprint((clients,))

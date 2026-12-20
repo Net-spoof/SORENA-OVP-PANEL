@@ -56,22 +56,46 @@ if ! command -v sing-box >/dev/null 2>&1; then
             exit 1
         }
 
-        installer="$(mktemp)"
+        # Download the release tarball directly from GitHub. The
+        # sing-box.app installer script mis-parses current release
+        # versions and 404s on fresh installs.
+        case "$(uname -m)" in
+            x86_64) sing_arch="amd64" ;;
+            aarch64|arm64) sing_arch="arm64" ;;
+            *) echo "Unsupported architecture for sing-box: $(uname -m)" >&2; exit 1 ;;
+        esac
 
-        curl -fsSL \
-            https://sing-box.app/install.sh \
-            -o "$installer"
-
-        if [[ -n "${SING_BOX_VERSION:-}" ]]; then
-            sh "$installer" \
-                --version "$SING_BOX_VERSION"
-        else
-            sh "$installer"
+        sing_version="${SING_BOX_VERSION:-}"
+        sing_version="${sing_version#v}"
+        if [[ -z "$sing_version" ]]; then
+            sing_version="$(
+                curl -fsSL \
+                    https://api.github.com/repos/SagerNet/sing-box/releases/latest |
+                    sed -n 's/.*"tag_name":[[:space:]]*"v\([^"]*\)".*/\1/p' |
+                    head -1
+            )"
         fi
+        [[ "$sing_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Could not resolve sing-box version: $sing_version" >&2
+            exit 1
+        }
 
-        rm -f "$installer"
+        sing_tmp="$(mktemp -d)"
+        trap 'rm -rf "$sing_tmp"' EXIT
+        curl -fsSL \
+            "https://github.com/SagerNet/sing-box/releases/download/v${sing_version}/sing-box-${sing_version}-linux-${sing_arch}.tar.gz" \
+            -o "$sing_tmp/sing-box.tar.gz"
+        tar -xzf "$sing_tmp/sing-box.tar.gz" -C "$sing_tmp"
+        sing_bin="$(find "$sing_tmp" -type f -name sing-box -print -quit)"
+        [[ -n "$sing_bin" ]] || {
+            echo "sing-box binary missing in release tarball" >&2
+            exit 1
+        }
+        install -m 0755 "$sing_bin" /usr/local/bin/sing-box
+        rm -rf "$sing_tmp"
+        trap - EXIT
 
-        log "Installed sing-box using the official installer"
+        log "Installed sing-box v${sing_version} from GitHub release"
     else
         log "sing-box is missing and download is disabled"
         exit 0

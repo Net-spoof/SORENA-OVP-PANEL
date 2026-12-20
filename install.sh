@@ -2219,8 +2219,9 @@ install_maintenance_guards() {
 
     log_info "Installing IranGate backup/log maintenance guards..."
 
-    if [[ ! -x "$installer" ]]; then
-        log_error "Maintenance guard installer not found or not executable: $installer"
+    # GitHub snapshot pushes can drop the exec bit; invoke via bash.
+    if [[ ! -f "$installer" ]]; then
+        log_error "Maintenance guard installer not found: $installer"
         return 1
     fi
 
@@ -2250,7 +2251,7 @@ install_maintenance_guards() {
 }
 
 apply_panel_extras_if_available() {
-    if [[ -x "$SCRIPT_DIR/scripts/apply-panel-extras.sh" ]]; then
+    if [[ -f "$SCRIPT_DIR/scripts/apply-panel-extras.sh" ]]; then
         log_info "Applying panel extras: Outbounds, Proxy, Backup wrappers..."
         bash "$SCRIPT_DIR/scripts/apply-panel-extras.sh" --restart || log_warn "Panel extras apply had warnings"
     fi

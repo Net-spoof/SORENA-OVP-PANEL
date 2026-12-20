@@ -327,7 +327,7 @@ fi
 # Confirm project source and assets exist before touching live configuration.
 [[ -s "$SCRIPT_DIR/deploy/master/postgres/schema.sql" ]] ||
     die "PostgreSQL schema not included"
-[[ -x "$SCRIPT_DIR/deploy/master/scripts/irangate-install-maintenance-guards" ]] ||
+[[ -f "$SCRIPT_DIR/deploy/master/scripts/irangate-install-maintenance-guards" ]] ||
     die "Maintenance guards not bundled"
 
 # Reserve the panel port while preserving previously reserved local ports.

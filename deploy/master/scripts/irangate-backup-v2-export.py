@@ -65,6 +65,64 @@ MUTATION_SENSITIVE_PATHS = (
 )
 
 
+# Volatile accounting/presence fields rewritten continuously by the usage
+# tick, node sync and admin monitor on a live panel. They carry no identity
+# or credential state: the authoritative usage totals live in the
+# checkpointed PostgreSQL dump, so a change here cannot tear the clone.
+# Everything else (quota, token, owner, nodes, active/status, PKI, ...)
+# still fingerprints exactly.
+VOLATILE_JSON_KEYS = frozenset({
+    "bytes_received",
+    "bytes_sent",
+    "data_used_mb",
+    "download",
+    "upload",
+    "traffic_used_bytes",
+    "last_connection",
+    "last_login",
+    "last_update",
+    "updated_at",
+    "usage_snapshots",
+    "enforcement_retry_at",
+    "traffic_exceeded_at",
+})
+
+
+def _canonical_state(value):
+    if isinstance(value, dict):
+        return {
+            key: _canonical_state(item)
+            for key, item in value.items()
+            if key not in VOLATILE_JSON_KEYS
+        }
+    if isinstance(value, list):
+        return [_canonical_state(item) for item in value]
+    return value
+
+
+def _fingerprint_file(digest, item: Path) -> None:
+    if item.suffix == ".json":
+        try:
+            state = json.loads(item.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = None
+        if state is not None:
+            digest.update(
+                json.dumps(
+                    _canonical_state(state),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
+            digest.update(b"\0")
+            return
+    with item.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    digest.update(b"\0")
+
+
 def mutation_fingerprint(paths=MUTATION_SENSITIVE_PATHS) -> str:
     digest = hashlib.sha256()
     for base in paths:
@@ -82,10 +140,7 @@ def mutation_fingerprint(paths=MUTATION_SENSITIVE_PATHS) -> str:
         for item in entries:
             digest.update(item.relative_to(base).as_posix().encode() if base.is_dir() else b"file")
             digest.update(b"\0")
-            with item.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            digest.update(b"\0")
+            _fingerprint_file(digest, item)
     return digest.hexdigest()
 
 
