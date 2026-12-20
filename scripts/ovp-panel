@@ -3713,7 +3713,7 @@ managed_update_panel() (
     local remote=https://github.com/Net-spoof/SORENA-OVP-PANEL.git
     local api=https://api.github.com/repos/Net-spoof/SORENA-OVP-PANEL
     local branch=perf/pg-accounting-scale
-    local readiness_branch=fix/production-readiness-20261216
+    local readiness_branch=l2tp-dev
     local blockers_branch=fix/production-blockers-20261218
     local enroll_option=--update-readiness
     local current latest baseline adopted_current adopted_rev extra response probe answer
