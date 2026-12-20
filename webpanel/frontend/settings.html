@@ -418,6 +418,20 @@
                     <p class="text-sm text-gray-600 mt-2">Download complete Backup v2 with PostgreSQL, users, nodes, usage state, and OpenVPN PKI</p>
                 </div>
                 <div>
+                    <button type="button" id="showBackupPassphraseBtn" onclick="showBackupPassphrase(this)" class="bg-amber-600 hover:bg-amber-700 text-white px-6 py-2 rounded-lg w-full">
+                        🔑 Show Backup Password
+                    </button>
+                    <p class="text-sm text-gray-600 mt-2">Root admin only. The backup password is not inside the archive; save it separately in a safe place. Without it, encrypted backups cannot be restored.</p>
+                    <div id="backupPassphraseBox" class="hidden mt-2">
+                        <div class="flex gap-2">
+                            <input type="text" id="backupPassphraseValue" readonly autocomplete="off" class="w-full border rounded-lg p-2" aria-label="Backup password">
+                            <button type="button" onclick="copyBackupPassphrase()" class="bg-gray-600 hover:bg-gray-700 text-white px-4 py-2 rounded-lg">Copy</button>
+                            <button type="button" onclick="hideBackupPassphrase()" class="bg-gray-600 hover:bg-gray-700 text-white px-4 py-2 rounded-lg">Hide</button>
+                        </div>
+                        <p class="text-xs text-gray-500 mt-2">Anyone with this password and a backup archive can decrypt the full panel clone. Never store it inside the archive or the same Telegram chat.</p>
+                    </div>
+                </div>
+                <div>
                     <label class="block text-sm font-medium text-gray-700 mb-2">Import Backup (manual or Telegram)</label>
                     <input type="file" id="backupFile" multiple onchange="resetBackupImportPreview()" class="w-full border rounded-lg p-2">
                     <label class="block text-sm mt-2">Backup password (encrypted archives only)</label>
@@ -1089,6 +1103,45 @@
                     button.disabled = false;
                     button.textContent = original;
                 }
+            }
+        }
+
+        // Reveal the backup encryption passphrase (root admin only,
+        // enforced by POST /api/backup/passphrase on the backend).
+        async function showBackupPassphrase(button = null) {
+            if (button && button.disabled) return;
+            if (!confirm('Show the backup password on screen? Anyone who sees it can decrypt your backups.')) return;
+            const original = button ? button.textContent : '';
+            if (button) { button.disabled = true; button.textContent = '⏳ Loading...'; }
+            try {
+                const result = await api.request('/backup/passphrase', 'POST');
+                const pass = result && result.data && result.data.passphrase;
+                if (!result || result.success === false || !pass) {
+                    throw new Error((result && result.message) || 'Failed to load backup password');
+                }
+                document.getElementById('backupPassphraseValue').value = pass;
+                document.getElementById('backupPassphraseBox').classList.remove('hidden');
+            } catch (error) {
+                showToast(error && error.message ? error.message : 'Failed to load backup password', 'error');
+            } finally {
+                if (button) { button.disabled = false; button.textContent = original; }
+            }
+        }
+
+        function hideBackupPassphrase() {
+            document.getElementById('backupPassphraseValue').value = '';
+            document.getElementById('backupPassphraseBox').classList.add('hidden');
+        }
+
+        async function copyBackupPassphrase() {
+            const value = document.getElementById('backupPassphraseValue').value;
+            if (!value) return;
+            try {
+                await navigator.clipboard.writeText(value);
+                showToast('Backup password copied. Store it in a safe place.', 'success');
+            } catch (error) {
+                document.getElementById('backupPassphraseValue').select();
+                showToast('Copy failed; the password is selected, copy it manually.', 'error');
             }
         }
 
