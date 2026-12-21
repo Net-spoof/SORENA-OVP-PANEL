@@ -30,7 +30,7 @@ jobs:
         run: |
           python3 deploy/master/scripts/irangate-local-status-snapshot.py --self-test
           python3 deploy/master/scripts/irangate-pg-usage-tick.py --self-test
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: webpanel/backend/go.mod
       - name: Go panel unit tests
