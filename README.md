@@ -1,4 +1,8 @@
 <div align="center">
+  <img src="docs/assets/sorena-ovp-panel-banner.svg" alt="SORENA OVP Panel — OpenVPN · WireGuard · IKEv2" width="100%">
+</div>
+
+<div align="center">
   <img src="webpanel/frontend/logo/surena.webp" alt="SURENA" width="140">
   <h1>SURENA VPN Panel</h1>
   <p>مدیریت متمرکز VPN، کاربران و نودها · Centralized VPN, user and node management</p>
