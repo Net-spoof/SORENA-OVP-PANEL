@@ -57,6 +57,35 @@ sudo surena-node
 
 سپس در پنل مستر به **Nodes → Add Node** بروید و نشانی Agent، توکن مشترک و endpoint عمومی نود را وارد کنید. توکن نود را فقط از کانال خصوصی منتقل کنید. جزئیات کامل در [راهنمای نصب](docs/installation.md) آمده است.
 
+### دستور مدیریت پنل
+
+روی سرور مستر، منوی مدیریت سورنا با دستور زیر باز می‌شود:
+
+```bash
+sudo surena-panel
+```
+
+| شماره | کار |
+| ---: | --- |
+| 1 | نمایش اطلاعات پنل |
+| 2 | تغییر پورت پنل |
+| 3 | تغییر دامنهٔ پنل |
+| 4 | تغییر مسیر پایهٔ پنل |
+| 5 | تغییر دامنهٔ اشتراک |
+| 6 | تغییر پورت اشتراک |
+| 7 | تغییر پروتکل اشتراک (HTTP/HTTPS) |
+| 8 | تغییر پورت OpenVPN |
+| 9 | تغییر هاست عمومی OpenVPN |
+| 10 | وضعیت سرویس‌ها |
+| 11 | ری‌استارت سرویس‌ها |
+| 12 | مشاهدهٔ لاگ‌ها |
+| 13 | آپدیت پنل |
+| 14 | بکاپ پنل |
+| 15 | بازیابی بکاپ |
+| 16 | بازیابی نود جایگزین‌شده |
+| 17 | حذف سورنا |
+| 0 | خروج |
+
 ### آپدیت سرور موجود
 
 قبل از آپدیت از پنل بکاپ رمزنگاری‌شده بگیرید. مستر و همهٔ نودها باید در یک پنجرهٔ نگهداری به‌روز شوند.
@@ -158,6 +187,35 @@ sudo surena-node
 ```
 
 Then register the Node in the Master under **Nodes → Add Node** with its Agent URL, shared token and public endpoint; transfer the node token only over a private channel. Full details: [installation guide](docs/installation.md).
+
+### Panel management command
+
+On the Master server, open the SURENA management menu with:
+
+```bash
+sudo surena-panel
+```
+
+| Number | Action |
+| ---: | --- |
+| 1 | Show Panel Information |
+| 2 | Change Panel Port |
+| 3 | Change Panel Domain |
+| 4 | Change Panel Base Path |
+| 5 | Change Subscription Domain |
+| 6 | Change Subscription Port |
+| 7 | Change Subscription Scheme |
+| 8 | Change OpenVPN Port |
+| 9 | Change OpenVPN Public Host |
+| 10 | Service Status |
+| 11 | Restart Services |
+| 12 | View Logs |
+| 13 | Update Panel |
+| 14 | Backup Panel |
+| 15 | Restore Backup |
+| 16 | Restore Replaced Node |
+| 17 | Uninstall SURENA |
+| 0 | Exit |
 
 ### Updating an existing deployment
 
