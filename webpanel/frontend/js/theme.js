@@ -21,6 +21,12 @@
     try { localStorage.setItem(KEY, theme); } catch (_) {}
     apply(theme);
     window.dispatchEvent(new CustomEvent('surena:theme-changed', { detail: { theme: theme } }));
+    if (window.Chart) {
+      var cs = getComputedStyle(document.documentElement);
+      Chart.defaults.color = cs.getPropertyValue('--text-secondary').trim();
+      Chart.defaults.borderColor = cs.getPropertyValue('--border-color').trim();
+      Object.values(Chart.instances || {}).forEach(function (c) { try { c.update(); } catch (_) {} });
+    }
   }
   apply(getTheme());
 
