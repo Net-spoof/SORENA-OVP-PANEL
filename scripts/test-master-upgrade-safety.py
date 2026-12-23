@@ -476,7 +476,7 @@ with tempfile.TemporaryDirectory() as tmp:
     stable = "a" * 40
     pinned = "b" * 40
     tip = "c" * 40
-    channel = "fix/production-readiness-20261216"
+    channel = "l2tp-dev"
     ledger = root / "CURRENT"
     configured = root / "MENU_CHANNEL"
     calls = root / "calls"
@@ -571,8 +571,10 @@ UPDATER
     assert "MANAGED_PRODUCTION_BLOCKERS_CHANNEL_ENABLED" in applied.stdout
     assert ledger.read_text() == pinned + "\n"
     assert configured.read_text() == blockers + "\n"
-    checked = run_menu("check", branch=blockers)
-    assert checked.returncode == 0 and f"Latest source: {tip}" in checked.stdout
+    # Legacy blockers channel migrates to the final l2tp-dev channel.
+    checked = run_menu("check", branch=channel)
+    assert checked.returncode == 0 and f"Latest source: {tip}" in checked.stdout, checked.stdout + checked.stderr
+    assert "MANAGED_UPDATE_CHANNEL_MIGRATION=PASS" in checked.stdout
 print("MANAGED_MENU_READINESS_CHANNEL=PASS")
 
 assert 'SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest"' in managed
