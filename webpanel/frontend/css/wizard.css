@@ -55,21 +55,21 @@
     justify-content: space-between;
     align-items: center;
     padding: 24px 32px;
-    border-bottom: 1px solid #e5e7eb;
-    background: #f9fafb;
+    border-bottom: 1px solid var(--border-color);
+    background: var(--card-bg);
 }
 
 .wizard-title h2 {
     margin: 0;
     font-size: 24px;
     font-weight: 700;
-    color: #1f2937;
+    color: var(--card-bg);
 }
 
 .wizard-title p {
     margin: 4px 0 0 0;
     font-size: 14px;
-    color: #6b7280;
+    color: var(--text-secondary);
 }
 
 .wizard-close-btn {
@@ -79,29 +79,29 @@
     width: 40px;
     height: 40px;
     border: none;
-    background: #f3f4f6;
+    background: var(--tertiary-bg);
     border-radius: 8px;
-    color: #6b7280;
+    color: var(--text-secondary);
     cursor: pointer;
     transition: all 0.2s ease;
 }
 
 .wizard-close-btn:hover {
-    background: #e5e7eb;
-    color: #374151;
+    background: var(--border-color);
+    color: var(--border-color);
 }
 
 /* Progress Indicator */
 .wizard-progress {
     padding: 16px 32px;
-    background: #f9fafb;
-    border-bottom: 1px solid #e5e7eb;
+    background: var(--card-bg);
+    border-bottom: 1px solid var(--border-color);
 }
 
 .progress-bar {
     width: 100%;
     height: 4px;
-    background: #e5e7eb;
+    background: var(--border-color);
     border-radius: 2px;
     overflow: hidden;
     margin-bottom: 8px;
@@ -118,7 +118,7 @@
 .progress-text {
     text-align: center;
     font-size: 14px;
-    color: #6b7280;
+    color: var(--text-secondary);
     font-weight: 500;
 }
 
@@ -151,13 +151,13 @@
     margin: 0 0 8px 0;
     font-size: 20px;
     font-weight: 600;
-    color: #1f2937;
+    color: var(--card-bg);
 }
 
 .step-header p {
     margin: 0;
     font-size: 14px;
-    color: #6b7280;
+    color: var(--text-secondary);
 }
 
 /* Form Elements */
@@ -170,13 +170,13 @@
     margin-bottom: 8px;
     font-size: 14px;
     font-weight: 500;
-    color: #374151;
+    color: var(--border-color);
 }
 
 .form-input {
     width: 100%;
     padding: 12px 16px;
-    border: 1px solid #d1d5db;
+    border: 1px solid var(--border-color);
     border-radius: 8px;
     font-size: 14px;
     transition: all 0.2s ease;
@@ -192,7 +192,7 @@
 .form-select {
     width: 100%;
     padding: 12px 16px;
-    border: 1px solid #d1d5db;
+    border: 1px solid var(--border-color);
     border-radius: 8px;
     font-size: 14px;
     background: white;
@@ -228,7 +228,7 @@
     display: flex;
     align-items: center;
     padding: 16px;
-    border: 2px solid #e5e7eb;
+    border: 2px solid var(--border-color);
     border-radius: 8px;
     cursor: pointer;
     transition: all 0.2s ease;
@@ -236,8 +236,8 @@
 }
 
 .radio-option:hover {
-    border-color: #d1d5db;
-    background: #f9fafb;
+    border-color: var(--border-color);
+    background: var(--card-bg);
 }
 
 .radio-option input[type="radio"] {
@@ -259,13 +259,13 @@
 .radio-title {
     font-size: 14px;
     font-weight: 600;
-    color: #1f2937;
+    color: var(--card-bg);
     margin-bottom: 4px;
 }
 
 .radio-description {
     font-size: 12px;
-    color: #6b7280;
+    color: var(--text-secondary);
 }
 
 /* Port Options */
@@ -283,7 +283,7 @@
 
 .port-option {
     padding: 12px 16px;
-    border: 2px solid #e5e7eb;
+    border: 2px solid var(--border-color);
     border-radius: 8px;
     background: white;
     cursor: pointer;
@@ -294,8 +294,8 @@
 }
 
 .port-option:hover {
-    border-color: #d1d5db;
-    background: #f9fafb;
+    border-color: var(--border-color);
+    background: var(--card-bg);
 }
 
 .port-option.selected {
@@ -317,9 +317,9 @@
 
 .param-group {
     padding: 16px;
-    border: 1px solid #e5e7eb;
+    border: 1px solid var(--border-color);
     border-radius: 8px;
-    background: #f9fafb;
+    background: var(--card-bg);
 }
 
 .param-label {
@@ -339,12 +339,12 @@
 .param-title {
     font-size: 14px;
     font-weight: 600;
-    color: #1f2937;
+    color: var(--card-bg);
 }
 
 .param-description {
     font-size: 12px;
-    color: #6b7280;
+    color: var(--text-secondary);
     margin: 4px 0 0 28px;
 }
 
@@ -388,9 +388,9 @@
 
 .prefix-preview {
     padding: 12px 16px;
-    background: #f3f4f6;
+    background: var(--tertiary-bg);
     border-radius: 8px;
-    border: 1px solid #e5e7eb;
+    border: 1px solid var(--border-color);
 }
 
 /* Locked Parameters */
@@ -408,14 +408,14 @@
     display: flex;
     align-items: center;
     padding: 16px;
-    border: 1px solid #e5e7eb;
+    border: 1px solid var(--border-color);
     border-radius: 8px;
-    background: #f9fafb;
+    background: var(--card-bg);
 }
 
 .param-card.locked {
-    background: #f3f4f6;
-    border-color: #d1d5db;
+    background: var(--tertiary-bg);
+    border-color: var(--border-color);
 }
 
 .param-icon {
@@ -430,14 +430,14 @@
 .param-name {
     font-size: 12px;
     font-weight: 500;
-    color: #6b7280;
+    color: var(--text-secondary);
     margin-bottom: 4px;
 }
 
 .param-value {
     font-size: 14px;
     font-weight: 600;
-    color: #1f2937;
+    color: var(--card-bg);
     font-family: 'Courier New', monospace;
 }
 
@@ -477,8 +477,8 @@
     justify-content: space-between;
     align-items: center;
     padding: 24px 32px;
-    border-top: 1px solid #e5e7eb;
-    background: #f9fafb;
+    border-top: 1px solid var(--border-color);
+    background: var(--card-bg);
 }
 
 .wizard-btn {
@@ -501,14 +501,14 @@
 }
 
 .wizard-btn-secondary {
-    background: #f3f4f6;
-    color: #374151;
-    border: 1px solid #d1d5db;
+    background: var(--tertiary-bg);
+    color: var(--border-color);
+    border: 1px solid var(--border-color);
 }
 
 .wizard-btn-secondary:hover:not(:disabled) {
-    background: #e5e7eb;
-    border-color: #9ca3af;
+    background: var(--border-color);
+    border-color: var(--text-muted);
 }
 
 .wizard-btn-primary {
@@ -708,24 +708,24 @@
     margin: 0 0 16px 0;
     font-size: 18px;
     font-weight: 600;
-    color: #1f2937;
+    color: var(--card-bg);
 }
 
 .config-preview p {
     margin: 0 0 12px 0;
     font-size: 14px;
-    color: #6b7280;
+    color: var(--text-secondary);
 }
 
 .config-code {
-    background: #f3f4f6;
-    border: 1px solid #e5e7eb;
+    background: var(--tertiary-bg);
+    border: 1px solid var(--border-color);
     border-radius: 8px;
     padding: 16px;
     font-family: 'Courier New', monospace;
     font-size: 12px;
     line-height: 1.5;
-    color: #374151;
+    color: var(--border-color);
     white-space: pre-wrap;
     word-wrap: break-word;
     max-height: 300px;
@@ -834,14 +834,14 @@
 /* Next Steps */
 .next-steps {
     background: #f8fafc;
-    border: 1px solid #e2e8f0;
+    border: 1px solid var(--border-color);
     border-radius: 8px;
     padding: 20px;
 }
 
 .next-steps h4 {
     margin: 0 0 12px 0;
-    color: #1e293b;
+    color: var(--card-bg);
     font-size: 16px;
 }
 
@@ -851,7 +851,7 @@
 }
 
 .next-steps li {
-    color: #475569;
+    color: var(--border-color);
     margin: 8px 0;
 }
 

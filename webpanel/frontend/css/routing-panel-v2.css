@@ -35,7 +35,7 @@
 .routing-v2-actions-row{display:flex;justify-content:flex-end;gap:6px}
 .routing-v2-actions-row button{padding:7px 11px;min-height:38px;min-width:36px;font-size:12px;font-weight:700;color:#d8e8f6;border:1px solid #4d647c;background:#2a3b50;border-radius:8px}
 .routing-v2-actions-row button:nth-child(2){color:#72e8d5;border-color:#3f898e}
-.routing-v2-bulkbar{display:flex;align-items:center;justify-content:space-between;gap:9px;background:#1c2c40;border:1px solid #354a61;border-radius:12px;padding:12px;margin-top:13px}
+.routing-v2-bulkbar{display:flex;align-items:center;justify-content:space-between;gap:9px;background:var(--card-bg);border:1px solid var(--border-color);border-radius:12px;padding:12px;margin-top:13px}
 .routing-v2-bulkbar strong{color:#c4d5e4;font-size:13px}.routing-v2-bulkbar>div{display:flex;gap:7px;flex-wrap:wrap}
 .routing-v2-intro{margin-bottom:13px}
 #routingV2RoutingHost{display:grid;grid-template-columns:1.04fr .96fr;gap:15px;align-items:start}
@@ -65,7 +65,7 @@
 #routingV2EditorHost>div{background:transparent!important;padding:19px!important;box-shadow:none!important}
 #routingV2EditorHost h2{display:none!important}
 #routingV2EditorHost label{color:#bfd1e2!important;font-weight:700!important;font-size:13px}
-#routingV2EditorHost input,#routingV2EditorHost textarea,#routingV2EditorHost select{background:#142337!important;border:1px solid #4b5e78!important;color:#eff5fc!important;min-height:42px;border-radius:8px;padding:9px 10px}
+#routingV2EditorHost input,#routingV2EditorHost textarea,#routingV2EditorHost select{background:#142337!important;border:1px solid #4b5e78!important;color:var(--text-primary)!important;min-height:42px;border-radius:8px;padding:9px 10px}
 #routingV2EditorHost textarea{min-height:104px}
 #routingV2EditorHost button{min-height:42px;border-radius:9px;font-size:13px}
 #routingV2EditorModal[data-mode=create] #routingV2EditorHost button[onclick="updateSelected()"]{display:none!important}
@@ -123,7 +123,7 @@
 .routing-v2-shortcuts{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:8px 0 15px;font-size:12px}
 .routing-v2-shortcuts a{color:#80dcea;text-decoration:underline}
 .routing-v2-shortcuts button{min-height:38px;padding:7px 13px;background:#273d51;border:1px solid #48647a;border-radius:8px;color:#dceaf7}
-.routing-v2-route-picker{padding:16px;border:1px solid #3a4d64;border-radius:12px;background:#1c2c40;margin-bottom:14px}
+.routing-v2-route-picker{padding:16px;border:1px solid var(--border-color);border-radius:12px;background:var(--card-bg);margin-bottom:14px}
 .routing-v2-route-picker h3{color:#e9f7ff;font-size:16px;font-weight:800}
 .routing-v2-route-picker p{font-size:12px;color:#a6bcd2;margin:5px 0 11px}
 #routingV2RouteChoices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}

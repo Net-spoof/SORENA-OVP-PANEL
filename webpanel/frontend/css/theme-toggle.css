@@ -80,3 +80,17 @@ html[data-theme] body #irangate-language-toggle{background:var(--card-bg)!import
 html[data-theme] body .sidebar-toggle{background:var(--card-bg)!important;color:var(--accent-color)!important;border-color:var(--border-color)!important}
 html[data-theme] body canvas{background:transparent!important}
 html[data-theme] body .analytics-live-badge{background:var(--accent-soft)!important;color:var(--accent-color)!important;border-color:var(--border-color)!important}
+
+/* v4: variables must win on body too (legacy .theme-* classes set dark
+   vars on body/every node); flat surfaces, no particle canvas. */
+html[data-theme="dark"] body{--primary-bg:#1c1c1e;--secondary-bg:#1d1d1f;--tertiary-bg:#262626;--card-bg:#1d1d1f;--sidebar-bg:#1c1c1e;--sidebar-border:#333;--border-color:#2e2e2e;--hover-bg:#27272a;--text-primary:#fafafa;--text-secondary:#a3a3a3;--text-muted:#737373;--input-bg:#29292b}
+html[data-theme="light"] body{--primary-bg:#f4f4f5;--secondary-bg:#fafafa;--tertiary-bg:#e4e4e7;--card-bg:#fafafa;--sidebar-bg:#e4e4e7;--sidebar-border:#c9c9cf;--border-color:#c9c9cf;--hover-bg:#e4e4e7;--text-primary:#18181b;--text-secondary:#62626b;--text-muted:#8e8e96;--input-bg:#ececef}
+#particleCanvas{display:none!important}
+html[data-theme] body .clients-shell,html[data-theme] body .analytics-shell{background:transparent!important}
+html[data-theme] body .client-summary-card,html[data-theme] body .clients-table-card,
+html[data-theme] body .clients-toolbar,html[data-theme] body .analytics-card,
+html[data-theme] body .stat-card{background:var(--card-bg)!important;background-image:none!important;color:var(--text-primary)!important;border-color:var(--border-color)!important}
+html[data-theme] body .clients-table-card thead,html[data-theme] body .clients-table-card th{background:var(--tertiary-bg)!important;color:var(--text-secondary)!important}
+html[data-theme] body .clients-table-card td{background:transparent!important;color:var(--text-primary)!important;border-color:var(--border-color)!important}
+html[data-theme] body .clients-table-card tbody tr:hover{background:var(--hover-bg)!important}
+#particles-js{display:none!important}

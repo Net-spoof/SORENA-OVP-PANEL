@@ -16,9 +16,8 @@
     <link rel="stylesheet" href="css/themes.css">
     <link rel="stylesheet" href="css/theme-overrides.css">
     <link rel="stylesheet" href="css/control-ui.css?v=control-ui-20260912-v1">
-    <script src="js/particles.js"></script>
-    <link rel="stylesheet" href="css/theme-toggle.css?v=theme-20261223-v3">
-    <script src="js/theme.js?v=theme-20261223-v3"></script>
+    <link rel="stylesheet" href="css/theme-toggle.css?v=theme-20261223-v4">
+    <script src="js/theme.js?v=theme-20261223-v4"></script>
     <script src="js/i18n.js?v=surena-20261009-v1"></script>
     <script src="js/sidebar.js?v=surena-20261009-v1"></script>
     <script src="js/theme-loader.js"></script>
@@ -26,15 +25,15 @@
       /* Keep the Nodes page above the animated background, like other pages. */
       body.page-nodes .main-content > .max-w-6xl { position:relative; z-index:1; }
       body.page-nodes #particleCanvas { pointer-events:none !important; }
-      body.page-nodes #wgLocationManagement { color:var(--ns-text,#e6f1ff) !important; }
-      body.page-nodes #wgLocationManagement label { display:block; font-size:.875rem; color:var(--ns-text,#e6f1ff) !important; }
+      body.page-nodes #wgLocationManagement { color:var(--ns-text,var(--text-primary)) !important; }
+      body.page-nodes #wgLocationManagement label { display:block; font-size:.875rem; color:var(--ns-text,var(--text-primary)) !important; }
       body.page-nodes #wgLocationManagement label input { display:block; margin-top:.4rem; padding:.65rem .75rem; width:100%; }
       body.page-nodes #wgLocationManagement input::placeholder { color:var(--ns-muted,#8892b0) !important; opacity:1; }
-      body.page-nodes #wgLocationForm > div:not(:last-child) { padding:.85rem; border:1px solid var(--ns-border,#29456a); border-radius:12px; background:var(--ns-surface-soft,#172d4b); }
+      body.page-nodes #wgLocationForm > div:not(:last-child) { padding:.85rem; border:1px solid var(--ns-border,var(--border-color)); border-radius:12px; background:var(--ns-surface-soft,var(--tertiary-bg)); }
       body.page-nodes #wgLocationCreate { background:#047857 !important; color:#fff !important; border:1px solid #10b981; min-height:44px; }
-      body.page-nodes #wgLocationCreate:disabled { background:#334155 !important; color:#cbd5e1 !important; opacity:1 !important; cursor:not-allowed; border-color:#64748b; }
-      body.page-nodes #wgLocationStatus { color:var(--ns-text,#e6f1ff); }
-      body.page-nodes #wgEditDialog { background:var(--ns-surface,var(--card-bg)) !important; color:var(--ns-text,#e6f1ff) !important; border-color:var(--ns-border,#29456a); max-height:90vh; overflow:auto; margin:auto; width:min(32rem,calc(100% - 2rem)); }
+      body.page-nodes #wgLocationCreate:disabled { background:var(--border-color) !important; color:var(--text-secondary) !important; opacity:1 !important; cursor:not-allowed; border-color:var(--text-secondary); }
+      body.page-nodes #wgLocationStatus { color:var(--ns-text,var(--text-primary)); }
+      body.page-nodes #wgEditDialog { background:var(--ns-surface,var(--card-bg)) !important; color:var(--ns-text,var(--text-primary)) !important; border-color:var(--ns-border,var(--border-color)); max-height:90vh; overflow:auto; margin:auto; width:min(32rem,calc(100% - 2rem)); }
       body.page-nodes #wgEditDialog::backdrop { background:rgba(2,6,23,.72); }
       body.page-nodes #wgEditDialog:not([open]) { display:none; }
     </style>
@@ -46,12 +45,6 @@
         <div class="flex items-center justify-between mb-6">
             <div>
                 <h1 class="text-3xl font-bold text-gray-800">Nodes / Locations</h1>
-                <div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="note">
-                    <strong>Capacity:</strong> up to 5,000 <em>registered</em> clients — this is not 5,000 simultaneous connections.
-                    Address ceilings after /16 widening: OpenVPN Master main 8,192 (max-clients; per extra location ≈63), per Node 4,096 (max-clients), IKEv2 Master pool ≈65,521 — but 5,000 simultaneous tunnels are not yet load-tested/supported (CPU/NAT/conntrack/accounting); WireGuard Master 5,000 peers is also untested.
-                    <strong>Unsupported:</strong> WireGuard on Node, IKEv2 on Node and L2TP/IPsec are not supported and must not be enabled manually (no quota accounting/enforcement).
-                    <span id="capacitySummary"></span>
-                </div>
                 <p class="text-gray-500 mt-1">Manage remote OpenVPN nodes and local UDP port locations connected to this panel</p>
             </div>
 

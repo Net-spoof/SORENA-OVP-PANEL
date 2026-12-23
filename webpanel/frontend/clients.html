@@ -23,20 +23,19 @@
       #clientQuickActionsModal.hidden, #editClientModal.hidden,
       #addModal.hidden, #detailsModal.hidden { display:none !important; }
       #clientQuickActionsModal:not(.hidden) { position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(2,6,23,.8);padding:16px; }
-      .client-quick-sheet {width:min(420px,100%);padding:22px;border:1px solid #354252;border-radius:16px;background:#1c2431;color:#e6eef8;box-shadow:0 24px 65px #0009}
-      .client-quick-grid {display:grid;gap:8px}.client-quick-grid button {min-height:44px;text-align:left;padding:9px 12px;border:1px solid #394658;border-radius:9px;background:#273241;color:#eef4fa}
+      .client-quick-sheet {width:min(420px,100%);padding:22px;border:1px solid var(--border-color);border-radius:16px;background:var(--card-bg);color:var(--text-primary);box-shadow:0 24px 65px #0009}
+      .client-quick-grid {display:grid;gap:8px}.client-quick-grid button {min-height:44px;text-align:left;padding:9px 12px;border:1px solid var(--border-color);border-radius:9px;background:var(--tertiary-bg);color:var(--text-primary)}
       .clients-mobile-list {display:none}
       @media(max-width:800px){
         .clients-table-card > .overflow-x-auto{display:none!important}
         .clients-mobile-list{display:grid!important;gap:10px;padding:10px!important}
-        .client-mobile-card{background:#1c2534;border:1px solid #364457;border-radius:14px;padding:14px;color:#e8eff8}
+        .client-mobile-card{background:var(--card-bg);border:1px solid var(--border-color);border-radius:14px;padding:14px;color:var(--text-primary)}
         .client-mobile-actions{display:flex;gap:8px}
-        .client-mobile-actions button{flex:1;min-height:42px;border:1px solid #435065;border-radius:9px;color:#e8eff8;background:#2a3547}
+        .client-mobile-actions button{flex:1;min-height:42px;border:1px solid var(--border-color);border-radius:9px;color:var(--text-primary);background:var(--tertiary-bg)}
       }
     </style>
-    <script src="js/particles.js"></script>
-    <link rel="stylesheet" href="css/theme-toggle.css?v=theme-20261223-v3">
-    <script src="js/theme.js?v=theme-20261223-v3"></script>
+    <link rel="stylesheet" href="css/theme-toggle.css?v=theme-20261223-v4">
+    <script src="js/theme.js?v=theme-20261223-v4"></script>
     <script src="js/i18n.js?v=surena-20261009-v1"></script>
     <script src="js/sidebar.js?v=surena-20261009-v1"></script>
     <script src="js/delegated-portal.js?v=surena-readonly-20261020-v1"></script>
@@ -50,12 +49,6 @@
         <div class="clients-page-header flex justify-between items-center mb-8">
             <div>
                 <h1 class="text-3xl font-bold text-gray-800">Client Management</h1>
-                <div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="note">
-                    <strong>Capacity:</strong> up to 5,000 <em>registered</em> clients — this is not 5,000 simultaneous connections.
-                    Address ceilings after /16 widening: OpenVPN Master main 8,192 (max-clients; per extra location ≈63), per Node 4,096 (max-clients), IKEv2 Master pool ≈65,521 — but 5,000 simultaneous tunnels are not yet load-tested/supported (CPU/NAT/conntrack/accounting); WireGuard Master 5,000 peers is also untested.
-                    <strong>Unsupported:</strong> WireGuard on Node, IKEv2 on Node and L2TP/IPsec are not supported and must not be enabled manually (no quota accounting/enforcement).
-                    <span id="capacitySummary"></span>
-                </div>
                 <p class="text-gray-600 mt-2">Manage access, quota, validity and client configs from one workspace.</p>
                 <span id="clientWorkspaceRole" class="client-workspace-role">Workspace</span>
             </div>

@@ -17,9 +17,8 @@
     <link rel="stylesheet" href="css/theme-overrides.css">
     <link rel="stylesheet" href="css/control-ui.css?v=control-ui-20260912-v1">
     <link rel="stylesheet" href="css/settings-ui.css?v=settings-ui-20260912-v2">
-    <script src="js/particles.js"></script>
-    <link rel="stylesheet" href="css/theme-toggle.css?v=theme-20261223-v3">
-    <script src="js/theme.js?v=theme-20261223-v3"></script>
+    <link rel="stylesheet" href="css/theme-toggle.css?v=theme-20261223-v4">
+    <script src="js/theme.js?v=theme-20261223-v4"></script>
     <script src="js/i18n.js?v=surena-20261009-v1"></script>
     <script src="js/sidebar.js?v=surena-20261009-v1"></script>
     <script src="js/theme-loader.js"></script>
@@ -27,14 +26,14 @@
         .tab-button {
             padding: 0.75rem 1.5rem;
             border-bottom: 2px solid transparent;
-            color: #6b7280;
+            color: var(--text-secondary);
             font-weight: 500;
             cursor: pointer;
             transition: all 0.2s;
         }
         .tab-button:hover {
             color: #9333ea;
-            border-bottom-color: #e5e7eb;
+            border-bottom-color: var(--border-color);
         }
         .tab-button.active {
             color: #9333ea;
@@ -1674,7 +1673,7 @@
     box.id = "ikev2ServerHostBox";
     box.style.marginTop = "18px";
     box.innerHTML = `
-      <label style="display:block;margin-bottom:8px;color:#94a3b8;font-size:14px;">
+      <label style="display:block;margin-bottom:8px;color:var(--text-muted);font-size:14px;">
         IKEv2 Server IP / Domain
       </label>
       <input
@@ -1684,7 +1683,7 @@
         placeholder="مثلاً 203.0.113.10 یا vpn.example.com"
         style="width:100%;padding:14px 16px;border-radius:10px;border:1px solid rgba(34,211,238,.20);background:rgba(30,64,115,.55);color:#fff;outline:none;"
       />
-      <div style="margin-top:8px;color:#64748b;font-size:13px;">
+      <div style="margin-top:8px;color:var(--text-secondary);font-size:13px;">
         This address is used only for IKEv2 / IPSec Server and Identifier. Leave empty to use the OpenVPN server address.
       </div>
     `;
