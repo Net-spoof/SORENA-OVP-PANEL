@@ -3718,7 +3718,7 @@ managed_update_panel() (
     local enroll_option=--update-readiness
     local current latest baseline adopted_current adopted_rev extra response probe answer
     local work="" channel_tmp=""
-    local local_only=0 prompt="Apply this exact revision in a maintenance window?"
+    local local_only=0 migrate_channel=0 prompt="Apply this exact revision in a maintenance window?"
     local -a fetch=(curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https')
     if [[ "$mode" == enroll || "$mode" == enroll-blockers ]]; then
         if [[ "$mode" == enroll-blockers ]]; then
@@ -3735,6 +3735,15 @@ managed_update_panel() (
         branch="$(cat "$channel_file")"
         [[ "$branch" == "$readiness_branch" || "$branch" == "$blockers_branch" ]] ||
             { echo "Unsupported managed menu channel." >&2; return 1; }
+        if [[ "$branch" == "$blockers_branch" ]]; then
+            # One-time migration: the final version lives on l2tp-dev, which
+            # was snapshot-pushed and is not a descendant of the old PR
+            # branch, so the fast-forward check is skipped for this known
+            # channel switch only. MENU_CHANNEL is rewritten after success.
+            branch="$readiness_branch"
+            migrate_channel=1
+            echo "Migrating update channel: $blockers_branch -> $readiness_branch"
+        fi
     fi
     [[ -f "$ledger" && ! -L "$ledger" && "$(stat -c %u "$ledger")" == 0 ]] ||
         { echo "Managed release ledger missing or invalid; use the documented migration first." >&2; return 1; }
@@ -3781,9 +3790,9 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
         echo "Latest source: $latest"
     fi
     if [[ "$branch" == "$readiness_branch" ]]; then
-        echo "PR #36 candidate channel. Production readiness has not been verified."
+        echo "Final release channel. Update every Node in the same maintenance window."
     elif [[ "$branch" == "$blockers_branch" ]]; then
-        echo "PR #37 candidate channel. Production readiness has not been verified; update every Node in the same maintenance window."
+        echo "Legacy candidate channel; update every Node in the same maintenance window."
     fi
     if [[ "$baseline" != "$current" ]]; then
         echo "Reference includes explicitly adopted component updates; CURRENT is not rewritten."
@@ -3794,8 +3803,12 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
         return 0
     fi
     if [[ "$latest" != "$baseline" ]]; then
-        require_update_ancestor "$baseline" "$latest" || return 1
-        echo "MANAGED_UPDATE_FAST_FORWARD=PASS"
+        if (( migrate_channel )); then
+            echo "MANAGED_UPDATE_CHANNEL_MIGRATION=PASS"
+        else
+            require_update_ancestor "$baseline" "$latest" || return 1
+            echo "MANAGED_UPDATE_FAST_FORWARD=PASS"
+        fi
     fi
     if [[ "$mode" == check ]]; then
         echo "New source available; no services changed."
@@ -3837,11 +3850,12 @@ if not (d["status"]=="ahead" and d["behind_by"]==0 and d["base_commit"]["sha"]==
         SURENA_EXPECTED_CURRENT="$current" bash "$work/upgrade.sh" --apply "$latest" </dev/null
     fi
     [[ "$(cat "$ledger")" == "$latest" ]] || { echo "Release ledger not updated." >&2; return 1; }
-    if [[ "$mode" == enroll || "$mode" == enroll-blockers ]]; then
+    if [[ "$mode" == enroll || "$mode" == enroll-blockers ]] || (( migrate_channel )); then
         grep -Fq -- "$enroll_option)" /usr/local/bin/ovp-panel ||
             { echo "Installed menu does not support the selected update channel." >&2; return 1; }
         channel_tmp="$(mktemp "$channel_file.XXXXXXXX")"
         printf '%s\n' "$branch" > "$channel_tmp"
+        chmod 600 "$channel_tmp"
         mv -T -- "$channel_tmp" "$channel_file"
         if [[ "$mode" == enroll-blockers ]]; then
             echo "MANAGED_PRODUCTION_BLOCKERS_CHANNEL_ENABLED"

@@ -103,7 +103,7 @@ trap "rm -f -- \"$tmp\"" EXIT
 curl -fsSL --proto "=https" --proto-redir "=https" --retry 2 --connect-timeout 15 --max-time 120 \
   "https://raw.githubusercontent.com/Net-spoof/SORENA-OVP-PANEL/$rev/scripts/ovp-panel" -o "$tmp"
 bash -n "$tmp"
-bash "$tmp" --update-production-blockers "$rev"
+bash "$tmp" --update-readiness "$rev"
 '
 ```
 
