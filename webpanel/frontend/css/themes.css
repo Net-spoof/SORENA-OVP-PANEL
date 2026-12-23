@@ -2,24 +2,24 @@
 
 /* Eye of Sea Theme (Default) */
 .theme-eye-of-sea {
-    --primary-bg: #0a192f;
-    --secondary-bg: #112240;
-    --tertiary-bg: #1a2f4f;
-    --accent-color: #64ffda;
-    --accent-secondary: #00d4ff;
-    --text-primary: #e6f1ff;
-    --text-secondary: #8892b0;
-    --text-muted: #495670;
+    --primary-bg: #1c1c1e;
+    --secondary-bg: #1d1d1f;
+    --tertiary-bg: #262626;
+    --accent-color: #4a7ab8;
+    --accent-secondary: #22d3ee;
+    --text-primary: #fafafa;
+    --text-secondary: #a3a3a3;
+    --text-muted: #737373;
     --success: #10b981;
     --error: #ef4444;
     --warning: #f59e0b;
-    --border-color: #1e3a5f;
+    --border-color: #2e2e2e;
     --hover-bg: #2e5090;
-    --sidebar-bg: rgba(17, 34, 64, 0.95);
-    --sidebar-border: rgba(100, 255, 218, 0.2);
-    --card-bg: rgba(17, 34, 64, 0.8);
-    --button-bg: linear-gradient(135deg, #64ffda, #00d4ff);
-    --button-hover: linear-gradient(135deg, #00d4ff, #64ffda);
+    --sidebar-bg: #1c1c1e;
+    --sidebar-border: #333333;
+    --card-bg: #1d1d1f;
+    --button-bg: linear-gradient(135deg, var(--accent-color), var(--accent-secondary));
+    --button-hover: linear-gradient(135deg, var(--accent-secondary), var(--accent-color));
 }
 
 /* Capitan Theme - Modern Black and White */
@@ -513,7 +513,7 @@ body {
 .theme-ocean input:focus,
 .theme-forest input:focus {
     border-color: var(--accent-color) !important;
-    box-shadow: 0 0 0 2px rgba(100, 255, 218, 0.2) !important;
+    box-shadow: 0 0 0 2px var(--accent-soft) !important;
 }
 
 /* Table Overrides */
@@ -616,7 +616,7 @@ body {
 .theme-option.active {
     border-color: var(--accent-color);
     background: var(--tertiary-bg);
-    box-shadow: 0 0 10px rgba(100, 255, 218, 0.3);
+    box-shadow: 0 0 10px var(--accent-soft);
 }
 
 .theme-preview {
@@ -629,7 +629,7 @@ body {
 }
 
 .theme-preview.eye-of-sea {
-    background: linear-gradient(45deg, #0a192f 0%, #112240 50%, #64ffda 100%);
+    background: linear-gradient(45deg, var(--primary-bg) 0%, var(--card-bg) 50%, var(--accent-color) 100%);
 }
 
 .theme-preview.capitan {

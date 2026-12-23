@@ -5,7 +5,7 @@
     --ui-radius-lg: 18px;
     --ui-shadow-sm: 0 8px 24px rgba(2, 8, 23, 0.10);
     --ui-shadow-md: 0 16px 40px rgba(2, 8, 23, 0.16);
-    --ui-focus: 0 0 0 3px color-mix(in srgb, var(--accent-color, #64ffda) 22%, transparent);
+    --ui-focus: 0 0 0 3px color-mix(in srgb, var(--accent-color, var(--accent-color)) 22%, transparent);
 }
 
 html {
@@ -125,7 +125,7 @@ body {
 
 .main-content .overflow-x-auto {
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--accent-color, #64ffda) 45%, transparent) transparent;
+    scrollbar-color: color-mix(in srgb, var(--accent-color, var(--accent-color)) 45%, transparent) transparent;
 }
 
 /* Sidebar: denser, calmer and easier to scan */
@@ -174,10 +174,10 @@ body {
     align-items: center;
     gap: .35rem;
     padding: .42rem .58rem;
-    border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 28%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 28%, transparent);
     border-radius: 999px;
-    color: var(--accent-color, #64ffda);
-    background: color-mix(in srgb, var(--accent-color, #64ffda) 8%, transparent);
+    color: var(--accent-color, var(--accent-color));
+    background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 8%, transparent);
     text-decoration: none;
     font-size: .66rem;
     font-weight: 800;
@@ -188,8 +188,8 @@ body {
 
 .sidebar-channel-link:hover {
     transform: translateY(-1px);
-    background: color-mix(in srgb, var(--accent-color, #64ffda) 14%, transparent);
-    border-color: color-mix(in srgb, var(--accent-color, #64ffda) 55%, transparent);
+    background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent-color, var(--accent-color)) 55%, transparent);
 }
 
 .sidebar-channel-link svg {
@@ -205,9 +205,9 @@ body {
 .sidebar-user {
     margin-top: 0 !important;
     padding: .72rem .8rem !important;
-    border: 1px solid color-mix(in srgb, var(--sidebar-border, #64ffda) 55%, transparent);
+    border: 1px solid color-mix(in srgb, var(--sidebar-border, var(--accent-color)) 55%, transparent);
     border-radius: 11px !important;
-    background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 72%, transparent) !important;
+    background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 72%, transparent) !important;
 }
 
 .sidebar-role-label {
@@ -296,7 +296,7 @@ textarea:focus-visible {
 /* Scrollbars */
 * {
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--accent-color, #64ffda) 38%, transparent) transparent;
+    scrollbar-color: color-mix(in srgb, var(--accent-color, var(--accent-color)) 38%, transparent) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -305,7 +305,7 @@ textarea:focus-visible {
 }
 
 *::-webkit-scrollbar-thumb {
-    background: color-mix(in srgb, var(--accent-color, #64ffda) 35%, transparent);
+    background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 35%, transparent);
     border-radius: 999px;
 }
 

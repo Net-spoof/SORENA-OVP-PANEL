@@ -1,14 +1,14 @@
 /* NET SPOOF analytics workspace v2 — high contrast + correct layer stacking */
 :root {
-  --an-bg: var(--primary-bg, #0a192f);
-  --an-surface: color-mix(in srgb, var(--secondary-bg, #112240) 98%, #020617);
-  --an-surface-soft: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 84%, #020617);
-  --an-border: color-mix(in srgb, var(--border-color, #1e3a5f) 92%, #64ffda 8%);
-  --an-text: #eaf4ff;
-  --an-muted: #a9bad1;
-  --an-faint: #7f94ad;
-  --an-accent: var(--accent-color, #64ffda);
-  --an-accent-2: var(--accent-secondary, #00d4ff);
+  --an-bg: var(--primary-bg, var(--primary-bg));
+  --an-surface: color-mix(in srgb, var(--secondary-bg, var(--card-bg)) 98%, var(--primary-bg));
+  --an-surface-soft: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 84%, var(--primary-bg));
+  --an-border: color-mix(in srgb, var(--border-color, var(--border-color)) 92%, var(--accent-color) 8%);
+  --an-text: var(--text-primary);
+  --an-muted: var(--text-secondary);
+  --an-faint: var(--text-muted);
+  --an-accent: var(--accent-color, var(--accent-color));
+  --an-accent-2: var(--accent-secondary, var(--accent-secondary));
 }
 
 body.page-analytics {
@@ -134,8 +134,8 @@ body.page-analytics #particleCanvas {
 .analytics-actions button {
   border-color: color-mix(in srgb, var(--an-accent) 50%, var(--an-border)) !important;
   background: linear-gradient(135deg,
-    color-mix(in srgb, var(--an-accent-2) 48%, #17345a),
-    color-mix(in srgb, var(--an-accent) 36%, #17345a)) !important;
+    color-mix(in srgb, var(--an-accent-2) 48%, var(--tertiary-bg)),
+    color-mix(in srgb, var(--an-accent) 36%, var(--tertiary-bg))) !important;
   cursor: pointer;
   box-shadow: 0 8px 22px rgba(0, 212, 255, .08);
 }
@@ -180,7 +180,7 @@ body.page-analytics #particleCanvas {
 .analytics-metric .metric-label {
   position: relative;
   z-index: 1;
-  color: #bdcbe0 !important;
+  color: var(--text-secondary) !important;
   font-size: .72rem;
   font-weight: 850;
   letter-spacing: .055em;
@@ -193,7 +193,7 @@ body.page-analytics #particleCanvas {
   z-index: 1;
   display: block;
   margin-top: .55rem;
-  color: #f4f8ff !important;
+  color: var(--text-primary) !important;
   font-size: 1.85rem;
   font-weight: 900;
   letter-spacing: -.04em;
@@ -247,7 +247,7 @@ body.page-analytics #particleCanvas {
 .analytics-card h2,
 .analytics-card h3 {
   margin: 0;
-  color: #eaf4ff !important;
+  color: var(--text-primary) !important;
   font-size: 1rem;
   font-weight: 850;
 }
@@ -265,7 +265,7 @@ body.page-analytics #particleCanvas {
   padding: .3rem .52rem;
   border: 1px solid color-mix(in srgb, var(--an-accent-2) 18%, var(--an-border));
   border-radius: 999px;
-  color: #a9bad1 !important;
+  color: var(--text-secondary) !important;
   background: var(--an-surface-soft) !important;
   font-size: .65rem;
   font-weight: 850;
@@ -303,12 +303,12 @@ body.page-analytics #particleCanvas {
 }
 
 .analytics-table thead {
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 92%, #020617) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 92%, var(--primary-bg)) !important;
 }
 
 .analytics-table th {
   padding: .8rem .95rem;
-  color: #b8c8dc !important;
+  color: var(--text-secondary) !important;
   text-align: left;
   font-size: .67rem;
   font-weight: 900;
@@ -331,7 +331,7 @@ body.page-analytics #particleCanvas {
 }
 
 .analytics-table .client-name {
-  color: #edf6ff !important;
+  color: var(--text-primary) !important;
   font-weight: 850;
 }
 
@@ -370,7 +370,7 @@ body.page-analytics #particleCanvas {
 }
 
 .analytics-summary-row strong {
-  color: #eef7ff !important;
+  color: var(--text-primary) !important;
   font-size: .78rem;
 }
 
@@ -422,18 +422,18 @@ body.page-analytics .text-gray-500 {
 body.page-analytics .analytics-card,
 body.page-analytics .analytics-metric,
 body.page-analytics .analytics-table-card {
-    background: #112240 !important;
+    background: var(--card-bg) !important;
     opacity: 1 !important;
     filter: none !important;
     backdrop-filter: none !important;
 }
 
 body.page-analytics .analytics-table {
-    color: #e6f1ff !important;
+    color: var(--text-primary) !important;
 }
 
 body.page-analytics .analytics-table td,
 body.page-analytics .analytics-table th {
-    color: #e6f1ff !important;
+    color: var(--text-primary) !important;
 }
 

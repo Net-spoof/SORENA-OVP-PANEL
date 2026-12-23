@@ -643,7 +643,7 @@
 .theme-ocean .form-input:focus,
 .theme-forest .form-input:focus {
     border-color: var(--accent-color) !important;
-    box-shadow: 0 0 0 3px rgba(100, 255, 218, 0.1) !important;
+    box-shadow: 0 0 0 3px var(--accent-soft) !important;
 }
 
 .theme-eye-of-sea .form-select,

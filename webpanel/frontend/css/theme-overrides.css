@@ -389,7 +389,7 @@
 .theme-forest .sidebar .logout-btn:hover {
     background: var(--button-hover) !important;
     color: var(--primary-bg) !important;
-    box-shadow: 0 0 20px rgba(100, 255, 218, 0.3) !important;
+    box-shadow: 0 0 20px var(--accent-soft) !important;
 }
 
 /* Additional Logout Button Override for Hardcoded Styles */
@@ -551,7 +551,7 @@
 .theme-ocean input:focus,
 .theme-forest input:focus {
     border-color: var(--accent-color) !important;
-    box-shadow: 0 0 0 2px rgba(100, 255, 218, 0.2) !important;
+    box-shadow: 0 0 0 2px var(--accent-soft) !important;
 }
 
 .theme-eye-of-sea textarea,
@@ -570,7 +570,7 @@
 .theme-ocean textarea:focus,
 .theme-forest textarea:focus {
     border-color: var(--accent-color) !important;
-    box-shadow: 0 0 0 2px rgba(100, 255, 218, 0.2) !important;
+    box-shadow: 0 0 0 2px var(--accent-soft) !important;
 }
 
 /* Table Overrides */

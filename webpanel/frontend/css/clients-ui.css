@@ -16,10 +16,10 @@
   padding: 0 !important;
   overflow-y: auto;
   border-radius: 22px !important;
-  border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 23%, var(--border-color, #1e3a5f)) !important;
+  border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 23%, var(--border-color, var(--border-color))) !important;
   background:
-    radial-gradient(circle at 100% 0%, color-mix(in srgb, var(--accent-secondary, #00d4ff) 7%, transparent), transparent 22rem),
-    color-mix(in srgb, var(--secondary-bg, #112240) 97%, #020617) !important;
+    radial-gradient(circle at 100% 0%, color-mix(in srgb, var(--accent-secondary, var(--accent-secondary)) 7%, transparent), transparent 22rem),
+    color-mix(in srgb, var(--secondary-bg, var(--card-bg)) 97%, var(--primary-bg)) !important;
   box-shadow: 0 32px 100px rgba(0, 0, 0, .5) !important;
 }
 
@@ -29,9 +29,9 @@
   z-index: 4;
   margin: 0 !important;
   padding: 1.4rem 1.7rem 1.2rem !important;
-  border-bottom: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 92%, transparent);
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 94%, #020617);
-  color: var(--text-primary, #e6f1ff) !important;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 92%, transparent);
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 94%, var(--primary-bg));
+  color: var(--text-primary, var(--text-primary)) !important;
   font-size: 1.35rem !important;
   letter-spacing: -.02em;
 }
@@ -40,7 +40,7 @@
   content: 'Configure identity, quota, validity and VPN locations in one place.';
   display: block;
   margin-top: .34rem;
-  color: var(--text-secondary, #8892b0);
+  color: var(--text-secondary, var(--text-secondary));
   font-size: .78rem;
   font-weight: 500;
   letter-spacing: 0;
@@ -57,9 +57,9 @@
   min-width: 0;
   margin: 0 !important;
   padding: 1rem;
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 86%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 86%, transparent);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 67%, var(--secondary-bg, #112240));
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 67%, var(--secondary-bg, var(--card-bg)));
   box-shadow: inset 0 1px 0 rgba(255,255,255,.025);
 }
 
@@ -81,7 +81,7 @@
 
 #addClientForm label.block {
   margin-bottom: .5rem !important;
-  color: var(--text-primary, #e6f1ff) !important;
+  color: var(--text-primary, var(--text-primary)) !important;
   font-size: .78rem !important;
   font-weight: 700 !important;
   letter-spacing: .015em;
@@ -90,36 +90,36 @@
 #addClientForm input,
 #addClientForm select {
   min-height: 46px;
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 96%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 96%, transparent) !important;
   border-radius: 10px !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 70%, transparent) !important;
-  color: var(--text-primary, #e6f1ff) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 70%, transparent) !important;
+  color: var(--text-primary, var(--text-primary)) !important;
   transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
 }
 
 #addClientForm input:focus,
 #addClientForm select:focus {
   outline: 0 !important;
-  border-color: color-mix(in srgb, var(--accent-color, #64ffda) 72%, var(--border-color, #1e3a5f)) !important;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-color, #64ffda) 13%, transparent) !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 82%, transparent) !important;
+  border-color: color-mix(in srgb, var(--accent-color, var(--accent-color)) 72%, var(--border-color, var(--border-color))) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-color, var(--accent-color)) 13%, transparent) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 82%, transparent) !important;
 }
 
 #addClientForm input::placeholder {
-  color: color-mix(in srgb, var(--text-muted, #495670) 85%, transparent) !important;
+  color: color-mix(in srgb, var(--text-muted, var(--text-muted)) 85%, transparent) !important;
 }
 
 #addClientForm p.text-xs {
   margin-top: .5rem !important;
-  color: var(--text-secondary, #8892b0) !important;
+  color: var(--text-secondary, var(--text-secondary)) !important;
   line-height: 1.45;
 }
 
 #addClientForm #inboundInfo > div,
 #clientNodesBox {
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 88%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 88%, transparent) !important;
   border-radius: 11px !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 60%, transparent) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 60%, transparent) !important;
 }
 
 #clientNodesBox {
@@ -136,14 +136,14 @@
 }
 
 #clientNodesBox label:hover {
-  background: color-mix(in srgb, var(--accent-color, #64ffda) 6%, transparent);
+  background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 6%, transparent);
 }
 
 #clientNodesBox input[type='checkbox'] {
   min-height: 0 !important;
   width: 16px;
   height: 16px;
-  accent-color: var(--accent-color, #64ffda);
+  accent-color: var(--accent-color, var(--accent-color));
 }
 
 #addClientForm > div:nth-child(8) button {
@@ -155,18 +155,18 @@
 }
 
 #addClientForm > div:nth-child(8) button[type='button'] {
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 95%, transparent) !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 74%, transparent) !important;
-  color: var(--text-secondary, #8892b0) !important;
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 95%, transparent) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 74%, transparent) !important;
+  color: var(--text-secondary, var(--text-secondary)) !important;
 }
 
 #addClientForm > div:nth-child(8) button[type='submit'] {
-  border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 66%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 66%, transparent) !important;
   background: linear-gradient(135deg,
-    color-mix(in srgb, var(--accent-secondary, #00d4ff) 58%, #17345a),
-    color-mix(in srgb, var(--accent-color, #64ffda) 38%, #17345a)) !important;
+    color-mix(in srgb, var(--accent-secondary, var(--accent-secondary)) 58%, var(--tertiary-bg)),
+    color-mix(in srgb, var(--accent-color, var(--accent-color)) 38%, var(--tertiary-bg))) !important;
   color: #f8fbff !important;
-  box-shadow: 0 10px 30px color-mix(in srgb, var(--accent-secondary, #00d4ff) 12%, transparent);
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--accent-secondary, var(--accent-secondary)) 12%, transparent);
 }
 
 #addClientForm > div:nth-child(8) button:hover {
@@ -175,9 +175,9 @@
 
 /* Client details modal also inherits the same visual language. */
 #detailsModal > div {
-  border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 18%, var(--border-color, #1e3a5f)) !important;
+  border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 18%, var(--border-color, var(--border-color))) !important;
   border-radius: 20px !important;
-  background: color-mix(in srgb, var(--secondary-bg, #112240) 97%, #020617) !important;
+  background: color-mix(in srgb, var(--secondary-bg, var(--card-bg)) 97%, var(--primary-bg)) !important;
   box-shadow: 0 28px 90px rgba(0,0,0,.46) !important;
 }
 
@@ -223,15 +223,15 @@
 html, body { min-height: 100%; }
 
 body {
-  background: var(--primary-bg, #0a192f) !important;
+  background: var(--primary-bg, var(--primary-bg)) !important;
 }
 
 .main-content {
   min-height: 100vh;
   background:
-    radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--accent-color, #64ffda) 6%, transparent), transparent 30rem),
-    radial-gradient(circle at 96% 10%, color-mix(in srgb, var(--accent-secondary, #00d4ff) 5%, transparent), transparent 32rem),
-    var(--primary-bg, #0a192f) !important;
+    radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--accent-color, var(--accent-color)) 6%, transparent), transparent 30rem),
+    radial-gradient(circle at 96% 10%, color-mix(in srgb, var(--accent-secondary, var(--accent-secondary)) 5%, transparent), transparent 32rem),
+    var(--primary-bg, var(--primary-bg)) !important;
 }
 
 .clients-shell {
@@ -248,16 +248,16 @@ body {
 
 .clients-page-header h1 {
   margin: 0;
-  color: var(--text-primary, #e6f1ff) !important;
+  color: var(--text-primary, var(--text-primary)) !important;
   letter-spacing: -.035em;
 }
 
 .clients-page-header > button {
   min-height: 46px;
   padding-inline: 1.15rem !important;
-  border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 58%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 58%, transparent) !important;
   border-radius: 12px !important;
-  box-shadow: 0 10px 28px color-mix(in srgb, var(--accent-secondary, #00d4ff) 12%, transparent);
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--accent-secondary, var(--accent-secondary)) 12%, transparent);
 }
 
 .client-workspace-role {
@@ -265,10 +265,10 @@ body {
   align-items: center;
   margin-top: .65rem;
   padding: .28rem .58rem;
-  border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 24%, transparent);
   border-radius: 999px;
-  color: color-mix(in srgb, var(--accent-color, #64ffda) 78%, var(--text-primary, #e6f1ff));
-  background: color-mix(in srgb, var(--accent-color, #64ffda) 6%, transparent);
+  color: color-mix(in srgb, var(--accent-color, var(--accent-color)) 78%, var(--text-primary, var(--text-primary)));
+  background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 6%, transparent);
   font-size: .68rem;
   font-weight: 800;
   letter-spacing: .055em;
@@ -290,9 +290,9 @@ body {
   min-height: 86px;
   padding: 1rem 1.05rem;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 90%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 90%, transparent);
   border-radius: 15px;
-  background: color-mix(in srgb, var(--card-bg, #112240) 95%, #020617);
+  background: color-mix(in srgb, var(--card-bg, var(--card-bg)) 95%, var(--primary-bg));
   box-shadow: 0 12px 34px rgba(2,8,23,.18);
 }
 
@@ -303,7 +303,7 @@ body {
   width: 105px;
   height: 105px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent-color, #64ffda) 5%, transparent);
+  background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 5%, transparent);
 }
 
 .client-summary-icon {
@@ -315,9 +315,9 @@ body {
   height: 38px;
   flex: 0 0 38px;
   border-radius: 11px;
-  border: 1px solid color-mix(in srgb, var(--accent-color, #64ffda) 22%, transparent);
-  background: color-mix(in srgb, var(--accent-color, #64ffda) 8%, transparent);
-  color: var(--accent-color, #64ffda);
+  border: 1px solid color-mix(in srgb, var(--accent-color, var(--accent-color)) 22%, transparent);
+  background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 8%, transparent);
+  color: var(--accent-color, var(--accent-color));
   font-size: .66rem;
   font-weight: 900;
   letter-spacing: .03em;
@@ -333,13 +333,13 @@ body {
 }
 
 .client-summary-card span {
-  color: var(--text-secondary, #8892b0);
+  color: var(--text-secondary, var(--text-secondary));
   font-size: .72rem;
   font-weight: 700;
 }
 
 .client-summary-card strong {
-  color: var(--text-primary, #e6f1ff);
+  color: var(--text-primary, var(--text-primary));
   font-size: 1.45rem;
   line-height: 1;
   letter-spacing: -.03em;
@@ -352,9 +352,9 @@ body {
 .clients-toolbar {
   margin-bottom: 1rem !important;
   padding: .8rem !important;
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 92%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 92%, transparent) !important;
   border-radius: 14px !important;
-  background: color-mix(in srgb, var(--secondary-bg, #112240) 94%, #020617) !important;
+  background: color-mix(in srgb, var(--secondary-bg, var(--card-bg)) 94%, var(--primary-bg)) !important;
   box-shadow: 0 12px 32px rgba(2,8,23,.16) !important;
 }
 
@@ -374,16 +374,16 @@ body {
 .clients-toolbar button {
   min-height: 44px;
   padding-inline: 1rem !important;
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 95%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 95%, transparent) !important;
   border-radius: 10px !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 72%, transparent) !important;
-  color: var(--text-primary, #e6f1ff) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 72%, transparent) !important;
+  color: var(--text-primary, var(--text-primary)) !important;
 }
 
 .clients-table-card {
-  border: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 92%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 92%, transparent) !important;
   border-radius: 16px !important;
-  background: color-mix(in srgb, var(--card-bg, #112240) 96%, #020617) !important;
+  background: color-mix(in srgb, var(--card-bg, var(--card-bg)) 96%, var(--primary-bg)) !important;
   box-shadow: 0 18px 48px rgba(2,8,23,.2) !important;
 }
 
@@ -398,12 +398,12 @@ body {
 }
 
 .clients-table-card thead {
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 88%, #020617) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 88%, var(--primary-bg)) !important;
 }
 
 .clients-table-card th {
   padding: .88rem 1rem !important;
-  color: color-mix(in srgb, var(--text-secondary, #8892b0) 92%, white) !important;
+  color: color-mix(in srgb, var(--text-secondary, var(--text-secondary)) 92%, white) !important;
   font-size: .67rem !important;
   font-weight: 800 !important;
   letter-spacing: .075em !important;
@@ -411,7 +411,7 @@ body {
 
 .clients-table-card td {
   padding: .9rem 1rem !important;
-  border-top: 1px solid color-mix(in srgb, var(--border-color, #1e3a5f) 54%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--border-color, var(--border-color)) 54%, transparent);
 }
 
 .clients-table-card tbody tr {
@@ -420,8 +420,8 @@ body {
 }
 
 .clients-table-card tbody tr:hover {
-  background: color-mix(in srgb, var(--accent-color, #64ffda) 4%, transparent) !important;
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent-color, #64ffda) 72%, transparent);
+  background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 4%, transparent) !important;
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent-color, var(--accent-color)) 72%, transparent);
 }
 
 .clients-table-card th:nth-child(1),
@@ -440,7 +440,7 @@ body {
 .clients-table-card td:nth-child(7) { min-width: 360px; }
 
 .clients-table-card td:nth-child(1) .text-sm.font-medium {
-  color: var(--text-primary, #e6f1ff) !important;
+  color: var(--text-primary, var(--text-primary)) !important;
   font-weight: 800 !important;
   letter-spacing: -.01em;
 }
@@ -477,15 +477,15 @@ body {
 }
 
 .clients-security-card > div {
-  border: 1px solid color-mix(in srgb, #f59e0b 35%, var(--border-color, #1e3a5f)) !important;
+  border: 1px solid color-mix(in srgb, #f59e0b 35%, var(--border-color, var(--border-color))) !important;
   border-left-width: 3px !important;
   border-radius: 14px !important;
-  background: color-mix(in srgb, #f59e0b 5%, var(--secondary-bg, #112240)) !important;
+  background: color-mix(in srgb, #f59e0b 5%, var(--secondary-bg, var(--card-bg))) !important;
   box-shadow: 0 12px 32px rgba(2,8,23,.16);
 }
 
 .clients-security-card h3 { color: #fbbf24 !important; }
-.clients-security-card p { color: var(--text-secondary, #8892b0) !important; }
+.clients-security-card p { color: var(--text-secondary, var(--text-secondary)) !important; }
 .clients-security-card button { border-radius: 10px !important; }
 
 @media (max-width: 1180px) {
@@ -527,35 +527,35 @@ body {
 .clients-table-card td:nth-child(1) .client-name { font-size: .9rem; overflow-wrap: anywhere; }
 .clients-desktop-actions, .client-desktop-actions { display: flex; flex-wrap: nowrap; justify-content: flex-end; gap: .4rem; }
 .client-desktop-actions button, .client-mobile-actions button {
-  border: 1px solid var(--border-color, #1e3a5f) !important;
-  color: var(--text-primary, #e6f1ff) !important;
-  background: var(--tertiary-bg, #1a2f4f) !important;
+  border: 1px solid var(--border-color, var(--border-color)) !important;
+  color: var(--text-primary, var(--text-primary)) !important;
+  background: var(--tertiary-bg, var(--tertiary-bg)) !important;
   border-radius: 10px; min-height: 40px; padding: .5rem .8rem !important;
   font-size: .84rem !important; font-weight: 700 !important; white-space: nowrap;
 }
 .client-desktop-actions .client-action-primary, .client-mobile-actions .client-action-primary {
-  color: var(--accent-color, #64ffda) !important;
-  border-color: color-mix(in srgb, var(--accent-color, #64ffda) 45%, var(--border-color, #1e3a5f)) !important;
+  color: var(--accent-color, var(--accent-color)) !important;
+  border-color: color-mix(in srgb, var(--accent-color, var(--accent-color)) 45%, var(--border-color, var(--border-color))) !important;
 }
 .client-desktop-actions button:hover, .client-mobile-actions button:hover {
-  background: color-mix(in srgb, var(--accent-color, #64ffda) 9%, var(--tertiary-bg, #1a2f4f)) !important;
+  background: color-mix(in srgb, var(--accent-color, var(--accent-color)) 9%, var(--tertiary-bg, var(--tertiary-bg))) !important;
 }
 .client-security-status.mt-8 {
   display: flex; align-items: center; gap: .6rem; flex-wrap: wrap;
   width: fit-content; max-width: 100%; margin: 0 0 .85rem !important;
   padding: .35rem .75rem; font-size: .77rem; line-height: 1.5;
-  color: var(--text-secondary, #8892b0);
-  border: 1px solid var(--border-color, #1e3a5f); border-radius: 99px;
-  background: var(--card-bg, #112240);
+  color: var(--text-secondary, var(--text-secondary));
+  border: 1px solid var(--border-color, var(--border-color)); border-radius: 99px;
+  background: var(--card-bg, var(--card-bg));
 }
 .client-security-status .client-security-icon { color: #34d399; font-weight: 900; }
 .client-security-status[data-state="warning"], .client-security-status[data-state="error"] {
   border-color: #f59e0b; color: #fbbf24;
 }
 .client-security-status button {
-  padding: .3rem .6rem; border: 1px solid var(--border-color, #1e3a5f);
-  border-radius: 8px; color: var(--text-primary, #e6f1ff); min-height: 30px;
-  background: var(--tertiary-bg, #1a2f4f); font-size: .77rem; font-weight: 700;
+  padding: .3rem .6rem; border: 1px solid var(--border-color, var(--border-color));
+  border-radius: 8px; color: var(--text-primary, var(--text-primary)); min-height: 30px;
+  background: var(--tertiary-bg, var(--tertiary-bg)); font-size: .77rem; font-weight: 700;
 }
 .client-security-status .client-security-review { color: #fbbf24; border-color: #f59e0b; }
 .client-security-status button.hidden { display: none; }
@@ -568,29 +568,29 @@ body {
 }
 .client-quick-sheet {
   width: min(440px, 100%); padding: 1.25rem; border-radius: 18px;
-  border: 1px solid var(--border-color, #1e3a5f);
-  background: var(--secondary-bg, #112240); box-shadow: 0 28px 80px #0008;
-  color: var(--text-primary, #e6f1ff);
+  border: 1px solid var(--border-color, var(--border-color));
+  background: var(--secondary-bg, var(--card-bg)); box-shadow: 0 28px 80px #0008;
+  color: var(--text-primary, var(--text-primary));
 }
 .client-quick-sheet-header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1rem; }
 .client-quick-sheet-header div { display: flex; min-width: 0; flex-direction: column; gap: .2rem; }
-.client-quick-sheet-header span { font-size: .78rem; color: var(--text-secondary, #8892b0); }
+.client-quick-sheet-header span { font-size: .78rem; color: var(--text-secondary, var(--text-secondary)); }
 .client-quick-sheet-header strong { overflow-wrap: anywhere; font-size: 1.05rem; }
-.client-quick-sheet-header > button { min-height: 42px; min-width: 42px; border: 1px solid var(--border-color, #1e3a5f); border-radius: 10px; }
+.client-quick-sheet-header > button { min-height: 42px; min-width: 42px; border: 1px solid var(--border-color, var(--border-color)); border-radius: 10px; }
 .client-quick-grid { display: grid; gap: .55rem; }
-.client-quick-grid > button { min-height: 46px; padding: .65rem 1rem; border-radius: 10px; background: var(--tertiary-bg, #1a2f4f); text-align: left; font-size: .92rem; border: 1px solid var(--border-color, #1e3a5f); }
-.client-quick-grid > button:hover { border-color: var(--accent-color, #64ffda); }
+.client-quick-grid > button { min-height: 46px; padding: .65rem 1rem; border-radius: 10px; background: var(--tertiary-bg, var(--tertiary-bg)); text-align: left; font-size: .92rem; border: 1px solid var(--border-color, var(--border-color)); }
+.client-quick-grid > button:hover { border-color: var(--accent-color, var(--accent-color)); }
 .client-quick-grid > button.client-quick-danger { color: #fb7185; }
 .client-quick-grid > button:disabled, .client-mobile-actions button:disabled, .client-desktop-actions button:disabled { opacity: .45; cursor: not-allowed; }
 .clients-pagination { padding: .8rem .5rem; }
-#clientsMobileList .client-mobile-empty { padding: 2rem 1rem; color: var(--text-secondary, #8892b0); text-align: center; }
+#clientsMobileList .client-mobile-empty { padding: 2rem 1rem; color: var(--text-secondary, var(--text-secondary)); text-align: center; }
 @media (max-width: 800px) {
   .clients-table-card > .overflow-x-auto { display: none; }
   .clients-mobile-list { display: grid; gap: .75rem; padding: .8rem; }
   .client-mobile-card {
-    padding: 1rem; border: 1px solid var(--border-color, #1e3a5f);
-    border-radius: 14px; background: var(--secondary-bg, #112240);
-    color: var(--text-primary, #e6f1ff); min-width: 0;
+    padding: 1rem; border: 1px solid var(--border-color, var(--border-color));
+    border-radius: 14px; background: var(--secondary-bg, var(--card-bg));
+    color: var(--text-primary, var(--text-primary)); min-width: 0;
   }
   .client-mobile-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .7rem; }
   .client-mobile-name { overflow-wrap: anywhere; min-width: 0; font-size: 1rem; line-height: 1.4; }
@@ -601,11 +601,11 @@ body {
   .client-mobile-status-ready { color: #38bdf8; background: #38bdf819; }
   .client-mobile-metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .8rem; margin: 1rem 0 .7rem; }
   .client-mobile-metrics > div { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
-  .client-mobile-metrics span { font-size: .76rem; color: var(--text-secondary, #8892b0); }
+  .client-mobile-metrics span { font-size: .76rem; color: var(--text-secondary, var(--text-secondary)); }
   .client-mobile-metrics strong { font-size: 1.18rem; font-variant-numeric: tabular-nums; }
-  .client-mobile-progress { height: 6px; border-radius: 99px; background: var(--border-color, #1e3a5f); overflow: hidden; }
-  .client-mobile-progress span { display: block; height: 100%; border-radius: inherit; background: var(--accent-color, #64ffda); }
-  .client-mobile-meta { display: flex; gap: .45rem .85rem; flex-wrap: wrap; margin-top: .7rem; font-size: .76rem; color: var(--text-secondary, #8892b0); }
+  .client-mobile-progress { height: 6px; border-radius: 99px; background: var(--border-color, var(--border-color)); overflow: hidden; }
+  .client-mobile-progress span { display: block; height: 100%; border-radius: inherit; background: var(--accent-color, var(--accent-color)); }
+  .client-mobile-meta { display: flex; gap: .45rem .85rem; flex-wrap: wrap; margin-top: .7rem; font-size: .76rem; color: var(--text-secondary, var(--text-secondary)); }
   .client-mobile-actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: .45rem; margin-top: 1rem; }
   .client-mobile-actions button { min-width: 0; min-height: 44px; padding: .4rem !important; font-size: .82rem !important; }
   .clients-pagination { padding: .2rem .5rem .85rem; }

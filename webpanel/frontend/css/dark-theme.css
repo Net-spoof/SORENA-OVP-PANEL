@@ -1,16 +1,16 @@
 /* IranGate Dark Theme - Navy Blue, Black, Dark Blue */
 
 :root {
-    --navy-900: #0a192f;
-    --navy-800: #112240;
-    --navy-700: #1a2f4f;
-    --blue-600: #1e3a5f;
+    --navy-900: var(--primary-bg);
+    --navy-800: var(--card-bg);
+    --navy-700: var(--tertiary-bg);
+    --blue-600: var(--border-color);
     --blue-500: #2e5090;
-    --accent-blue: #64ffda;
-    --accent-cyan: #00d4ff;
-    --text-primary: #e6f1ff;
-    --text-secondary: #8892b0;
-    --text-muted: #495670;
+    --accent-blue: var(--accent-color);
+    --accent-cyan: var(--accent-secondary);
+    --text-primary: var(--text-primary);
+    --text-secondary: var(--text-secondary);
+    --text-muted: var(--text-muted);
     --success: #10b981;
     --error: #ef4444;
     --warning: #f59e0b;
@@ -44,7 +44,7 @@ nav, .max-w-7xl, .max-w-4xl, .min-h-screen {
 
 /* Navigation Bar */
 nav {
-    background: rgba(17, 34, 64, 0.95);
+    background: var(--sidebar-bg);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--blue-600);
 }
@@ -68,7 +68,7 @@ nav a.text-purple-600 {
 
 /* Cards and Containers */
 .bg-white {
-    background: rgba(17, 34, 64, 0.8) !important;
+    background: var(--card-bg) !important;
     backdrop-filter: blur(10px);
     border: 1px solid var(--blue-600);
 }
@@ -98,7 +98,7 @@ nav a.text-purple-600 {
 /* Buttons */
 .bg-purple-600,
 .bg-purple-500 {
-    background: linear-gradient(135deg, #2e5090, #1e3a5f) !important;
+    background: linear-gradient(135deg, #2e5090, var(--border-color)) !important;
     border: 1px solid var(--accent-cyan);
 }
 
@@ -106,12 +106,12 @@ nav a.text-purple-600 {
 .bg-purple-500:hover,
 .hover\:bg-purple-700:hover {
     background: linear-gradient(135deg, #3a5fa0, #2e4a6f) !important;
-    box-shadow: 0 0 20px rgba(100, 255, 218, 0.3);
+    box-shadow: 0 0 20px var(--accent-soft);
 }
 
 .bg-blue-500,
 .bg-blue-600 {
-    background: linear-gradient(135deg, #2e5090, #1a2f4f) !important;
+    background: linear-gradient(135deg, #2e5090, var(--tertiary-bg)) !important;
 }
 
 .bg-blue-500:hover,
@@ -139,7 +139,7 @@ nav a.text-purple-600 {
 }
 
 .bg-indigo-600 {
-    background: linear-gradient(135deg, #2e5090, #1e3a5f) !important;
+    background: linear-gradient(135deg, #2e5090, var(--border-color)) !important;
 }
 
 /* Input Fields */
@@ -157,9 +157,9 @@ textarea {
 input:focus,
 select:focus,
 textarea:focus {
-    background: rgba(26, 47, 79, 0.9) !important;
+    background: var(--tertiary-bg) !important;
     border-color: var(--accent-cyan) !important;
-    box-shadow: 0 0 0 3px rgba(100, 255, 218, 0.1) !important;
+    box-shadow: 0 0 0 3px var(--accent-soft) !important;
 }
 
 input::placeholder,
@@ -169,11 +169,11 @@ textarea::placeholder {
 
 /* Tables */
 table thead {
-    background: rgba(26, 47, 79, 0.9) !important;
+    background: var(--tertiary-bg) !important;
 }
 
 table tbody tr:hover {
-    background: rgba(30, 58, 95, 0.5) !important;
+    background: var(--border-color) !important;
 }
 
 .divide-y > * {
@@ -190,7 +190,7 @@ table tbody tr:hover {
 }
 
 .bg-purple-100 {
-    background: rgba(100, 255, 218, 0.1) !important;
+    background: var(--accent-soft) !important;
 }
 
 .bg-yellow-100 {
@@ -273,7 +273,7 @@ table tbody tr:hover {
 
 /* Progress Bars */
 .bg-gray-200 {
-    background: rgba(26, 47, 79, 0.5) !important;
+    background: var(--tertiary-bg) !important;
 }
 
 /* Modals */
@@ -313,7 +313,7 @@ body.min-h-screen {
 /* Code blocks */
 code,
 .font-mono {
-    background: rgba(26, 47, 79, 0.5) !important;
+    background: var(--tertiary-bg) !important;
     color: var(--accent-cyan) !important;
     padding: 2px 6px;
     border-radius: 3px;
@@ -332,7 +332,7 @@ a:hover {
 button:hover,
 .hover\:scale-105:hover {
     transform: scale(1.05);
-    box-shadow: 0 0 25px rgba(100, 255, 218, 0.2);
+    box-shadow: 0 0 25px var(--accent-soft);
 }
 
 /* Statistics Cards Glow */
@@ -347,7 +347,7 @@ button:hover,
 
 /* Login Box */
 .bg-white.rounded-2xl {
-    background: rgba(17, 34, 64, 0.95) !important;
+    background: var(--sidebar-bg) !important;
     backdrop-filter: blur(20px);
     border: 1px solid var(--blue-600);
     box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
@@ -366,14 +366,14 @@ button:hover,
 /* Responsive adjustments */
 @media (max-width: 768px) {
     .bg-white {
-        background: rgba(17, 34, 64, 0.95) !important;
+        background: var(--sidebar-bg) !important;
     }
 }
 
 /* Animations */
 @keyframes glow {
     0%, 100% {
-        box-shadow: 0 0 20px rgba(100, 255, 218, 0.2);
+        box-shadow: 0 0 20px var(--accent-soft);
     }
     50% {
         box-shadow: 0 0 30px rgba(100, 255, 218, 0.4);

@@ -4,13 +4,13 @@
  */
 
 :root {
-  --ns-surface: color-mix(in srgb, var(--secondary-bg, #112240) 96%, #020617);
-  --ns-surface-soft: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 72%, #020617);
-  --ns-border: color-mix(in srgb, var(--border-color, #1e3a5f) 92%, transparent);
-  --ns-muted: var(--text-secondary, #8892b0);
-  --ns-text: var(--text-primary, #e6f1ff);
-  --ns-accent: var(--accent-color, #64ffda);
-  --ns-accent-2: var(--accent-secondary, #00d4ff);
+  --ns-surface: color-mix(in srgb, var(--secondary-bg, var(--card-bg)) 96%, var(--primary-bg));
+  --ns-surface-soft: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 72%, var(--primary-bg));
+  --ns-border: color-mix(in srgb, var(--border-color, var(--border-color)) 92%, transparent);
+  --ns-muted: var(--text-secondary, var(--text-secondary));
+  --ns-text: var(--text-primary, var(--text-primary));
+  --ns-accent: var(--accent-color, var(--accent-color));
+  --ns-accent-2: var(--accent-secondary, var(--accent-secondary));
   --ns-shadow: 0 22px 58px rgba(2, 8, 23, .24);
 }
 
@@ -43,7 +43,7 @@
   z-index: 5;
   padding: 1.25rem 1.5rem !important;
   border-bottom: 1px solid var(--ns-border) !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 94%, #020617) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 94%, var(--primary-bg)) !important;
   backdrop-filter: blur(14px);
 }
 
@@ -71,7 +71,7 @@
   border: 1px solid var(--ns-border);
   border-radius: 10px;
   color: var(--ns-muted) !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 54%, transparent);
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 54%, transparent);
 }
 
 #editClientForm {
@@ -88,7 +88,7 @@
   padding: .95rem;
   border: 1px solid var(--ns-border);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 65%, var(--secondary-bg, #112240));
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 65%, var(--secondary-bg, var(--card-bg)));
   box-shadow: inset 0 1px 0 rgba(255,255,255,.025);
 }
 
@@ -123,7 +123,7 @@
   min-height: 46px;
   border: 1px solid var(--ns-border) !important;
   border-radius: 10px !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 72%, transparent) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 72%, transparent) !important;
   color: var(--ns-text) !important;
 }
 
@@ -150,7 +150,7 @@
   padding: .7rem !important;
   border: 1px solid var(--ns-border) !important;
   border-radius: 11px !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 58%, transparent) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 58%, transparent) !important;
 }
 
 #editClientNodesBox > label {
@@ -191,15 +191,15 @@
 #editClientForm > div:last-child button[type='button'] {
   border: 1px solid var(--ns-border);
   color: var(--ns-muted) !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 68%, transparent);
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 68%, transparent);
 }
 
 #editClientForm > div:last-child button[type='submit'] {
   border: 1px solid color-mix(in srgb, var(--ns-accent) 55%, transparent);
   color: #f8fbff !important;
   background: linear-gradient(135deg,
-    color-mix(in srgb, var(--ns-accent-2) 58%, #17345a),
-    color-mix(in srgb, var(--ns-accent) 38%, #17345a)) !important;
+    color-mix(in srgb, var(--ns-accent-2) 58%, var(--tertiary-bg)),
+    color-mix(in srgb, var(--ns-accent) 38%, var(--tertiary-bg))) !important;
   box-shadow: 0 10px 28px color-mix(in srgb, var(--ns-accent-2) 12%, transparent);
 }
 
@@ -211,7 +211,7 @@
 .page-settings {
   min-height: 100vh;
   color: var(--ns-text);
-  background: var(--primary-bg, #0a192f) !important;
+  background: var(--primary-bg, var(--primary-bg)) !important;
 }
 
 .page-routing .main-content,
@@ -221,7 +221,7 @@
   background:
     radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--ns-accent) 5%, transparent), transparent 32rem),
     radial-gradient(circle at 94% 12%, color-mix(in srgb, var(--ns-accent-2) 5%, transparent), transparent 34rem),
-    var(--primary-bg, #0a192f) !important;
+    var(--primary-bg, var(--primary-bg)) !important;
 }
 
 .page-routing .main-content > .max-w-7xl,
@@ -287,7 +287,7 @@
   border: 1px solid var(--ns-border) !important;
   border-radius: 10px !important;
   color: var(--ns-text) !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 70%, transparent) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 70%, transparent) !important;
 }
 
 .page-routing textarea,
@@ -354,12 +354,12 @@
 .page-routing #inboundBindSelector {
   border-radius: 14px !important;
   border-color: color-mix(in srgb, var(--ns-accent-2) 28%, var(--ns-border)) !important;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 56%, transparent) !important;
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 56%, transparent) !important;
 }
 
 .page-routing #inboundBindSelector > .grid > div {
   border-color: var(--ns-border) !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 62%, transparent) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 62%, transparent) !important;
 }
 
 .page-routing #selectionPreview,
@@ -375,7 +375,7 @@
 
 .page-routing thead,
 .page-nodes thead {
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 86%, #020617) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 86%, var(--primary-bg)) !important;
 }
 
 .page-routing th,
@@ -407,7 +407,7 @@
   padding: .8rem;
   border: 1px solid var(--ns-border);
   border-radius: 11px;
-  background: color-mix(in srgb, var(--primary-bg, #0a192f) 48%, transparent);
+  background: color-mix(in srgb, var(--primary-bg, var(--primary-bg)) 48%, transparent);
 }
 
 /* Nodes */
@@ -425,7 +425,7 @@
   padding: .85rem;
   border: 1px solid color-mix(in srgb, var(--ns-border) 86%, transparent);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 56%, var(--secondary-bg, #112240));
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 56%, var(--secondary-bg, var(--card-bg)));
 }
 
 .page-nodes #nodeForm > div:last-child,
@@ -465,7 +465,7 @@
   padding: .55rem;
   border: 1px solid var(--ns-border) !important;
   border-radius: 14px;
-  background: color-mix(in srgb, var(--secondary-bg, #112240) 90%, #020617);
+  background: color-mix(in srgb, var(--secondary-bg, var(--card-bg)) 90%, var(--primary-bg));
   box-shadow: 0 12px 34px rgba(2,8,23,.18);
   backdrop-filter: blur(12px);
 }
@@ -488,13 +488,13 @@
 .page-settings .tab-button:hover {
   color: var(--ns-text) !important;
   border-color: var(--ns-border) !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 54%, transparent) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 54%, transparent) !important;
 }
 
 .page-settings .tab-button.active {
   color: var(--ns-text) !important;
   border-color: color-mix(in srgb, var(--ns-accent) 38%, var(--ns-border)) !important;
-  background: color-mix(in srgb, var(--ns-accent) 8%, var(--tertiary-bg, #1a2f4f)) !important;
+  background: color-mix(in srgb, var(--ns-accent) 8%, var(--tertiary-bg, var(--tertiary-bg))) !important;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ns-accent) 8%, transparent);
 }
 
@@ -510,7 +510,7 @@
   padding: .8rem;
   border: 1px solid color-mix(in srgb, var(--ns-border) 82%, transparent);
   border-radius: 11px;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 52%, transparent);
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 52%, transparent);
 }
 
 .page-settings input[type='checkbox'] {
@@ -526,7 +526,7 @@
 .page-settings .theme-option {
   border-color: var(--ns-border) !important;
   border-radius: 13px !important;
-  background: color-mix(in srgb, var(--tertiary-bg, #1a2f4f) 58%, var(--secondary-bg, #112240)) !important;
+  background: color-mix(in srgb, var(--tertiary-bg, var(--tertiary-bg)) 58%, var(--secondary-bg, var(--card-bg))) !important;
   transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease;
 }
 

@@ -4,9 +4,9 @@
 .skeleton {
     background: linear-gradient(
         90deg,
-        rgba(30, 58, 95, 0.3) 25%,
+        var(--border-color) 25%,
         rgba(46, 80, 144, 0.4) 50%,
-        rgba(30, 58, 95, 0.3) 75%
+        var(--border-color) 75%
     );
     background-size: 200% 100%;
     animation: loading 1.5s ease-in-out infinite;
@@ -50,8 +50,8 @@
 
 /* Loading Spinner */
 .spinner {
-    border: 3px solid rgba(100, 255, 218, 0.1);
-    border-top: 3px solid #64ffda;
+    border: 3px solid var(--accent-soft);
+    border-top: 3px solid var(--accent-color);
     border-radius: 50%;
     width: 40px;
     height: 40px;
@@ -156,14 +156,14 @@
 /* Progress Bar */
 .progress {
     height: 4px;
-    background: rgba(30, 58, 95, 0.5);
+    background: var(--border-color);
     border-radius: 2px;
     overflow: hidden;
 }
 
 .progress-bar {
     height: 100%;
-    background: linear-gradient(90deg, #64ffda, #00d4ff);
+    background: linear-gradient(90deg, var(--accent-color), var(--accent-secondary));
     transition: width 0.3s ease;
     animation: progressShimmer 2s ease-in-out infinite;
 }
@@ -193,7 +193,7 @@
     background: linear-gradient(
         90deg,
         transparent,
-        rgba(100, 255, 218, 0.2),
+        var(--accent-soft),
         transparent
     );
     animation: shimmer 2s infinite;
@@ -240,7 +240,7 @@
     display: flex;
     gap: 1rem;
     padding: 1rem;
-    border-bottom: 1px solid rgba(30, 58, 95, 0.3);
+    border-bottom: 1px solid var(--border-color);
 }
 
 .skeleton-table-cell {

@@ -14,8 +14,8 @@ class ChartManager {
         };
         
         // Chart.js default config for dark theme
-        Chart.defaults.color = getComputedStyle(document.documentElement).getPropertyValue('--text-secondary') || '#8892b0';
-        Chart.defaults.borderColor = getComputedStyle(document.documentElement).getPropertyValue('--border-color') || 'rgba(30, 58, 95, 0.3)';
+        Chart.defaults.color = getComputedStyle(document.documentElement).getPropertyValue('--text-secondary') || '#a3a3a3';
+        Chart.defaults.borderColor = getComputedStyle(document.documentElement).getPropertyValue('--border-color') || 'rgba(148,163,184,0.25)';
         Chart.defaults.backgroundColor = getComputedStyle(document.documentElement).getPropertyValue('--card-bg') || 'rgba(46, 80, 144, 0.1)';
     }
 
@@ -61,33 +61,33 @@ class ChartManager {
                 plugins: {
                     legend: {
                         labels: {
-                            color: '#e6f1ff',
+                            color: '#a3a3a3',
                             font: { size: 12 }
                         }
                     },
                     tooltip: {
                         backgroundColor: getComputedStyle(document.documentElement).getPropertyValue('--primary-bg') || 'rgba(17, 34, 64, 0.95)',
-                        titleColor: '#64ffda',
-                        bodyColor: '#e6f1ff',
-                        borderColor: '#64ffda',
+                        titleColor: '#4a7ab8',
+                        bodyColor: '#a3a3a3',
+                        borderColor: '#4a7ab8',
                         borderWidth: 1
                     }
                 },
                 scales: {
                     x: {
                         grid: {
-                            color: 'rgba(30, 58, 95, 0.3)'
+                            color: 'rgba(148,163,184,0.25)'
                         },
                         ticks: {
-                            color: '#8892b0'
+                            color: '#a3a3a3'
                         }
                     },
                     y: {
                         grid: {
-                            color: 'rgba(30, 58, 95, 0.3)'
+                            color: 'rgba(148,163,184,0.25)'
                         },
                         ticks: {
-                            color: '#8892b0',
+                            color: '#a3a3a3',
                             callback: (value) => value + ' MB'
                         }
                     }
@@ -119,7 +119,7 @@ class ChartManager {
                     tension: 0.4,
                     fill: true,
                     pointBackgroundColor: this.defaultColors.cyan,
-                    pointBorderColor: '#0a192f',
+                    pointBorderColor: 'var(--primary-bg)',
                     pointBorderWidth: 2,
                     pointRadius: 4,
                     pointHoverRadius: 6
@@ -134,27 +134,27 @@ class ChartManager {
                     },
                     tooltip: {
                         backgroundColor: getComputedStyle(document.documentElement).getPropertyValue('--primary-bg') || 'rgba(17, 34, 64, 0.95)',
-                        titleColor: '#64ffda',
-                        bodyColor: '#e6f1ff',
-                        borderColor: '#64ffda',
+                        titleColor: '#4a7ab8',
+                        bodyColor: '#a3a3a3',
+                        borderColor: '#4a7ab8',
                         borderWidth: 1
                     }
                 },
                 scales: {
                     x: {
                         grid: {
-                            color: 'rgba(30, 58, 95, 0.3)'
+                            color: 'rgba(148,163,184,0.25)'
                         },
                         ticks: {
-                            color: '#8892b0'
+                            color: '#a3a3a3'
                         }
                     },
                     y: {
                         grid: {
-                            color: 'rgba(30, 58, 95, 0.3)'
+                            color: 'rgba(148,163,184,0.25)'
                         },
                         ticks: {
-                            color: '#8892b0',
+                            color: '#a3a3a3',
                             stepSize: 1
                         }
                     }
@@ -185,7 +185,7 @@ class ChartManager {
                         this.defaultColors.yellow,
                         this.defaultColors.red
                     ],
-                    borderColor: '#0a192f',
+                    borderColor: 'var(--primary-bg)',
                     borderWidth: 2
                 }]
             },
@@ -196,16 +196,16 @@ class ChartManager {
                     legend: {
                         position: 'bottom',
                         labels: {
-                            color: '#e6f1ff',
+                            color: '#a3a3a3',
                             padding: 15,
                             font: { size: 12 }
                         }
                     },
                     tooltip: {
                         backgroundColor: getComputedStyle(document.documentElement).getPropertyValue('--primary-bg') || 'rgba(17, 34, 64, 0.95)',
-                        titleColor: '#64ffda',
-                        bodyColor: '#e6f1ff',
-                        borderColor: '#64ffda',
+                        titleColor: '#4a7ab8',
+                        bodyColor: '#a3a3a3',
+                        borderColor: '#4a7ab8',
                         borderWidth: 1
                     }
                 }
@@ -245,27 +245,27 @@ class ChartManager {
                     },
                     tooltip: {
                         backgroundColor: getComputedStyle(document.documentElement).getPropertyValue('--primary-bg') || 'rgba(17, 34, 64, 0.95)',
-                        titleColor: '#64ffda',
-                        bodyColor: '#e6f1ff',
-                        borderColor: '#64ffda',
+                        titleColor: '#4a7ab8',
+                        bodyColor: '#a3a3a3',
+                        borderColor: '#4a7ab8',
                         borderWidth: 1
                     }
                 },
                 scales: {
                     x: {
                         grid: {
-                            color: 'rgba(30, 58, 95, 0.3)'
+                            color: 'rgba(148,163,184,0.25)'
                         },
                         ticks: {
-                            color: '#8892b0'
+                            color: '#a3a3a3'
                         }
                     },
                     y: {
                         grid: {
-                            color: 'rgba(30, 58, 95, 0.3)'
+                            color: 'rgba(148,163,184,0.25)'
                         },
                         ticks: {
-                            color: '#8892b0',
+                            color: '#a3a3a3',
                             stepSize: 1
                         }
                     }

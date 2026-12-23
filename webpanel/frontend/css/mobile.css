@@ -157,7 +157,7 @@
     bottom: 0;
     left: 0;
     right: 0;
-    background: rgba(17, 34, 64, 0.95);
+    background: var(--sidebar-bg);
     backdrop-filter: blur(10px);
     border-top: 1px solid var(--blue-600);
     padding: 0.5rem;
