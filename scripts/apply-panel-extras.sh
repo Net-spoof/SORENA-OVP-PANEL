@@ -121,7 +121,7 @@ deploy_frontend() {
             xargs -0 -r -I{} install -m 0644 "{}" "$dst/"
 
         local asset_dir
-        for asset_dir in js css; do
+        for asset_dir in js css sorena-sub-ui; do
             if [[ -d "$src/$asset_dir" ]]; then
                 mkdir -p "$dst/$asset_dir"
                 find "$src/$asset_dir" -maxdepth 1 -type f -print0 |
@@ -192,6 +192,11 @@ main() {
     fi
 
     deploy_frontend
+
+    # NetStyle v32 subscription-page layer (idempotent).
+    if [[ -f "$REPO_DIR/scripts/install-subscription-ui.sh" ]]; then
+        bash "$REPO_DIR/scripts/install-subscription-ui.sh"
+    fi
 
     systemctl daemon-reload
 

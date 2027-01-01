@@ -226,6 +226,27 @@ EOF
     openssl x509 -in "$cert_dir/fullchain.pem" -checkhost "$domain" -checkend 0 -noout >/dev/null 2>&1
 }
 
+apply_subscription_ui() {
+    # NetStyle v32 subscription-page layer. The installer ships with the
+    # source tree / installed release; older installs without it keep the
+    # plain subscription page until their next panel update.
+    local candidate repo current
+    repo="$(detect_repo 2>/dev/null || true)"
+    current="$(cat /opt/surena-releases/CURRENT 2>/dev/null || true)"
+    for candidate in \
+        ${repo:+"$repo/scripts/install-subscription-ui.sh"} \
+        /opt/IranGate-OV-Reza/scripts/install-subscription-ui.sh \
+        ${current:+"/opt/surena-releases/$current/scripts/install-subscription-ui.sh"}
+    do
+        if [[ -f "$candidate" ]]; then
+            bash "$candidate" --no-reload
+            return $?
+        fi
+    done
+    echo "Subscription UI installer not found; keeping plain subscription page." >&2
+    return 0
+}
+
 render_nginx() {
     local panel_port
     local panel_domain
@@ -453,6 +474,8 @@ server {
 EOF
         fi
     fi
+
+    apply_subscription_ui || return 1
 
     nginx -t || return 1
     systemctl reload nginx

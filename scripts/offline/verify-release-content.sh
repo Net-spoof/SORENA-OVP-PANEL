@@ -36,6 +36,15 @@ require_file webpanel/frontend/css/control-ui.css
 require_file webpanel/frontend/js/delegated-portal.js
 require_file webpanel/frontend/js/api.js
 require_file scripts/apply-panel-extras.sh
+require_file scripts/install-subscription-ui.sh
+require_file webpanel/frontend/sorena-sub-ui/app-v32.js
+require_file webpanel/frontend/sorena-sub-ui/style-v32.css
+require_file webpanel/frontend/sorena-sub-ui/qrcode.min.js
+require_text install.sh 'install-subscription-ui.sh'
+require_text scripts/ovp-panel 'install-subscription-ui.sh'
+require_text scripts/upgrade-surena-master-safe.sh 'install-subscription-ui.sh'
+require_text scripts/apply-panel-extras.sh 'install-subscription-ui.sh'
+require_text scripts/install-subscription-ui.sh 'app-v32.js?v=v32-20270101'
 require_file deploy/master/scripts/irangate-install-logrotate-access
 require_file scripts/test-logrotate-access.py
 require_file scripts/check-master-web-access.py

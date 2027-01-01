@@ -20,6 +20,7 @@
 - قطع خودکار و فوری همهٔ کانفیگ‌های کاربر هنگام پایان سهمیه یا انقضا؛ پایان سهمیهٔ ادمین، همهٔ کاربرانش را قطع می‌کند؛ افزودن سهمیه، کاربر را دوباره فعال می‌کند.
 - لیمیت اتصال هم‌زمان به‌صورت سراسری روی همهٔ لوکیشن‌ها و پروتکل‌ها؛ اتصال جدید، قدیمی‌ترین نشست را قطع می‌کند.
 - تغییر لینک اشتراک با چرخش کامل اعتبارنامه‌ها؛ لینک قبلی بلافاصله از کار می‌افتد.
+- صفحهٔ اشتراک NetStyle v32 واکنش‌گرا با تب‌های WireGuard/OpenVPN/IKEv2، QR و حالت روشن/تیره.
 - بکاپ رمزنگاری‌شدهٔ **exact-clone** (دستی، زمان‌بندی‌شده و تلگرام): بازیابی روی سرور جدید، کاربران و کانفیگ‌ها، مصرف و سهمیه، ادمین‌ها، نودها، کلیدها و تنظیمات دامنه/IP قبلی را عیناً برمی‌گرداند.
 - مدیریت نودها با توکن قوی و allowlist مستر، حسابداری نهایی مقاوم در برابر قطعی، و ظرفیت بالا برای هزاران کاربر ثبت‌شده.
 
@@ -151,6 +152,7 @@ SURENA is a VPN management panel: users, quotas and expiry, subscription links, 
 - Immediate cutoff of all of a user's configs when quota or expiry ends; an admin's quota end cuts off all of that admin's users; adding quota reactivates the user.
 - Global simultaneous-connection limit across locations and protocols — the newest connection kicks the oldest session.
 - Subscription-link change with full credential rotation; the old link stops working immediately.
+- Responsive NetStyle v32 subscription page with WireGuard/OpenVPN/IKEv2 tabs, QR codes and light/dark themes.
 - Encrypted **exact-clone** backup (manual, scheduled and Telegram): restoring onto a new server brings back users and configs, usage and quotas, admins, nodes, keys, and the previous domain/IP settings exactly.
 - Node management with strong tokens and a Master allowlist, outage-resistant final accounting, and capacity for thousands of registered users.
 

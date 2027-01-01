@@ -542,6 +542,23 @@ rollback_code() {
         rm -rf -- "$FRONT" || return 1
         cp -a "$BACK/frontend" "$FRONT" || return 1
     fi
+    if [[ -d "$BACK/subscription-ui" ]]; then
+        local sub_conf
+        for sub_conf in irangate-panel-domain.conf irangate-subscription.conf; do
+            if [[ -f "$BACK/subscription-ui/$sub_conf" ]]; then
+                cp -a "$BACK/subscription-ui/$sub_conf" "/etc/nginx/conf.d/$sub_conf" || return 1
+            elif [[ -f "$BACK/subscription-ui/$sub_conf.absent" ]]; then
+                rm -f "/etc/nginx/conf.d/$sub_conf" || return 1
+            fi
+        done
+        if [[ -d "$BACK/subscription-ui/sorena-sub-ui.before" ]]; then
+            rm -rf -- /var/www/sorena-sub-ui || return 1
+            cp -a "$BACK/subscription-ui/sorena-sub-ui.before" /var/www/sorena-sub-ui || return 1
+        elif [[ -f "$BACK/subscription-ui/sorena-sub-ui.absent" ]]; then
+            rm -rf -- /var/www/sorena-sub-ui || return 1
+        fi
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx || return 1
+    fi
     for file in "$BACK"/bin/*; do
         if [[ -e "$file" || -L "$file" ]]; then cp -a --remove-destination "$file" "/usr/local/bin/$(basename "$file")" || return 1; fi
     done
@@ -935,6 +952,10 @@ done
 if [[ -n "$PANEL_DOMAIN" ]]; then
     curl --noproxy "*" --resolve "$PANEL_DOMAIN:443:127.0.0.1" -fsS --max-time 15 "https://$PANEL_DOMAIN/api/health" >/dev/null || die "HTTPS health check failed after upgrade"
 fi
+# NetStyle v32 subscription-page layer; backup lands in the upgrade
+# rollback directory so a failed update restores the previous nginx confs.
+bash "$SRC/scripts/install-subscription-ui.sh" --backup-dir "$BACK/subscription-ui" ||
+    die "Subscription UI installation failed; rollback required"
 NOW_CLIENTS="$(find /opt/irangate/database/clients -maxdepth 1 -name '*.json' -type f | wc -l)"
 NOW_NODES="$(sha256sum /opt/irangate/webpanel/nodes.json | cut -d' ' -f1)"
 [[ "$NOW_CLIENTS" == "$ORIG_CLIENTS" && "$NOW_NODES" == "$ORIG_NODES" ]] ||

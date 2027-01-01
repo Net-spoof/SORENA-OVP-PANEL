@@ -1520,6 +1520,9 @@ server {
 EOF
     fi
 
+    # NetStyle v32 subscription-page layer (assets + nginx injection).
+    bash "$SCRIPT_DIR/scripts/install-subscription-ui.sh" --no-reload || return 1
+
     nginx -t
     systemctl reload nginx
 
