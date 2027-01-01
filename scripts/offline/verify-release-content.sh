@@ -104,7 +104,7 @@ require_text webpanel/backend/routing_api.go 'func bindRoutingHandler('
 
 # Include the fix for the real-world bug: routine online updates must
 # install CSS as well as HTML and JS. Fresh offline installs sync whole tree.
-require_text scripts/apply-panel-extras.sh 'for asset_dir in js css; do'
+require_text scripts/apply-panel-extras.sh 'for asset_dir in js css sorena-sub-ui; do'
 require_text scripts/offline/install-master-from-bundle.sh 'rsync -a "$SCRIPT_DIR/webpanel/frontend/" /opt/irangate/webpanel/frontend/'
 
 # Preserve fixes for clean PKI scan JSON and authoritative traffic reset.
